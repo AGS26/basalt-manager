@@ -24,10 +24,12 @@ the process around it: launching, stopping, configuration and status at a glance
   prompts and keeps the best as Auto's recommendation (~5 min). Click the progress bar to stop it.
 - **System tray**: closing the window while Basalt runs can minimize to the tray, quit and stop Basalt, or quit and leave
   Basalt running (Settings → Advanced).
-- **Settings view** (gear): visible settings, context limit (128K…1M), close behaviour, installation paths, about.
+- **Settings view** (gear): visible settings, context limit (128K…1M), close behaviour, installation paths, language,
+  about. Tabs and card stay in place; only the card's content scrolls.
 - **Command line** in the same executable: `Basalt.exe start | stop | status | args | test`.
 - Dark, frameless window in the style of basalt.jgulfo.com, with Windows 11 acrylic and rounded corners.
-- English and Spanish UI (follows the system language).
+- English and Spanish UI: automatic (Spanish systems get Spanish, everything else English) or chosen in
+  Settings → Installation, applied at once.
 
 ## Designed to survive Basalt updates
 

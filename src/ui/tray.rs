@@ -15,9 +15,23 @@ pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 struct TrayState {
     icon: TrayIcon,
+    open: MenuItem,
     start_stop: MenuItem,
+    web: MenuItem,
+    copy: MenuItem,
     quit: MenuItem,
     last: String,
+}
+
+/// Current UI language for the tray (it can change at run time from Settings; the event handlers read it here).
+static LANG_EN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_lang(lang: Lang) {
+    LANG_EN.store(lang == Lang::En, Ordering::SeqCst);
+}
+
+fn cur_lang() -> Lang {
+    if LANG_EN.load(Ordering::SeqCst) { Lang::En } else { Lang::Es }
 }
 
 thread_local! {
@@ -25,6 +39,7 @@ thread_local! {
 }
 
 pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> bool {
+    set_lang(lang);
     let Some((rgba, w, h)) = super::decode_png(super::ICON_32) else {
         return false;
     };
@@ -58,7 +73,10 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
     TRAY.with(|s| {
         *s.borrow_mut() = Some(TrayState {
             icon: tray,
+            open,
             start_stop,
+            web,
+            copy,
             quit,
             last: String::new(),
         })
@@ -85,7 +103,7 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
             | TrayIconEvent::Click { .. } => {}
             _ => return,
         }
-        refresh(&c1, lang);
+        refresh(&c1);
         x1.request_repaint();
     }));
 
@@ -123,7 +141,8 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
 }
 
 /// Tooltip and menu texts for the current state. Cheap: it only touches the icon if something changed.
-pub fn refresh(ctrl: &Controller, lang: Lang) {
+pub fn refresh(ctrl: &Controller) {
+    let lang = cur_lang();
     let snap = ctrl.snapshot();
     let cfg = ctrl.config();
     let word = match snap.phase {
@@ -147,7 +166,7 @@ pub fn refresh(ctrl: &Controller, lang: Lang) {
     } else {
         format!("Basalt — {word}")
     };
-    let key = format!("{tip}|{:?}", snap.phase);
+    let key = format!("{tip}|{:?}|{:?}", snap.phase, lang);
     TRAY.with(|s| {
         let mut s = s.borrow_mut();
         let Some(st) = s.as_mut() else { return };
@@ -156,6 +175,9 @@ pub fn refresh(ctrl: &Controller, lang: Lang) {
         }
         st.last = key;
         let _ = st.icon.set_tooltip(Some(&tip));
+        st.open.set_text(t(lang, "tray_open"));
+        st.web.set_text(t(lang, "open_web"));
+        st.copy.set_text(t(lang, "tray_copy_api"));
         let (label, enabled) = match snap.phase {
             Phase::Stopped | Phase::Error => (t(lang, "start"), true),
             Phase::Stopping => (t(lang, "stopping_btn"), false),

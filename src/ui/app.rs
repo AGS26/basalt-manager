@@ -145,6 +145,51 @@ impl BasaltApp {
         self.ctrl.send(Cmd::SetConfig(self.cfg.clone()));
     }
 
+    /// Changes the UI language at run time ("auto" | "es" | "en"): window, tray and controller messages.
+    fn set_language(&mut self, pref: &str) {
+        self.cfg.ui.language = pref.to_string();
+        self.lang = Lang::from_pref(pref);
+        #[cfg(windows)]
+        super::tray::set_lang(self.lang);
+        self.save();
+    }
+
+    // (option_label / choice_label / field_label are free functions below: they are used while the options are
+    // borrowed mutably)
+}
+
+fn pick(lang: Lang, (es, en): (&'static str, &'static str)) -> String {
+    (if lang == Lang::Es { es } else { en }).to_string()
+}
+
+/// Label of an option: the built-in one in the current language for known options whose JSON label is one of the
+/// standard labels (in any language); a custom label from the JSON is kept as is.
+fn option_label(lang: Lang, o: &crate::config::LaunchOption) -> String {
+    match crate::i18n::standard_label(&o.key) {
+        Some((es, en)) if o.label.is_empty() || o.label == es || o.label == en => pick(lang, (es, en)),
+        _ => o.label.clone(),
+    }
+}
+
+/// Label of a choice, translated when it is a standard one (e.g. "Sin drafter" / "No drafter").
+fn choice_label(lang: Lang, c: &crate::config::Choice) -> String {
+    let shown = if c.label.is_empty() { c.value.clone() } else { c.label.clone() };
+    match crate::i18n::standard_choice_label(&c.value) {
+        Some((es, en)) if shown == es || shown == en => pick(lang, (es, en)),
+        _ => shown,
+    }
+}
+
+/// Label of a status field, translated when it is a standard one.
+fn field_label(lang: Lang, f: &crate::config::StatusField) -> String {
+    match crate::i18n::standard_field_label(&f.path) {
+        Some((es, en)) if f.label == es || f.label == en => pick(lang, (es, en)),
+        _ => f.label.clone(),
+    }
+}
+
+impl BasaltApp {
+
     fn hide_to_tray(&mut self) {
         #[cfg(windows)]
         if let Some(h) = self.hwnd {
@@ -818,7 +863,7 @@ impl eframe::App for BasaltApp {
 
         #[cfg(windows)]
         {
-            super::tray::refresh(&self.ctrl, self.lang);
+            super::tray::refresh(&self.ctrl);
             if super::tray::QUIT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 self.quitting = true;
             }
@@ -844,13 +889,18 @@ impl eframe::App for BasaltApp {
                     .inner_margin(egui::Margin { left: 16, right: 16, top: 6, bottom: 16 }),
             )
             .show(ctx, |ui| {
+                if self.view_settings {
+                    // settings view: tabs and the card outline stay fixed, only the card's content scrolls; the
+                    // footer (gear) stays at the bottom
+                    self.settings_view(ui, &snap);
+                    ui.add_space(10.0);
+                    self.footer(ui, &snap);
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if self.view_settings {
-                            // settings view: replaces the normal content; the footer gear goes back
-                            self.settings_view(ui, &snap);
-                        } else {
+                        {
                             self.status_card(ui, &snap, time);
                             ui.add_space(10.0);
                             self.main_button(ui, &snap);
@@ -1081,13 +1131,27 @@ impl BasaltApp {
             }
         });
         ui.add_space(8.0);
+        // the card fills the height left above the footer (gear row: 26 px + 10 px gap); its outline never moves
+        let card_h = (ui.available_height() - 36.0).max(120.0);
+        let inner_h = card_h - 2.0 * CARD_MARGIN - 2.0;
+        let tab = self.tab;
         card(self.translucent).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            match self.tab {
-                SettingsTab::Advanced => self.tab_advanced(ui),
-                SettingsTab::Install => self.tab_install(ui, snap),
-                SettingsTab::About => self.tab_about(ui),
-            }
+            ui.set_height(inner_h);
+            egui::ScrollArea::vertical()
+                .id_salt(("settings-tab", tab as u8))
+                .auto_shrink([false, false])
+                .max_height(inner_h)
+                .show(ui, |ui| {
+                    // keep the content clear of the floating scroll bar on the right
+                    egui::Frame::default().inner_margin(egui::Margin { left: 0, right: 10, top: 0, bottom: 0 }).show(ui, |ui| {
+                        match tab {
+                            SettingsTab::Advanced => self.tab_advanced(ui),
+                            SettingsTab::Install => self.tab_install(ui, snap),
+                            SettingsTab::About => self.tab_about(ui),
+                        }
+                    });
+                });
         });
     }
 
@@ -1097,11 +1161,9 @@ impl BasaltApp {
 
         section(ui, t(lang, "menu_visible"));
         for o in self.cfg.options.iter_mut() {
+            let label = option_label(lang, o);
             changed |= ui
-                .checkbox(
-                    &mut o.visible,
-                    RichText::new(o.label.as_str()).size(13.0).color(FG),
-                )
+                .checkbox(&mut o.visible, RichText::new(label).size(13.0).color(FG))
                 .changed();
         }
         ui.horizontal(|ui| {
@@ -1124,7 +1186,7 @@ impl BasaltApp {
             ui.add_space(10.0);
             section(
                 ui,
-                &format!("{} {}", t(lang, "menu_limit"), o.label.to_lowercase()),
+                &format!("{} {}", t(lang, "menu_limit"), option_label(lang, o).to_lowercase()),
             );
             let current: u64 = o.limit.trim().parse().unwrap_or(*limits.last().unwrap());
             ui.horizontal_wrapped(|ui| {
@@ -1287,6 +1349,26 @@ impl BasaltApp {
                     .size(11.5)
                     .color(FG3),
             );
+        }
+
+        // language: applied at once (no Save needed), independent of the system language
+        ui.add_space(14.0);
+        section(ui, t(lang, "sec_language"));
+        let current = match self.cfg.ui.language.as_str() {
+            "es" => "es",
+            "en" => "en",
+            _ => "auto",
+        };
+        let mut pick: Option<&str> = None;
+        ui.horizontal_wrapped(|ui| {
+            for (value, label) in [("auto", t(lang, "lang_auto")), ("es", "Español"), ("en", "English")] {
+                if chip(ui, label, current == value).clicked() && current != value {
+                    pick = Some(value);
+                }
+            }
+        });
+        if let Some(v) = pick {
+            self.set_language(v);
         }
     }
 
@@ -1504,6 +1586,7 @@ impl BasaltApp {
     fn data_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let Some(status) = &snap.status else { return };
         let comma = self.lang == Lang::Es;
+        let lang = self.lang;
         card(self.translucent).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::Grid::new("data")
@@ -1511,7 +1594,7 @@ impl BasaltApp {
                 .spacing([18.0, 6.0])
                 .show(ui, |ui| {
                     for f in &self.cfg.status_fields {
-                        ui.label(RichText::new(&f.label).size(12.5).color(FG2));
+                        ui.label(RichText::new(field_label(lang, f)).size(12.5).color(FG2));
                         ui.label(
                             RichText::new(api::format_field(status, f, comma))
                                 .monospace()
@@ -1548,6 +1631,7 @@ impl BasaltApp {
             const SIDE: f32 = 44.0;
             const GAP: f32 = 12.0;
             const ROW_H: f32 = 28.0;
+            let lang = self.lang;
             let label_w = self
                 .cfg
                 .options
@@ -1555,7 +1639,7 @@ impl BasaltApp {
                 .filter(|o| o.visible)
                 .map(|o| {
                     ui.painter()
-                        .layout_no_wrap(o.label.clone(), egui::FontId::proportional(13.0), FG2)
+                        .layout_no_wrap(option_label(lang, o), egui::FontId::proportional(13.0), FG2)
                         .size()
                         .x
                 })
@@ -1568,7 +1652,7 @@ impl BasaltApp {
                     ui.painter().text(
                         lr.left_center(),
                         egui::Align2::LEFT_CENTER,
-                        &o.label,
+                        option_label(lang, o),
                         egui::FontId::proportional(13.0),
                         FG2,
                     );
@@ -1587,15 +1671,14 @@ impl BasaltApp {
                                     .choices
                                     .iter()
                                     .find(|c| c.value == o.value)
-                                    .map(|c| if c.label.is_empty() { c.value.clone() } else { c.label.clone() })
+                                    .map(|c| choice_label(lang, c))
                                     .unwrap_or_else(|| o.value.clone());
                                 egui::ComboBox::from_id_salt(&o.key)
                                     .selected_text(current)
                                     .width(w)
                                     .show_ui(ui, |ui| {
                                         for c in &o.choices {
-                                            let label =
-                                                if c.label.is_empty() { c.value.clone() } else { c.label.clone() };
+                                            let label = choice_label(lang, c);
                                             changed |=
                                                 ui.selectable_value(&mut o.value, c.value.clone(), label).changed();
                                         }
@@ -1626,7 +1709,7 @@ impl BasaltApp {
                         let mut c = ui.new_child(
                             egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(side_center, Vec2::splat(20.0))),
                         );
-                        help_button(&mut c, &o.key, &o.label, &help);
+                        help_button(&mut c, &o.key, &option_label(lang, o), &help);
                     }
                 });
                 // notices under the control, aligned with it
@@ -1678,14 +1761,8 @@ impl BasaltApp {
                             .iter()
                             .filter_map(|o| rec.get(&o.key).map(|v| (o, v)))
                             .map(|(o, v)| {
-                                let shown = o.choices.iter().find(|c| &c.value == v).map(|c| {
-                                    if c.label.is_empty() {
-                                        c.value.clone()
-                                    } else {
-                                        c.label.clone()
-                                    }
-                                });
-                                format!("{}: {}", o.label, shown.unwrap_or_else(|| short_tokens(v)))
+                                let shown = o.choices.iter().find(|c| &c.value == v).map(|c| choice_label(self.lang, c));
+                                format!("{}: {}", option_label(self.lang, o), shown.unwrap_or_else(|| short_tokens(v)))
                             })
                             .collect::<Vec<_>>()
                             .join("\n");

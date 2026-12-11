@@ -84,6 +84,38 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
     }
 }
 
+/// Standard (Spanish, English) label of a known launch option. Used to translate labels stored in the JSON.
+pub fn standard_label(key: &str) -> Option<(&'static str, &'static str)> {
+    Some(match key {
+        "context" => ("Contexto", "Context"),
+        "kv" => ("Caché KV", "KV cache"),
+        "drafter" => ("Drafter", "Drafter"),
+        "port" => ("Puerto", "Port"),
+        "vision" => ("Visión", "Vision"),
+        _ => return None,
+    })
+}
+
+/// Standard (Spanish, English) label of a choice value that has words in it.
+pub fn standard_choice_label(value: &str) -> Option<(&'static str, &'static str)> {
+    match value {
+        "off" => Some(("Sin drafter", "No drafter")),
+        _ => None,
+    }
+}
+
+/// Standard (Spanish, English) label of a status field, by its path.
+pub fn standard_field_label(path: &str) -> Option<(&'static str, &'static str)> {
+    Some(match path {
+        "model" => ("Modelo", "Model"),
+        "context.max_positions" => ("Contexto", "Context"),
+        "uptime_s" => ("Activo", "Uptime"),
+        "activity.requests" => ("Peticiones", "Requests"),
+        "machine.gpu.power_w" => ("Potencia", "Power"),
+        _ => return None,
+    })
+}
+
 pub fn t(lang: Lang, key: &str) -> &'static str {
     let es = lang == Lang::Es;
     macro_rules! s {
@@ -204,6 +236,8 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Highest value the slider offers. The real ceiling depends on the loaded model and the available memory."
         ),
         "sec_data" => s!("Datos del servidor", "Server data"),
+        "sec_language" => s!("Idioma", "Language"),
+        "lang_auto" => s!("Automático (sistema)", "Automatic (system)"),
         "sec_close" => s!("Al cerrar la ventana con Basalt en marcha", "When closing the window while Basalt runs"),
         "close_tray" => s!("Minimizar a la bandeja", "Minimize to the tray"),
         "close_tray_desc" => s!(
