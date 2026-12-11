@@ -1,0 +1,8 @@
+{
+  "service": "basalt", "model": {"id": "qwen4", "file": "x.basalt"},
+  "uptime_s": "125",
+  "context": {"max_positions": "lots"},
+  "activity": {"requests": [1, 2]},
+  "last_timings": {"predicted_per_second": "fast"},
+  "machine": [{"gpu": {"used_mib": 1}}]
+}

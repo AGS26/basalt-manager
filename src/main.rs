@@ -1,0 +1,40 @@
+// Basalt Manager: lightweight controller for the local Basalt server (start/stop, status, launch settings).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod api;
+mod autotest;
+mod cli;
+mod config;
+mod controller;
+mod i18n;
+mod launcher;
+mod platform;
+mod probe;
+mod recommend;
+mod ui;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if cli::is_cli(args.first().map(String::as_str)) {
+        platform::attach_console();
+        std::process::exit(cli::run(&args));
+    }
+    // --snapshot FILE.png: saves a screenshot of the window and exits (to review the look)
+    let snapshot = args
+        .iter()
+        .position(|a| a == "--snapshot")
+        .and_then(|i| args.get(i + 1))
+        .map(std::path::PathBuf::from);
+    let _guard = if snapshot.is_none() {
+        match platform::single_instance() {
+            Some(g) => Some(g),
+            None => {
+                platform::show_other_instance();
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    ui::run(snapshot);
+}

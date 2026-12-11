@@ -1,0 +1,4 @@
+/target
+*.png.tmp
+# local runtime configuration (portable mode) — see basalt-manager.example.json
+/basalt-manager.json

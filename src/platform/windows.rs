@@ -1,0 +1,373 @@
+//! Windows: processes (Toolhelp), port -> PID (GetExtendedTcpTable), clipboard, windows, single instance.
+
+use super::ProcInfo;
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::NetworkManagement::IpHelper::*;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+use windows_sys::Win32::System::Threading::*;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn wide(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(Some(0))
+        .collect()
+}
+
+/// No console window for child processes.
+pub fn no_window(cmd: &mut Command) {
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+/// Basalt started by the app: no window and in its own group (it does not get the Ctrl+C of a console that starts it).
+/// Also, this app's std handles stop being inheritable: otherwise Basalt would inherit the pipe of whoever
+/// ran `Basalt.exe start` (a .bat, PowerShell) and that console would wait until Basalt exits.
+pub fn detach(cmd: &mut Command) {
+    use windows_sys::Win32::System::Console::*;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    unsafe {
+        for std in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let h = GetStdHandle(std);
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+}
+
+pub fn processes() -> Vec<ProcInfo> {
+    let mut out = vec![];
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut e) != 0 {
+            loop {
+                out.push(ProcInfo {
+                    pid: e.th32ProcessID,
+                    ppid: e.th32ParentProcessID,
+                });
+                if Process32NextW(snap, &mut e) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+pub fn exe_path(pid: u32) -> Option<PathBuf> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
+
+pub fn process_alive(pid: u32) -> bool {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        ok && code == STILL_ACTIVE as u32
+    }
+}
+
+pub fn kill(pid: u32) -> bool {
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let ok = TerminateProcess(h, 1) != 0;
+        CloseHandle(h);
+        ok
+    }
+}
+
+/// PID listening on the TCP port (IPv4).
+pub fn listener_pid(port: u16) -> Option<u32> {
+    unsafe {
+        let mut size = 0u32;
+        let af = windows_sys::Win32::Networking::WinSock::AF_INET as u32;
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            af,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        );
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize + 1024];
+        size = buf.len() as u32;
+        if GetExtendedTcpTable(
+            buf.as_mut_ptr() as *mut c_void,
+            &mut size,
+            0,
+            af,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        ) != 0
+        {
+            return None;
+        }
+        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        rows.iter()
+            .find(|r| u16::from_be((r.dwLocalPort & 0xffff) as u16) == port)
+            .map(|r| r.dwOwningPid)
+    }
+}
+
+/// (for file names "20261211-203912", for the log "2026-12-11 20:39:12")
+pub fn local_timestamp() -> (String, String) {
+    let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    (
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        ),
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        ),
+    )
+}
+
+pub fn total_ram_mib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::*;
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| m.ullTotalPhys / (1024 * 1024))
+}
+
+pub fn system_is_spanish() -> bool {
+    let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+    (id & 0x3ff) == 0x0a
+}
+
+pub fn copy_text(text: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+    let data: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let bytes = data.len() * 2;
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        let mut ok = false;
+        if !mem.is_null() {
+            let p = GlobalLock(mem) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+                GlobalUnlock(mem);
+                ok = !SetClipboardData(windows_sys::Win32::System::Ole::CF_UNICODETEXT as u32, mem)
+                    .is_null();
+            }
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+/// Opens a URL or a path with the associated program.
+pub fn open(target: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let (verb, file) = (wide("open"), wide(target));
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    r as isize > 32
+}
+
+/// Console mode (start/stop/status) in a "windows" subsystem executable: uses the redirected output if there is one;
+/// otherwise attaches to the console of whoever launched it.
+pub fn attach_console() {
+    use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::System::Console::*;
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !out.is_null() && out != INVALID_HANDLE_VALUE {
+            return; // output redirected to a file or pipe: good as is
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        let name = wide("CONOUT$");
+        let h = CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if h != INVALID_HANDLE_VALUE {
+            SetStdHandle(STD_OUTPUT_HANDLE, h);
+            SetStdHandle(STD_ERROR_HANDLE, h);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- window and single instance
+
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub const WINDOW_TITLE: &str = "Basalt";
+
+/// Named mutex. None if another instance already exists.
+pub struct InstanceGuard(HANDLE);
+unsafe impl Send for InstanceGuard {}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+pub fn single_instance() -> Option<InstanceGuard> {
+    let name = wide("Local\\BasaltManager.SingleInstance");
+    unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if h.is_null() {
+            return Some(InstanceGuard(h)); // without a mutex nothing is blocked
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(h);
+            return None;
+        }
+        Some(InstanceGuard(h))
+    }
+}
+
+struct Search {
+    exe: Option<PathBuf>,
+    found: HWND,
+}
+
+unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let s = &mut *(lparam as *mut Search);
+    let mut buf = [0u16; 64];
+    let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if n <= 0 || String::from_utf16_lossy(&buf[..n as usize]) != WINDOW_TITLE {
+        return 1;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == std::process::id() {
+        return 1;
+    }
+    let same_exe = match (&s.exe, exe_path(pid)) {
+        (Some(a), Some(b)) => a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy()),
+        _ => false,
+    };
+    if same_exe {
+        s.found = hwnd;
+        return 0;
+    }
+    1
+}
+
+/// Brings the other instance's window to the front (even if hidden in the tray).
+pub fn show_other_instance() -> bool {
+    let mut s = Search {
+        exe: std::env::current_exe().ok(),
+        found: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), &mut s as *mut Search as LPARAM);
+        if s.found.is_null() {
+            return false;
+        }
+        show_window(s.found as isize);
+    }
+    true
+}
+
+pub fn show_window(hwnd: isize) {
+    let h = hwnd as HWND;
+    unsafe {
+        ShowWindow(
+            h,
+            if IsIconic(h) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        SetForegroundWindow(h);
+    }
+}
+
+pub fn hide_window(hwnd: isize) {
+    unsafe { ShowWindow(hwnd as HWND, SW_HIDE) };
+}
+
+pub fn window_visible(hwnd: isize) -> bool {
+    unsafe { IsWindowVisible(hwnd as HWND) != 0 && IsIconic(hwnd as HWND) == 0 }
+}
+
+/// Borderless window: Windows 11 rounded corners and shadow (extending the frame by 1 px brings back the DWM shadow).
+pub fn borderless_chrome(hwnd: isize) {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    use windows_sys::Win32::UI::Controls::MARGINS;
+    let round: i32 = DWMWCP_ROUND;
+    let margins = MARGINS { cxLeftWidth: 1, cxRightWidth: 1, cyTopHeight: 1, cyBottomHeight: 1 };
+    unsafe {
+        DwmSetWindowAttribute(hwnd as HWND, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &round as *const i32 as *const c_void, 4);
+        DwmExtendFrameIntoClientArea(hwnd as HWND, &margins);
+    }
+}
+
+/// Dark title bar.
+pub fn dark_title_bar(hwnd: isize) {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    let on: i32 = 1;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as HWND,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &on as *const i32 as *const c_void,
+            4,
+        );
+    }
+}

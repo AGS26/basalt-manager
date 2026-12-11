@@ -1,0 +1,73 @@
+{
+  "basalt_dir": "C:\\path\\to\\basalt-v0.7.3-windows-x64",
+  "executable": "",
+  "model": "C:\\path\\to\\models\\Qwen4-35B-A3B-NVFP4.basalt",
+  "model_flag": "--model",
+  "serve_args": ["serve"],
+  "host": "127.0.0.1",
+  "env_path_prepend": [
+    "C:\\path\\to\\basalt-v0.7.3-windows-x64\\.venv\\Lib\\site-packages\\nvidia\\cu13\\bin\\x86_64"
+  ],
+  "log_dir": "",
+  "options": [
+    {
+      "key": "context", "label": "Context", "flag": "--max-context", "value": "131072",
+      "choices": [
+        {"value": "32768", "label": "32K"},
+        {"value": "65536", "label": "64K"},
+        {"value": "131072", "label": "128K"},
+        {"value": "262144", "label": "256K"},
+        {"value": "524288", "label": "512K"},
+        {"value": "786432", "label": "768K"},
+        {"value": "1048576", "label": "1M"}
+      ],
+      "widget": "slider", "limit": "262144", "hide_help": true, "visible": true
+    },
+    {
+      "key": "kv", "label": "KV cache", "flag": "--kv", "value": "int8",
+      "choices": [
+        {"value": "int8", "label": "int8"},
+        {"value": "nvfp4", "label": "nvfp4"},
+        {"value": "k8v4", "label": "k8v4"},
+        {"value": "fp16", "label": "fp16"}
+      ],
+      "visible": true
+    },
+    {
+      "key": "drafter", "label": "Drafter", "flag": "--drafter", "value": "dflash2",
+      "choices": [
+        {"value": "dflash2", "label": "DFlash 2"},
+        {"value": "mtp", "label": "MTP"},
+        {"value": "off", "label": "No drafter", "args": ["--spec", "0"]}
+      ],
+      "visible": true
+    },
+    {
+      "key": "port", "label": "Port", "flag": "--port", "value": "8080",
+      "choices": [], "visible": true
+    },
+    {
+      "key": "vision", "label": "Vision", "flag": "--vision", "value": "dynamic",
+      "choices": [
+        {"value": "dynamic", "label": "dynamic"},
+        {"value": "off", "label": "off"},
+        {"value": "cpu", "label": "cpu"}
+      ],
+      "visible": true
+    }
+  ],
+  "extra_args": [
+    "--alias", "qwen4",
+    "--ple-io", "direct",
+    "--expert-profile-save", "C:\\path\\to\\qwen4.prof"
+  ],
+  "autotest": {
+    "vary": [
+      {"key": "drafter", "values": ["dflash2", "mtp"]},
+      {"key": "kv", "values": ["int8", "nvfp4"]}
+    ],
+    "tie_percent": 5.0
+  },
+  "tested_version": "0.7.3",
+  "ui": {"language": "auto", "backdrop": "acrylic", "close_action": "tray", "show_status": false}
+}

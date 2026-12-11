@@ -1,0 +1,4 @@
+# Same line endings on every platform (developed on Windows and Linux)
+* text=auto eol=lf
+*.ico binary
+*.png binary

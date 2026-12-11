@@ -1,0 +1,337 @@
+//! Tolerant HTTP client. Only /health and /v1/models (standard) decide whether Basalt is up; /v1/status is read as
+//! generic JSON through paths, so a new, renamed or missing field never breaks anything: it shows as "—".
+
+use crate::config::{Config, StatusField};
+use serde_json::Value;
+use std::time::Duration;
+
+#[derive(Clone, Debug, Default)]
+pub struct Health {
+    /// Something answers HTTP on the port.
+    pub reachable: bool,
+    pub loaded: Option<bool>,
+    pub loading: Option<bool>,
+    /// The server is starting and has not registered the model yet (503 "starting").
+    pub starting: bool,
+    pub percent: Option<f64>,
+    pub model: Option<String>,
+    pub max_context: Option<u64>,
+}
+
+fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout(timeout).build()
+}
+
+fn body_json(resp: ureq::Response) -> Value {
+    resp.into_string()
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null)
+}
+
+pub fn health(cfg: &Config) -> Health {
+    let base = cfg.base_url();
+    let a = agent(Duration::from_millis(1500));
+    let v = match a.get(&format!("{base}/health")).call() {
+        Ok(r) => body_json(r),
+        Err(ureq::Error::Status(503, r)) => {
+            let v = body_json(r);
+            let mut h = from_health_json(&v);
+            h.reachable = true;
+            h.starting = h.loading != Some(true);
+            return h;
+        }
+        Err(ureq::Error::Status(_, _)) => Value::Null, // unknown shape: try the standard endpoint
+        Err(ureq::Error::Transport(_)) => return Health::default(),
+    };
+    if v.is_object() && (v.get("loaded").is_some() || v.get("status").is_some()) {
+        let mut h = from_health_json(&v);
+        h.reachable = true;
+        return h;
+    }
+    // Plan B: the OpenAI endpoint. If it answers, the server is up even if we know nothing else.
+    match a.get(&format!("{base}/v1/models")).call() {
+        Ok(_) => Health {
+            reachable: true,
+            ..Default::default()
+        },
+        Err(ureq::Error::Status(..)) => Health {
+            reachable: true,
+            ..Default::default()
+        },
+        Err(_) => Health::default(),
+    }
+}
+
+pub fn from_health_json(v: &Value) -> Health {
+    Health {
+        reachable: false,
+        loaded: v.get("loaded").and_then(Value::as_bool),
+        loading: v.get("loading").and_then(Value::as_bool),
+        starting: v.get("status").and_then(Value::as_str) == Some("starting"),
+        percent: v.get("percent").and_then(Value::as_f64),
+        model: v.get("model").and_then(Value::as_str).map(str::to_string),
+        max_context: v.get("max_context").and_then(Value::as_u64),
+    }
+}
+
+pub fn status(cfg: &Config) -> Option<Value> {
+    agent(Duration::from_millis(2000))
+        .get(&format!("{}/v1/status", cfg.base_url()))
+        .call()
+        .ok()
+        .map(body_json)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Unload {
+    Done,
+    Busy,
+    NotFound,
+    Failed(String),
+}
+
+fn post(url: &str, body: &str, timeout: Duration) -> Unload {
+    match agent(timeout)
+        .post(url)
+        .set("Content-Type", "application/json")
+        .send_string(body)
+    {
+        Ok(_) => Unload::Done,
+        Err(ureq::Error::Status(409, _)) => Unload::Busy,
+        Err(ureq::Error::Status(404, _)) | Err(ureq::Error::Status(405, _)) => Unload::NotFound,
+        Err(ureq::Error::Status(code, r)) => Unload::Failed(format!(
+            "HTTP {code}: {}",
+            r.into_string().unwrap_or_default()
+        )),
+        Err(e) => Unload::Failed(e.to_string()),
+    }
+}
+
+/// Unloads the model (the engine saves its profile). /unload and, if missing, /v1/unload (the one Basalt's web UI uses).
+pub fn unload(cfg: &Config, model: Option<&str>) -> Unload {
+    let base = cfg.base_url();
+    match post(&format!("{base}/unload"), "{}", Duration::from_secs(120)) {
+        Unload::NotFound => {
+            let body = serde_json::json!({ "model": model.unwrap_or("") }).to_string();
+            post(
+                &format!("{base}/v1/unload"),
+                &body,
+                Duration::from_secs(120),
+            )
+        }
+        other => other,
+    }
+}
+
+/// Sends a message (no streaming, temperature 0, no reasoning) and returns the generation speed in tok/s.
+/// Uses `timings.predicted_per_second` when the server provides it (llama.cpp and Basalt); otherwise generated tokens / total time.
+pub fn chat_speed(cfg: &Config, model: &str, prompt: &str, max_tokens: u32) -> Result<f64, String> {
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "reasoning_effort": "none",
+        "stream": false,
+    });
+    let t0 = std::time::Instant::now();
+    let resp = agent(Duration::from_secs(300))
+        .post(&format!("{}/v1/chat/completions", cfg.base_url()))
+        .set("Content-Type", "application/json")
+        .send_string(&body.to_string())
+        .map_err(|e| match e {
+            ureq::Error::Status(code, r) => format!(
+                "HTTP {code}: {}",
+                r.into_string()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            ),
+            e => e.to_string(),
+        })?;
+    let wall = t0.elapsed().as_secs_f64();
+    let v = body_json(resp);
+    if let Some(tps) = lookup(&v, "timings.predicted_per_second")
+        .and_then(num)
+        .filter(|x| *x > 0.0)
+    {
+        return Ok(tps);
+    }
+    let n = lookup(&v, "usage.completion_tokens")
+        .and_then(num)
+        .unwrap_or(0.0);
+    if n > 0.0 && wall > 0.0 {
+        Ok(n / wall)
+    } else {
+        Err("response without tokens".into())
+    }
+}
+
+/// Value at a dotted path ("machine.gpu.used_mib"). Numeric indexes are allowed ("gpus.0.name").
+pub fn lookup<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = v;
+    for part in path.split('.').filter(|p| !p.is_empty()) {
+        cur = match cur {
+            Value::Object(m) => m.get(part)?,
+            Value::Array(a) => a.get(part.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    (!cur.is_null()).then_some(cur)
+}
+
+fn num(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+fn group(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('\u{202f}');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Text for a data field. Never fails: anything missing or mismatched shows as "—".
+/// `comma`: use a decimal comma (Spanish).
+pub fn format_field(status: &Value, f: &StatusField, comma: bool) -> String {
+    const NONE: &str = "—";
+    let Some(v) = lookup(status, &f.path) else {
+        return NONE.into();
+    };
+    let total = (!f.total_path.is_empty())
+        .then(|| lookup(status, &f.total_path).and_then(num))
+        .flatten();
+    let n = num(v);
+    let d = |s: String| if comma { s.replace('.', ",") } else { s };
+    let text = match (f.format.as_str(), n) {
+        ("tokens", Some(x)) => {
+            let x = x as u64;
+            if x >= 1024 && x % 1024 == 0 {
+                format!("{} ({}K)", group(x), x / 1024)
+            } else {
+                group(x)
+            }
+        }
+        ("duration", Some(x)) => {
+            let s = x as u64;
+            match s {
+                0..=59 => format!("{s} s"),
+                60..=3599 => format!("{} min {} s", s / 60, s % 60),
+                _ => format!("{} h {} min", s / 3600, (s % 3600) / 60),
+            }
+        }
+        ("tps", Some(x)) => d(format!("{x:.1} tok/s")),
+        ("mib", Some(x)) => match total {
+            Some(t) => format!("{} / {} MiB", group(x as u64), group(t as u64)),
+            None => format!("{} MiB", group(x as u64)),
+        },
+        ("gib", Some(x)) => match total {
+            Some(t) => d(format!("{x:.1} / {t:.1} GiB")),
+            None => d(format!("{x:.1} GiB")),
+        },
+        ("celsius", Some(x)) => format!("{x:.0} °C"),
+        ("watts", Some(x)) => format!("{x:.0} W"),
+        ("percent", Some(x)) => format!("{x:.0} %"),
+        (_, _) => match v {
+            Value::String(s) => s.clone(),
+            Value::Number(x) => x.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => return NONE.into(),
+        },
+    };
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_status_fields;
+
+    fn load(name: &str) -> Value {
+        let text = match name {
+            "full" => include_str!("../tests/fixtures/status-full.json"),
+            "partial" => include_str!("../tests/fixtures/status-partial.json"),
+            _ => include_str!("../tests/fixtures/status-changed.json"),
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn full_status() {
+        let v = load("full");
+        let f = default_status_fields();
+        let out: Vec<String> = f.iter().map(|x| format_field(&v, x, true)).collect();
+        assert_eq!(out[0], "qwen4");
+        assert!(out[3].contains(','), "coma decimal: {}", out[3]);
+        assert!(out[1].contains("128K"), "{}", out[1]);
+        assert!(out[3].ends_with("tok/s"));
+        assert!(out[6].contains("MiB") && out[6].contains('/'));
+        assert!(out[9].contains("GiB"));
+    }
+
+    #[test]
+    fn partial_status_never_fails() {
+        let v = load("partial");
+        for f in default_status_fields() {
+            let _ = format_field(&v, &f, true);
+        }
+        let gpu = default_status_fields()
+            .into_iter()
+            .find(|f| f.path == "machine.gpu.used_mib")
+            .unwrap();
+        assert_eq!(format_field(&v, &gpu, true), "—");
+        let model = default_status_fields()
+            .into_iter()
+            .find(|f| f.path == "model")
+            .unwrap();
+        assert_eq!(
+            format_field(&v, &model, true),
+            "qwen4.5-test",
+            "el texto no se toca"
+        );
+    }
+
+    #[test]
+    fn changed_types_never_fail() {
+        let v = load("changed");
+        let out: Vec<String> = default_status_fields()
+            .iter()
+            .map(|f| format_field(&v, f, false))
+            .collect();
+        assert_eq!(out.len(), 10);
+        // uptime arrives as numeric text: accepted
+        assert!(out[2].contains("min") || out[2].contains('s'));
+        // machine is a list instead of an object: "—"
+        assert_eq!(out[6], "—");
+    }
+
+    #[test]
+    fn missing_path() {
+        let v = load("full");
+        let f = StatusField {
+            label: "x".into(),
+            path: "no.existe".into(),
+            ..Default::default()
+        };
+        assert_eq!(format_field(&v, &f, true), "—");
+    }
+
+    #[test]
+    fn health_shapes() {
+        let h = from_health_json(
+            &serde_json::json!({"status":"ok","loaded":true,"loading":false,"max_context":131072,"model":"qwen4"}),
+        );
+        assert_eq!(h.loaded, Some(true));
+        assert_eq!(h.max_context, Some(131072));
+        let h = from_health_json(&serde_json::json!({"status":"starting"}));
+        assert!(h.starting);
+    }
+}

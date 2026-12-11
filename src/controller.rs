@@ -1,0 +1,443 @@
+//! Background thread that polls Basalt and runs start/stop. The UI and the tray only send commands and read
+//! a snapshot of the state, so they work the same whether the window is visible or hidden.
+
+use crate::api::{self, Health};
+use crate::config::Config;
+use crate::i18n::{t, Lang};
+use crate::launcher;
+use crate::probe::{self, ProbeResult};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Phase {
+    #[default]
+    Stopped,
+    Starting,
+    Running,
+    /// Server up with the model unloaded (e.g. from the web UI).
+    Idle,
+    Stopping,
+    Error,
+    /// Performance test running (starts and stops Basalt several times).
+    Testing,
+}
+
+impl Phase {
+    /// Is there a live Basalt server (or one starting/stopping)?
+    pub fn active(self) -> bool {
+        matches!(
+            self,
+            Phase::Starting | Phase::Running | Phase::Idle | Phase::Stopping | Phase::Testing
+        )
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub phase: Phase,
+    pub health: Health,
+    pub status: Option<Value>,
+    pub log_line: Option<String>,
+    /// (is error, text)
+    pub message: Option<(bool, String)>,
+    pub probe: Option<ProbeResult>,
+    pub probing: bool,
+    pub problems: Vec<String>,
+    pub log_path: Option<PathBuf>,
+    /// Counter of completed stops (for "Quit and stop").
+    pub stops: u32,
+    /// Hardware detected at startup (for Auto's recommendation).
+    pub hw: Option<crate::recommend::Hw>,
+    /// Test progress (0..1, text).
+    pub test: Option<(f32, String)>,
+    /// Result of the last test and a counter (the UI saves it to the JSON when it changes).
+    pub test_result: Option<crate::config::AutoRec>,
+    pub test_done: u32,
+}
+
+pub enum Cmd {
+    Start,
+    Stop,
+    SetConfig(Config),
+    Probe,
+    Test,
+}
+
+#[derive(Clone)]
+pub struct Controller {
+    shared: Arc<Mutex<Snapshot>>,
+    tx: Sender<Cmd>,
+    cancel: Arc<AtomicBool>,
+    #[cfg_attr(not(windows), allow(dead_code))] // used by the tray (Windows only for now)
+    cfg: Arc<Mutex<Config>>,
+}
+
+type Notify = Arc<dyn Fn() + Send + Sync>;
+
+impl Controller {
+    pub fn new(cfg: Config, lang: Lang, notify: Notify) -> Self {
+        let shared = Arc::new(Mutex::new(Snapshot::default()));
+        let cfg = Arc::new(Mutex::new(cfg));
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let w = Worker {
+            shared: shared.clone(),
+            cfg: cfg.clone(),
+            lang,
+            notify,
+            child: None,
+            cancel: cancel.clone(),
+        };
+        std::thread::Builder::new()
+            .name("basalt-controller".into())
+            .spawn(move || w.run(rx))
+            .expect("controller thread");
+        Controller {
+            shared,
+            tx,
+            cancel,
+            cfg,
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.shared.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn phase(&self) -> Phase {
+        self.shared.lock().map(|s| s.phase).unwrap_or_default()
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        if matches!(cmd, Cmd::Test) {
+            self.cancel.store(false, Ordering::SeqCst);
+        }
+        let _ = self.tx.send(cmd);
+    }
+
+    /// Cancels the running test (the thread is busy with it, so this goes through a flag, not the channel).
+    pub fn cancel_test(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn config(&self) -> Config {
+        self.cfg.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+}
+
+struct Worker {
+    shared: Arc<Mutex<Snapshot>>,
+    cfg: Arc<Mutex<Config>>,
+    lang: Lang,
+    notify: Notify,
+    child: Option<Child>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Worker {
+    fn cfg(&self) -> Config {
+        self.cfg.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Snapshot)) {
+        if let Ok(mut s) = self.shared.lock() {
+            f(&mut s);
+        }
+        (self.notify)();
+    }
+
+    fn phase(&self) -> Phase {
+        self.shared.lock().map(|s| s.phase).unwrap_or_default()
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<Cmd>) {
+        let hw = crate::recommend::detect();
+        self.update(|s| s.hw = Some(hw));
+        self.probe();
+        self.poll();
+        loop {
+            let interval = if self.phase().active() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(4)
+            };
+            match rx.recv_timeout(interval) {
+                Ok(Cmd::Start) => self.start(),
+                Ok(Cmd::Stop) => self.stop(),
+                Ok(Cmd::Probe) => self.probe(),
+                Ok(Cmd::Test) => self.test(),
+                Ok(Cmd::SetConfig(c)) => {
+                    let old = self.cfg();
+                    let reprobe = old.basalt_dir != c.basalt_dir
+                        || old.executable != c.executable
+                        || old.env_path_prepend != c.env_path_prepend
+                        || old.serve_args != c.serve_args;
+                    if let Ok(mut g) = self.cfg.lock() {
+                        *g = c;
+                    }
+                    if reprobe {
+                        self.probe();
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            self.poll();
+        }
+    }
+
+    fn probe(&mut self) {
+        self.update(|s| s.probing = true);
+        let cfg = self.cfg();
+        let p = probe::run(&cfg);
+        let problems = probe::preflight(&cfg, &p, self.lang);
+        self.update(|s| {
+            s.probe = Some(p);
+            s.problems = problems;
+            s.probing = false;
+        });
+    }
+
+    fn poll(&mut self) {
+        let cfg = self.cfg();
+        let h = api::health(&cfg);
+        let mut exited = false;
+        if let Some(c) = self.child.as_mut() {
+            if let Ok(Some(_)) = c.try_wait() {
+                self.child = None;
+                exited = true;
+            }
+        }
+        let prev = self.phase();
+        let phase = if h.reachable {
+            match (h.loaded, h.loading) {
+                (Some(true), _) => Phase::Running,
+                (_, Some(true)) => Phase::Starting,
+                _ if h.starting => Phase::Starting,
+                (Some(false), _) => Phase::Idle,
+                _ => Phase::Running, // unknown shape but it answers: up
+            }
+        } else if self.child.is_some() {
+            Phase::Starting
+        } else if exited && prev == Phase::Starting {
+            Phase::Error
+        } else if prev == Phase::Error {
+            Phase::Error
+        } else {
+            Phase::Stopped
+        };
+        let status = if phase == Phase::Running && cfg.ui.show_status {
+            api::status(&cfg)
+        } else {
+            None
+        };
+        let log_path = launcher::latest_log(&cfg);
+        let log_line = if matches!(phase, Phase::Starting | Phase::Error) {
+            log_path.as_deref().and_then(launcher::last_line)
+        } else {
+            None
+        };
+        let lang = self.lang;
+        self.update(|s| {
+            if phase == Phase::Error && prev == Phase::Starting {
+                s.message = Some((
+                    true,
+                    format!(
+                        "{}: {}",
+                        t(lang, "exited"),
+                        log_line.clone().unwrap_or_default()
+                    ),
+                ));
+            }
+            // once loaded, old errors are cleared; notices (skipped flags) stay
+            if phase == Phase::Running
+                && prev != Phase::Running
+                && s.message.as_ref().map_or(false, |m| m.0)
+            {
+                s.message = None;
+            }
+            s.phase = phase;
+            s.health = h;
+            s.status = status;
+            s.log_line = log_line;
+            s.log_path = log_path;
+        });
+    }
+
+    fn start(&mut self) {
+        if matches!(
+            self.phase(),
+            Phase::Running | Phase::Starting | Phase::Stopping
+        ) {
+            return;
+        }
+        let cfg = self.cfg();
+        // the installation may have changed (Basalt update): check again
+        let stale = {
+            let s = self
+                .shared
+                .lock()
+                .map(|s| s.probe.clone())
+                .unwrap_or_default();
+            s.map_or(true, |p| {
+                p.executable != cfg.executable() || p.version.is_none()
+            })
+        };
+        if stale {
+            self.probe();
+        }
+        let p = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|s| s.probe.clone())
+            .unwrap_or_default();
+        let lang = self.lang;
+        match launcher::start(&cfg, &p, lang) {
+            Ok(started) => {
+                let mut notes = vec![];
+                if !started.skipped.is_empty() {
+                    notes.push(format!(
+                        "{}: {}",
+                        t(lang, "skipped"),
+                        started.skipped.join(", ")
+                    ));
+                }
+                if !started.unknown_extra.is_empty() {
+                    notes.push(format!(
+                        "{}: {}",
+                        t(lang, "unknown_extra"),
+                        started.unknown_extra.join(" ")
+                    ));
+                }
+                self.child = Some(started.child);
+                self.update(|s| {
+                    s.phase = Phase::Starting;
+                    s.message = (!notes.is_empty()).then(|| (false, notes.join("\n")));
+                    s.log_path = Some(started.log);
+                });
+            }
+            Err(e) => self.update(|s| {
+                s.phase = Phase::Error;
+                s.message = Some((true, e));
+            }),
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.phase() == Phase::Stopping {
+            return;
+        }
+        self.update(|s| {
+            s.phase = Phase::Stopping;
+            s.message = None;
+        });
+        let cfg = self.cfg();
+        let known = self.child.as_ref().map(|c| c.id());
+        let shared = self.shared.clone();
+        let notify = self.notify.clone();
+        let report = launcher::stop(&cfg, known, self.lang, &|msg: &str| {
+            if let Ok(mut s) = shared.lock() {
+                s.message = Some((false, msg.to_string()));
+            }
+            notify();
+        });
+        if let Some(mut c) = self.child.take() {
+            let _ = c.wait();
+        }
+        let (err, text) = launcher::stop_summary(&report, self.lang);
+        self.update(|s| {
+            s.phase = if report.foreign || report.still_listening {
+                Phase::Error
+            } else {
+                Phase::Stopped
+            };
+            s.message = Some((err, text));
+            s.status = None;
+            s.stops += 1;
+        });
+    }
+
+    fn test(&mut self) {
+        let lang = self.lang;
+        if self.phase().active() {
+            self.update(|s| s.message = Some((true, t(lang, "test_needs_stop").into())));
+            return;
+        }
+        let cfg = self.cfg();
+        let p = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|s| s.probe.clone())
+            .unwrap_or_default();
+        let hw = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|s| s.hw.clone())
+            .unwrap_or_default();
+        let base = crate::recommend::estimate(&cfg, &hw);
+        self.update(|s| {
+            s.phase = Phase::Testing;
+            s.message = None;
+            s.test = Some((0.0, String::new()));
+        });
+        let shared = self.shared.clone();
+        let notify = self.notify.clone();
+        let result = crate::autotest::run(
+            &cfg,
+            &p,
+            lang,
+            &base,
+            &self.cancel,
+            &|f: f32, label: String| {
+                if let Ok(mut s) = shared.lock() {
+                    s.test = Some((f.clamp(0.0, 1.0), label));
+                }
+                notify();
+            },
+        );
+        self.update(|s| {
+            s.phase = Phase::Stopped;
+            s.test = None;
+            s.stops += 1;
+            match result {
+                Ok(rec) => {
+                    let best = rec
+                        .results
+                        .iter()
+                        .filter_map(|r| r.tok_s.map(|x| (r, x)))
+                        .find(|(r, _)| r.values.iter().all(|(k, v)| rec.values.get(k) == Some(v)))
+                        .map(|(r, x)| {
+                            format!(
+                                "{} ({x:.1} tok/s)",
+                                r.values.values().cloned().collect::<Vec<_>>().join(" · ")
+                            )
+                        })
+                        .unwrap_or_default();
+                    s.message = Some((
+                        false,
+                        format!(
+                            "{}: {best}. {}",
+                            t(lang, "test_done"),
+                            t(lang, "test_apply")
+                        ),
+                    ));
+                    s.test_result = Some(rec);
+                    s.test_done += 1;
+                }
+                // cancelling is the user's choice: a neutral notice, not an error
+                Err(e) => s.message = Some((!self.cancel.load(Ordering::SeqCst), e)),
+            }
+        });
+    }
+}

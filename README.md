@@ -1,0 +1,123 @@
+# Basalt Manager
+
+An unofficial, lightweight desktop manager for the [Basalt](https://basalt.jgulfo.com) local inference server.
+Start and stop Basalt, see whether it is up and where, pick the launch settings, and let it measure the best ones for
+your machine — without a terminal.
+
+Basalt's own web console (served by Basalt while it runs) stays the place for deep monitoring; Basalt Manager handles
+the process around it: launching, stopping, configuration and status at a glance.
+
+> Status: v0.1, Windows 10/11 x64. Linux (Fedora, Arch-based) is planned: the core is portable and
+> `cargo check --target x86_64-unknown-linux-gnu` passes, but the tray and single-instance parts are still stubs there.
+
+## Features
+
+- **Start / stop** in one button. Stopping first unloads the model cleanly (Basalt saves its expert profile), retries
+  while Basalt is busy, then closes the process tree. Only processes whose executable lives in the configured Basalt
+  folder are ever closed.
+- **Status**: stopped / loading (with %) / running, the server URL and the API URL with copy buttons, and optionally live
+  data from `/v1/status` (model, context, uptime, last decode/prefill speed, VRAM, GPU temperature and power, RAM).
+- **Launch settings** as controls: a snapping context slider and dropdowns for KV cache, drafter, port and vision, each
+  with a "?" explaining what it does and when to pick each value.
+- **Auto**: applies recommended settings — estimated instantly from the hardware (VRAM, RAM), or measured by the test.
+- **Test**: starts Basalt with several drafter × KV-cache combinations, measures the generation speed of each with fixed
+  prompts and keeps the best as Auto's recommendation (~5 min). Click the progress bar to stop it.
+- **System tray**: closing the window while Basalt runs can minimize to the tray, quit and stop Basalt, or quit and leave
+  Basalt running (Settings → Advanced).
+- **Settings view** (gear): visible settings, context limit (128K…1M), close behaviour, installation paths, about.
+- **Command line** in the same executable: `Basalt.exe start | stop | status | args | test`.
+- Dark, frameless window in the style of basalt.jgulfo.com, with Windows 11 acrylic and rounded corners.
+- English and Spanish UI (follows the system language).
+
+## Designed to survive Basalt updates
+
+The app hard-codes nothing about Basalt beyond its most stable surface:
+
+- **Launch flags are data, not code**: every setting in `basalt-manager.json` names its flag and values. A renamed flag
+  is a JSON edit, not a new build.
+- At run time the app reads `basalt --help` and `basalt serve --help`. A setting whose flag the installed Basalt does not
+  list is skipped and marked "not supported". If the help cannot be read, nothing is filtered.
+- "Is it up?" uses `/health` and falls back to the OpenAI-standard `/v1/models`.
+- `/v1/status` is read as generic JSON through dotted paths that are also in the JSON; anything missing shows "—".
+- Stopping tries `/unload`, then `/v1/unload`, then closes the processes (with a warning that the profile may not have
+  been saved).
+- A newer `basalt-v*` folder next to the configured one is offered with one click.
+- `Basalt.exe args` prints what the app detects and the exact command line it would run, without starting anything.
+
+## Getting started (Windows)
+
+1. Install a [Basalt release](https://github.com/jesdga95/basalt/releases) and a `.basalt` model pack, following
+   Basalt's instructions (CUDA 13 runtime, Python environment).
+2. Build Basalt Manager (below) or take a release build, and put `Basalt.exe` wherever you like.
+3. Run it, open Settings (gear) → **Installation**, and set the Basalt folder, the model file and, if the CUDA runtime is
+   not on your `PATH`, the folder that holds its DLLs. Save.
+4. Press **Auto** (or run **Test**) and **Start Basalt**.
+
+The configuration is saved as `basalt-manager.json` next to the executable if that file exists there (portable mode),
+otherwise in the user configuration folder (`%APPDATA%\basalt-manager\`). See
+[`basalt-manager.example.json`](basalt-manager.example.json) for a complete example.
+
+### Main configuration keys
+
+| Key | Meaning |
+|---|---|
+| `basalt_dir` | Basalt release folder (the one that contains `bin/`) |
+| `model`, `model_flag` | Model pack, and the flag that passes it (`--model`; empty = positional) |
+| `env_path_prepend` | Folders added to `PATH` for the Basalt process only (e.g. CUDA runtime DLLs) |
+| `log_dir` | Where Basalt's output is written (`<basalt_dir>/logs` if empty) |
+| `options` | The launch settings shown in the UI: `key`, `label`, `flag`, `value`, `choices` (each may carry its own `args`), `widget` (`slider`), `limit`, `help`, `visible` |
+| `extra_args` | Fixed arguments appended to every launch |
+| `status_fields` | Data shown from `/v1/status`: `label`, dotted `path`, optional `total_path`, `format` |
+| `autotest` | What the test combines (`vary`) and the tie margin (`tie_percent`) |
+| `auto` | The current recommendation (written by the app) |
+| `ui` | `language` (`auto`/`es`/`en`), `backdrop` (`acrylic`/`mica`/`none`), `close_action` (`tray`/`stop`/`leave`), … |
+
+## Command line
+
+```
+Basalt.exe                     opens the window
+Basalt.exe start               starts Basalt and waits until the model is loaded
+Basalt.exe stop                unloads the model and stops Basalt
+Basalt.exe status              shows whether Basalt is up
+Basalt.exe args                dry run: what is detected and the command line that would be used
+Basalt.exe test                runs the performance test and saves Auto's recommendation
+Basalt.exe --settings [tab]    opens the window on Settings (advanced | install | about)
+```
+
+Diagnostics: set the environment variable `BASALT_MANAGER_DEBUG` to log every mouse click the window receives to
+`%TEMP%\basalt-manager-debug.log`.
+
+## Building
+
+Requires Rust (stable) with the MSVC toolchain on Windows: Visual Studio Build Tools with the C++ workload (for the
+linker, the Windows SDK and `rc.exe`, which embeds the icon).
+
+```
+cargo test
+cargo check --target x86_64-unknown-linux-gnu   # the Linux side compiles
+cargo build --release                           # target/release/Basalt.exe
+```
+
+## Project layout
+
+```
+src/
+  main.rs         entry point: window or command-line mode
+  cli.rs          start | stop | status | args | test
+  config.rs       basalt-manager.json: paths, options as data, status fields
+  probe.rs        version, accepted flags (--help), pre-start check, newer installs
+  api.rs          tolerant HTTP client (/health, /v1/models, /v1/status, unload, chat speed)
+  launcher.rs     build the command line, start, stop safely, logs
+  controller.rs   background thread: polling, start/stop/test commands, state snapshot
+  recommend.rs    hardware-based recommendation for Auto
+  autotest.rs     the performance test
+  i18n.rs         English and Spanish texts
+  ui/             egui window (app.rs), theme and fonts (mod.rs), tray (tray.rs)
+  platform/       OS-specific code behind the same functions (windows.rs, linux.rs)
+tests/fixtures/   real Basalt help output and /v1/status samples used by the unit tests
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE). Basalt's name and honeycomb icon belong to the Basalt project (MIT, © 2026 Jesús Gulfo);
+see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This project is not affiliated with Basalt.

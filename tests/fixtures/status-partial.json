@@ -1,0 +1,6 @@
+{
+  "service": "basalt", "model": "qwen4.5-test", "loaded": true,
+  "context": {"native": 65536},
+  "last_timings": null,
+  "machine": {"gpu": null}
+}
