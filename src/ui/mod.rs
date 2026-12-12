@@ -163,7 +163,7 @@ pub fn run(snapshot: Option<std::path::PathBuf>) {
             let (w, h) = s.split_once('x')?;
             Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
         })
-        .unwrap_or([430.0, 680.0]);
+        .unwrap_or([1000.0, 570.0]);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(crate::platform::WINDOW_TITLE)
         .with_inner_size(size)

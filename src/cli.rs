@@ -163,6 +163,23 @@ pub fn run(args: &[String]) -> i32 {
                     unknown.join(" ")
                 ));
             }
+            // estimated memory of that command (only with Basalt stopped: the free memory has to be the real one)
+            if !api::health(&cfg).reachable {
+                let snap = crate::controller::Snapshot {
+                    pack: crate::memory::read_pack(std::path::Path::new(cfg.model.trim())),
+                    machine: crate::controller::machine(&crate::recommend::detect(), crate::controller::ram_gib()),
+                    ..Default::default()
+                };
+                if let Some(u) = crate::memory::current(&cfg, &args, &snap) {
+                    out(&format!(
+                        "memory:     VRAM {:.1} GiB fixed + {:.1} experts + {:.1} conversation of {:.1}; \
+                         RAM {:.1} fixed + {:.1} experts, {:.1} free of {:.1}; {:.1} GiB of experts on the SSD (estimate{})",
+                        u.vram.fixed, u.vram.experts, u.vram.kv, u.vram.total,
+                        u.ram.fixed, u.ram.experts, u.ram.free(), u.ram.total, u.experts_ssd,
+                        if u.learned { ", corrected with a real start" } else { "" }
+                    ));
+                }
+            }
             for pr in probe::preflight(&cfg, &p, lang) {
                 out(&format!("problem:    {pr}"));
             }

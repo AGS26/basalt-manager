@@ -80,6 +80,92 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
             • dynamic: the image reader borrows VRAM only while it reads an image; no cost the rest of the time. The usual choice.\n\
             • off: no images; costs nothing.\n\
             • cpu: no VRAM, but much slower.",
+        ("ple_io", true) => "Dónde se lee la tabla de n-gramas, en los modelos que la tienen (Qwen4-35B: unos 11 GB).\n\
+            \n\
+            • direct: del SSD, sin gastar RAM. Lo normal con un SSD.\n\
+            • ram: entera en RAM; algo más rápido si te sobra memoria. Necesario con un disco mecánico.",
+        ("ple_io", false) => "Where the n-gram table is read from, on models that have one (Qwen4-35B: about 11 GB).\n\
+            \n\
+            • direct: from the SSD, using no RAM. The usual choice with an SSD.\n\
+            • ram: all of it in RAM; a bit faster if you have memory to spare. Needed with a hard disk.",
+        ("vram_reserve", true) => "MiB de VRAM que se dejan libres en la GPU para trabajo temporal y otros programas.\n\
+            Menos reserva deja sitio para más expertos, pero si te quedas corto Windows pagina la memoria de la GPU y todo va más lento. Mínimo en Windows: 256.",
+        ("vram_reserve", false) => "MiB of VRAM left free on the GPU for scratch work and other programs.\n\
+            A smaller reserve makes room for more experts, but if it is too tight Windows pages GPU memory and everything slows down. Minimum on Windows: 256.",
+        ("ram_reserve", true) => "MiB de RAM que Basalt deja libres para el resto del sistema.\n\
+            Súbelo si el equipo se queda sin memoria con otros programas abiertos; más expertos pasarán al SSD.",
+        ("ram_reserve", false) => "MiB of RAM Basalt leaves free for the rest of the system.\n\
+            Raise it if the computer runs out of memory with other programs open; more experts will move to the SSD.",
+        ("resident_budget", true) => "Máximo de GiB de expertos en RAM. Vacío: los que quepan.\n\
+            Sirve para limitar lo que ocupa Basalt; los que no entren se leen del SSD, más lento.",
+        ("resident_budget", false) => "Most GiB of experts kept in RAM. Empty: as many as fit.\n\
+            Use it to cap what Basalt takes; the ones left out are read from the SSD, which is slower.",
+        ("checkpoint_pool", true) => "MiB de RAM para los puntos de control de las conversaciones, que evitan releer un texto ya leído.\n\
+            En Windows esta memoria cuenta para el límite de memoria comprometida: 1024 ayuda si Basalt falla por falta de memoria.",
+        ("checkpoint_pool", false) => "MiB of RAM for conversation checkpoints, which avoid reading again a text already read.\n\
+            On Windows this memory counts towards the commit limit: 1024 helps if Basalt fails for lack of memory.",
+        ("kv_resident", true) => "Tokens de la conversación que se quedan en la VRAM; el resto va a la RAM. Lo normal es todo en la VRAM (a la derecha del todo). Mínimo: 20K.\n\
+            Permite contextos muy largos en GPUs pequeñas, algo más lento. No funciona con k8v4.",
+        ("kv_resident", false) => "Conversation tokens that stay in VRAM; the rest go to RAM. Usually all of them stay in VRAM (the right end). Minimum: 20K.\n\
+            Allows very long contexts on small GPUs, a bit slower. Does not work with k8v4.",
+        ("profile_save", true) => "Fichero donde Basalt guarda qué expertos usas más, para colocarlos en la GPU desde el principio la próxima vez.\n\
+            Se guarda al parar y cada 10 minutos. Vacío: no se guarda y se usa el perfil de serie.",
+        ("profile_save", false) => "File where Basalt saves which experts you use most, to place them on the GPU from the start next time.\n\
+            Saved when stopping and every 10 minutes. Empty: not saved, and the built-in profile is used.",
+        ("max_running", true) => "Peticiones que se atienden a la vez (1 a 64); las demás esperan su turno.\n\
+            Más de 1 ayuda con varios clientes o agentes en paralelo, pero reserva más memoria al arrancar.",
+        ("max_running", false) => "Requests served at the same time (1 to 64); the rest wait their turn.\n\
+            More than 1 helps with several clients or parallel agents, but sets aside more memory at the start.",
+        ("conv_ram", true) => "MiB de RAM para guardar conversaciones que no están en uso y retomarlas sin volver a leerlas. 0: desactivado.\n\
+            Útil si alternas entre varios chats largos y te sobra RAM.",
+        ("conv_ram", false) => "MiB of RAM to keep conversations that are not in use and resume them without reading them again. 0: off.\n\
+            Useful if you switch between several long chats and have RAM to spare.",
+        ("conv_disk", true) => "MiB de disco para guardar conversaciones de 8192 tokens o más, también después de reiniciar Basalt. 0: desactivado.\n\
+            Las conversaciones quedan escritas en la carpeta de caché de Basalt.",
+        ("conv_disk", false) => "MiB of disk to keep conversations of 8192 tokens or more, also after restarting Basalt. 0: off.\n\
+            The conversations are written to Basalt's cache folder.",
+        ("alias", true) => "Nombre del modelo que ven los clientes en la API. Vacío: el que trae el fichero.",
+        ("alias", false) => "Model name clients see in the API. Empty: the one stored in the file.",
+        ("listen", true) => "Quién puede conectarse a Basalt.\n\
+            \n\
+            • Solo este equipo: lo normal y lo más seguro.\n\
+            • Red local: también otros dispositivos de tu red. Pon antes una clave de API: sin ella, cualquiera de la red puede usarlo.",
+        ("listen", false) => "Who can connect to Basalt.\n\
+            \n\
+            • This computer only: the usual and safest choice.\n\
+            • Local network: other devices on your network too. Set an API key first: without one, anyone on the network can use it.",
+        ("api_key_file", true) => "Fichero de texto cuya primera línea es la clave que deben enviar los clientes. Vacío: sin clave.\n\
+            Esta app la lee de ahí para hablar con Basalt; no la guarda en su configuración.",
+        ("api_key_file", false) => "Text file whose first line is the key clients must send. Empty: no key.\n\
+            This app reads it from there to talk to Basalt; it does not store it in its settings.",
+        ("idle_unload", true) => "Descarga el modelo cuando pasa ese tiempo sin peticiones y libera la VRAM y la RAM. El servidor sigue en marcha.\n\
+            La siguiente petición lo vuelve a cargar, lo que puede tardar medio minuto o más. Útil si dejas Basalt abierto y usas el equipo para otras cosas.",
+        ("idle_unload", false) => "Unloads the model after that long without requests, releasing the VRAM and the RAM. The server stays up.\n\
+            The next request loads it again, which can take half a minute or more. Useful if you leave Basalt open and use the computer for other things.",
+        ("close_action", true) => "Qué hace la X de la ventana mientras Basalt está en marcha. Con Basalt parado, siempre cierra la app.\n\
+            \n\
+            • Minimizar a la bandeja: la app sigue junto al reloj; clic en el panal para volver. Basalt sigue en marcha.\n\
+            • Salir y detener Basalt: descarga el modelo, guarda el perfil de expertos, para Basalt y cierra la app.\n\
+            • Salir sin detener Basalt: cierra la app y deja Basalt sirviendo, para liberar la memoria de la app. Para pararlo, vuelve a abrirla.",
+        ("close_action", false) => "What the window's X does while Basalt runs. With Basalt stopped, it always closes the app.\n\
+            \n\
+            • Minimize to the tray: the app stays by the clock; click the honeycomb to come back. Basalt keeps running.\n\
+            • Quit and stop Basalt: unloads the model, saves the expert profile, stops Basalt and quits the app.\n\
+            • Quit, leave Basalt on: quits the app and leaves Basalt serving, to free the app's memory. To stop it, open the app again.",
+        ("gpu", true) => "Tarjetas que se usan, con los números de nvidia-smi: 0, 0,1 o all. La primera es la principal. Con dos o más hay que elegir también el modo.",
+        ("gpu", false) => "Cards to use, as nvidia-smi numbers them: 0, 0,1 or all. The first is the main one. With two or more you must also choose the mode.",
+        ("gpu_mode", true) => "Qué hacen juntas dos o más tarjetas.\n\
+            \n\
+            • peer: la principal ejecuta todas las capas y las demás ayudan con los expertos.\n\
+            • split: las capas se reparten entre ellas.\n\
+            • tensor: cada capa se reparte; no todos los modelos lo admiten.\n\
+            • pool: una copia del modelo en cada tarjeta.",
+        ("gpu_mode", false) => "What two or more cards do together.\n\
+            \n\
+            • peer: the main card runs every layer and the others help with the experts.\n\
+            • split: the layers are divided among them.\n\
+            • tensor: each layer is divided; not every model supports it.\n\
+            • pool: one copy of the model on each card.",
         _ => "",
     }
 }
@@ -92,14 +178,42 @@ pub fn standard_label(key: &str) -> Option<(&'static str, &'static str)> {
         "drafter" => ("Drafter", "Drafter"),
         "port" => ("Puerto", "Port"),
         "vision" => ("Visión", "Vision"),
+        "ple_io" => ("Tabla n-gram", "N-gram table"),
+        "vram_reserve" => ("Reserva VRAM", "VRAM reserve"),
+        "ram_reserve" => ("Reserva RAM", "RAM reserve"),
+        "resident_budget" => ("Expertos RAM", "Experts RAM"),
+        "checkpoint_pool" => ("Checkpoints", "Checkpoints"),
+        "kv_resident" => ("KV en VRAM", "KV in VRAM"),
+        "profile_save" => ("Perfil", "Profile"),
+        "max_running" => ("Simultáneas", "Concurrent"),
+        "conv_ram" => ("Chats en RAM", "Chats in RAM"),
+        "conv_disk" => ("Chats en disco", "Chats on disk"),
+        "alias" => ("Alias", "Alias"),
+        "listen" => ("Acceso", "Access"),
+        "api_key_file" => ("Clave API", "API key"),
+        "idle_unload" => ("Descarga auto", "Auto-unload"),
+        "close_action" => ("Al cerrar con Basalt en marcha", "On close, with Basalt running"),
+        "gpu" => ("GPU", "GPU"),
+        "gpu_mode" => ("Modo GPU", "GPU mode"),
         _ => return None,
     })
 }
 
 /// Standard (Spanish, English) label of a choice value that has words in it.
-pub fn standard_choice_label(value: &str) -> Option<(&'static str, &'static str)> {
+pub fn standard_choice_label(key: &str, value: &str) -> Option<(&'static str, &'static str)> {
     match value {
+        "tray" => Some(("Minimizar a la bandeja", "Minimize to the tray")),
+        "stop" => Some(("Salir y detener Basalt", "Quit and stop Basalt")),
+        "leave" => Some(("Salir sin detener Basalt", "Quit, leave Basalt on")),
+        "" if key == "idle_unload" => Some(("Nunca", "Never")),
+        "300" => Some(("5 minutos", "5 minutes")),
+        "900" => Some(("15 minutos", "15 minutes")),
+        "1800" => Some(("30 minutos", "30 minutes")),
+        "3600" => Some(("1 hora", "1 hour")),
         "off" => Some(("Sin drafter", "No drafter")),
+        "" => Some(("Por defecto", "Default")),
+        "127.0.0.1" => Some(("Solo este equipo", "This computer only")),
+        "0.0.0.0" => Some(("Red local", "Local network")),
         _ => None,
     }
 }
@@ -156,14 +270,11 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "address" => s!("Dirección", "Address"),
         "api" => s!("API", "API"),
         // menu
-        "menu_visible" => s!("Ajustes visibles", "Visible settings"),
         "menu_show_status" => s!("Mostrar datos del servidor", "Show server data"),
         "menu_basalt" => s!("Basalt…", "Basalt…"),
         "menu_logs" => s!("Abrir carpeta de logs", "Open logs folder"),
         "menu_config" => s!("Abrir el fichero de configuración", "Open the settings file"),
         "menu_about" => s!("Acerca de", "About"),
-        "show_all" => s!("Mostrar todos", "Show all"),
-        "hide_all" => s!("Ocultar todos", "Hide all"),
         // installation
         "basalt_title" => s!("Instalación de Basalt", "Basalt installation"),
         "basalt_dir" => s!("Carpeta de Basalt", "Basalt folder"),
@@ -236,24 +347,9 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Highest value the slider offers. The real ceiling depends on the loaded model and the available memory."
         ),
         "sec_data" => s!("Datos del servidor", "Server data"),
+        "sec_state" => s!("Estado", "Status"),
         "sec_language" => s!("Idioma", "Language"),
         "lang_auto" => s!("Automático (sistema)", "Automatic (system)"),
-        "sec_close" => s!("Al cerrar la ventana con Basalt en marcha", "When closing the window while Basalt runs"),
-        "close_tray" => s!("Minimizar a la bandeja", "Minimize to the tray"),
-        "close_tray_desc" => s!(
-            "La app sigue junto al reloj; clic en el panal para volver. Basalt sigue en marcha.",
-            "The app stays by the clock; click the honeycomb to come back. Basalt keeps running."
-        ),
-        "close_stop" => s!("Salir y detener Basalt", "Quit and stop Basalt"),
-        "close_stop_desc" => s!(
-            "Descarga el modelo (guarda el perfil de expertos), para Basalt y cierra la app.",
-            "Unloads the model (saving the expert profile), stops Basalt and quits the app."
-        ),
-        "close_leave" => s!("Salir sin detener Basalt", "Quit without stopping Basalt"),
-        "close_leave_desc" => s!(
-            "Cierra la app y deja Basalt sirviendo, para liberar la memoria de la app. Para pararlo luego: abrir la app o parar-basalt.bat.",
-            "Quits the app and leaves Basalt serving, to free the app's memory. To stop it later: open the app or run Basalt.exe stop."
-        ),
         "sec_files" => s!("Ficheros", "Files"),
         "install_locked" => s!("Para Basalt para cambiar la instalación.", "Stop Basalt to change the installation."),
         "about_app" => s!(
@@ -263,6 +359,60 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "about_basalt" => s!(
             "Esta app es una herramienta no oficial para gestionar el servidor Basalt y no está afiliada al proyecto.\nBasalt, su nombre e icono: © 2026 Jesús Gulfo, licencia MIT.",
             "This app is an unofficial tool to manage the Basalt server, not affiliated with the project.\nBasalt, its name and icon: © 2026 Jesús Gulfo, MIT license."
+        ),
+        // groups of options and extra arguments
+        "group_memory" => s!("Memoria y expertos", "Memory and experts"),
+        "group_conversation" => s!("Conversaciones", "Conversations"),
+        "group_server" => s!("Servidor", "Server"),
+        "group_gpu" => s!("Varias GPU", "Several GPUs"),
+        "amount_all" => s!("todo", "all"),
+        "amount_hint" => s!(
+            "Escribe la cantidad exacta. En gris, la que usa Basalt por defecto: vuelve a ella borrando el texto o con doble clic en la barra.",
+            "Type the exact amount. In grey, Basalt's default: go back to it by clearing the text or double-clicking the bar."
+        ),
+        "by_default" => s!("por defecto", "default"),
+        "extra_args" => s!("Argumentos extra", "Extra arguments"),
+        "extra_args_note" => s!(
+            "Cualquier otra opción de Basalt, tal como se escribe en la consola. Comillas para las rutas con espacios. Se aplican al próximo inicio.",
+            "Any other Basalt option, as typed in the console. Use quotes for paths with spaces. Applied on next start."
+        ),
+        "extra_repeated" => s!("Ya está en los ajustes; quítalo de un sitio", "Already in the settings; remove it from one place"),
+        "exposed" => s!("Sin clave de API, cualquiera de tu red puede usarlo", "Without an API key, anyone on your network can use it"),
+        // memory
+        "memory" => s!("Memoria", "Memory"),
+        "menu_show_memory" => s!("Mostrar el uso de memoria", "Show memory use"),
+        "mem_loading" => s!("calculando…", "calculating…"),
+        "mem_no_model" => s!(
+            "Elige un modelo en Ajustes → Instalación para ver cuánto ocupará.",
+            "Choose a model in Settings → Installation to see how much it will take."
+        ),
+        "mem_no_gpu" => s!("No se ha podido leer la memoria de la GPU.", "The GPU memory could not be read."),
+        "mem_several_gpus" => s!("Con varias GPU no se calcula.", "Not calculated with several GPUs."),
+        "mem_ssd_hint" => s!(
+            "Expertos del modelo que no caben ni en la GPU ni en la RAM y se leen del SSD, sobre el total de expertos. Cuantos menos, más rápido. No es la capacidad del disco.",
+            "Experts of the model that fit neither in the GPU nor in the RAM and are read from the SSD, out of all its experts. The fewer, the faster. It is not the capacity of the disk."
+        ),
+        "mem_estimate" => s!("estimación", "estimate"),
+        "mem_learned" => s!("estimación ajustada a tu equipo", "estimate adjusted to your computer"),
+        "mem_measured" => s!("según Basalt", "reported by Basalt"),
+        "mem_others" => s!("Otros", "Others"),
+        "mem_fixed" => s!("Fijo", "Fixed"),
+        "mem_experts" => s!("Expertos", "Experts"),
+        "mem_kv" => s!("Conversación", "Conversation"),
+        "mem_free" => s!("Libre", "Free"),
+        "mem_tight" => s!(
+            "Los expertos caben muy justos: puede que alguno quede en el SSD.",
+            "The experts barely fit: a few may stay on the SSD."
+        ),
+        "mem_hint" => s!(
+            "Fijo: lo que Basalt ocupa siempre. Expertos: las partes del modelo que se reparten entre la GPU (lo más rápido), la RAM y el SSD (lo más lento). Conversación: con el contexto lleno; en la GPU, mientras no se llena, ese sitio lo usan los expertos.",
+            "Fixed: what Basalt always takes. Experts: the parts of the model shared out among the GPU (fastest), the RAM and the SSD (slowest). Conversation: with the context full; on the GPU, until it fills up, the experts use that room."
+        ),
+        "mem_ctx" => s!("El contexto elegido no cabe entero en la VRAM: caben unos {}K tokens.", "The chosen context does not fit in the VRAM: about {}K tokens do."),
+        "mem_missing" => s!("El modelo no cabe en la VRAM: faltan unos {} GB.", "The model does not fit in the VRAM: it needs about {} GB more."),
+        "mem_kv_unknown" => s!(
+            "De este modelo aún no se sabe cuánto ocupa la conversación; se sabrá tras el primer inicio.",
+            "How much the conversation takes on this model is not known yet; it will be after the first start."
         ),
         // updates of the app
         "sec_updates" => s!("Actualizaciones", "Updates"),

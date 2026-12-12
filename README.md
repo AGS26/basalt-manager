@@ -7,7 +7,7 @@ your machine — without a terminal.
 Basalt's own web console (served by Basalt while it runs) stays the place for deep monitoring; Basalt Manager handles
 the process around it: launching, stopping, configuration and status at a glance.
 
-> Status: v0.2, Windows 10/11 x64. Linux (Fedora, Arch-based) is planned: the core is portable and
+> Status: v0.3, Windows 10/11 x64. Linux (Fedora, Arch-based) is planned: the core is portable and
 > `cargo check --target x86_64-unknown-linux-gnu` passes, but the tray and single-instance parts are still stubs there.
 
 ## Features
@@ -19,12 +19,22 @@ the process around it: launching, stopping, configuration and status at a glance
   data from `/v1/status` (model, context, uptime, last decode/prefill speed, VRAM, GPU temperature and power, RAM).
 - **Launch settings** as controls: a snapping context slider and dropdowns for KV cache, drafter, port and vision, each
   with a "?" explaining what it does and when to pick each value.
+- **More settings when you need them**: the main window has the most useful ones (also memory reserves, experts in RAM,
+  concurrent requests, network access, unloading the model when idle); Settings → Advanced has the rest (checkpoints,
+  expert profile, conversations kept in RAM or on disk, alias, API key…). Anything else goes in "Extra arguments", checked
+  against the options your Basalt version lists.
+- **Memory amounts are sliders** sized to your computer, with the exact value editable beside them ("700", "2 GB", "128K").
+  The dots on the bar are the default and recommended values, and it sticks to them.
+  In grey, Basalt's own default; clear the value or double-click the bar to go back to it.
+- **Memory use** before starting: VRAM and RAM by parts (fixed, experts, conversation), how many experts would be left on
+  the SSD, and a warning if the chosen context does not fit. It follows the settings as you change them, is corrected with
+  each real start and, while Basalt runs, shows the split Basalt reports.
 - **Auto**: applies recommended settings — estimated instantly from the hardware (VRAM, RAM), or measured by the test.
 - **Test**: starts Basalt with several drafter × KV-cache combinations, measures the generation speed of each with fixed
   prompts and keeps the best as Auto's recommendation (~5 min). Click the progress bar to stop it.
 - **System tray**: closing the window while Basalt runs can minimize to the tray, quit and stop Basalt, or quit and leave
   Basalt running (Settings → Advanced).
-- **Settings view** (gear): visible settings, context limit (128K…1M), close behaviour, installation paths, language,
+- **Settings view** (gear): the other launch settings, context limit (128K…1M), close behaviour, installation paths, language,
   about. Tabs and card stay in place; only the card's content scrolls.
 - **Updates itself**: looks for a new version at startup (can be turned off in Settings → About). An arrow next to the
   window buttons downloads it, a thin line shows the progress and "Update" restarts the app into it. Basalt keeps running
@@ -72,11 +82,12 @@ The configuration is saved as `basalt-manager.json` next to the executable if th
 | `model`, `model_flag` | Model pack, and the flag that passes it (`--model`; empty = positional) |
 | `env_path_prepend` | Folders added to `PATH` for the Basalt process only (e.g. CUDA runtime DLLs) |
 | `log_dir` | Where Basalt's output is written (`<basalt_dir>/logs` if empty) |
-| `options` | The launch settings shown in the UI: `key`, `label`, `flag`, `value`, `choices` (each may carry its own `args`), `widget` (`slider`), `limit`, `help`, `visible` |
+| `options` | The launch settings shown in the UI: `key`, `label`, `flag`, `value` (empty = Basalt's default, nothing is passed), `choices` (each may carry its own `args`), `widget` (`slider`, `range`, `number`, `file`, `save`), `limit`, `help`, `group`, `default_hint`. An option of your own is shown in the main window |
 | `extra_args` | Fixed arguments appended to every launch |
 | `status_fields` | Data shown from `/v1/status`: `label`, dotted `path`, optional `total_path`, `format` |
 | `autotest` | What the test combines (`vary`) and the tie margin (`tie_percent`) |
 | `auto` | The current recommendation (written by the app) |
+| `memory` | What real starts taught the memory estimate, per model (written by the app) |
 | `ui` | `language` (`auto`/`es`/`en`), `backdrop` (`acrylic`/`mica`/`none`), `close_action` (`tray`/`stop`/`leave`), `check_updates`, … |
 
 ## Command line
@@ -93,6 +104,14 @@ Basalt.exe --settings [tab]    opens the window on Settings (advanced | install 
 
 Diagnostics: set the environment variable `BASALT_MANAGER_DEBUG` to log every mouse click the window receives to
 `%TEMP%\basalt-manager-debug.log`.
+
+### How the memory estimate works
+
+Basalt fills the VRAM with as many experts as fit, so the useful question is not "how full" but where the experts end up:
+GPU (fastest), RAM or SSD (slowest). The app reads the size of each part from the header of the `.basalt` file and applies
+the rules in Basalt's documentation to the memory that is free now. On Qwen4-35B-A3B it matches real starts within about
+1 GiB; other models use the same rules with less data behind them until their first start. It is not shown with several
+GPUs.
 
 ## Updates and network use
 
@@ -125,6 +144,7 @@ src/
   api.rs          tolerant HTTP client (/health, /v1/models, /v1/status, unload, chat speed)
   launcher.rs     build the command line, start, stop safely, logs
   controller.rs   background thread: polling, start/stop/test commands, state snapshot
+  memory.rs       VRAM/RAM estimate from the model file header, corrected with Basalt's own log
   recommend.rs    hardware-based recommendation for Auto
   autotest.rs     the performance test
   i18n.rs         English and Spanish texts

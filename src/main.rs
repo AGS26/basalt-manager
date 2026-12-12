@@ -9,6 +9,7 @@ mod controller;
 mod download;
 mod i18n;
 mod launcher;
+mod memory;
 mod platform;
 mod probe;
 mod recommend;

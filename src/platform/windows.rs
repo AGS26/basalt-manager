@@ -160,11 +160,13 @@ pub fn local_timestamp() -> (String, String) {
     )
 }
 
-pub fn total_ram_mib() -> Option<u64> {
+/// Physical RAM in MiB: (total, available).
+pub fn ram_mib() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::*;
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| m.ullTotalPhys / (1024 * 1024))
+    const MIB: u64 = 1024 * 1024;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| (m.ullTotalPhys / MIB, m.ullAvailPhys / MIB))
 }
 
 pub fn system_is_spanish() -> bool {

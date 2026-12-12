@@ -5,6 +5,7 @@ use crate::api::{self, Health};
 use crate::config::Config;
 use crate::i18n::{t, Lang};
 use crate::launcher;
+use crate::memory::{self, Learned, Machine, Measured, Pack};
 use crate::probe::{self, ProbeResult};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -59,6 +60,18 @@ pub struct Snapshot {
     /// Result of the last test and a counter (the UI saves it to the JSON when it changes).
     pub test_result: Option<crate::config::AutoRec>,
     pub test_done: u32,
+    /// Sizes inside the configured model file.
+    pub pack: Option<Pack>,
+    /// Memory free without Basalt (last time it was seen stopped).
+    pub machine: Option<Machine>,
+    /// The memory was looked at: if there is nothing to show by now, there will not be.
+    pub memory_ready: bool,
+    pub ram_free: Option<f64>,
+    /// Split reported by the running Basalt.
+    pub measured: Option<Measured>,
+    /// Corrections for the estimate of a model (file name), and a counter: the UI saves them when it changes.
+    pub learned: Option<(String, Learned)>,
+    pub learned_count: u32,
 }
 
 pub enum Cmd {
@@ -93,6 +106,7 @@ impl Controller {
             notify,
             child: None,
             cancel: cancel.clone(),
+            measure_tries: 0,
         };
         std::thread::Builder::new()
             .name("basalt-controller".into())
@@ -133,6 +147,21 @@ impl Controller {
     }
 }
 
+/// RAM in GiB: (total, available).
+pub fn ram_gib() -> Option<(f64, f64)> {
+    crate::platform::ram_mib().map(|(t, f)| (t as f64 / 1024.0, f as f64 / 1024.0))
+}
+
+pub fn machine(hw: &crate::recommend::Hw, ram: Option<(f64, f64)>) -> Option<Machine> {
+    let (ram_total, ram_free) = ram?;
+    Some(Machine {
+        vram_total: hw.vram_mib? as f64 / 1024.0,
+        vram_free: hw.vram_free_mib? as f64 / 1024.0,
+        ram_total,
+        ram_free,
+    })
+}
+
 struct Worker {
     shared: Arc<Mutex<Snapshot>>,
     cfg: Arc<Mutex<Config>>,
@@ -140,6 +169,7 @@ struct Worker {
     notify: Notify,
     child: Option<Child>,
     cancel: Arc<AtomicBool>,
+    measure_tries: u32,
 }
 
 impl Worker {
@@ -159,8 +189,20 @@ impl Worker {
     }
 
     fn run(mut self, rx: mpsc::Receiver<Cmd>) {
+        // first what is quick, so that the window has something to show: the hardware and, with nothing on the port, the
+        // free memory (the first HTTP check takes a couple of seconds when Basalt is stopped)
         let hw = crate::recommend::detect();
-        self.update(|s| s.hw = Some(hw));
+        let cfg = self.cfg();
+        let ram = ram_gib();
+        let pack = memory::read_pack(std::path::Path::new(cfg.model.trim()));
+        let stopped = crate::platform::listener_pid(cfg.port()).is_none();
+        self.update(|s| {
+            s.machine = machine(&hw, ram).filter(|_| stopped);
+            s.ram_free = ram.map(|r| r.1);
+            s.memory_ready = s.machine.is_some() || pack.is_none();
+            s.pack = pack;
+            s.hw = Some(hw);
+        });
         self.probe();
         self.poll();
         loop {
@@ -205,7 +247,9 @@ impl Worker {
         let cfg = self.cfg();
         let p = probe::run(&cfg);
         let problems = probe::preflight(&cfg, &p, self.lang);
+        let pack = memory::read_pack(std::path::Path::new(cfg.model.trim()));
         self.update(|s| {
+            s.pack = pack;
             s.probe = Some(p);
             s.problems = problems;
             s.probing = false;
@@ -275,6 +319,58 @@ impl Worker {
             s.status = status;
             s.log_line = log_line;
             s.log_path = log_path;
+        });
+        self.watch_memory(prev, phase);
+    }
+
+    /// With Basalt stopped, keeps what the machine has free (for the estimate). Once it is loaded, reads the split it
+    /// reported and learns from it.
+    fn watch_memory(&mut self, prev: Phase, phase: Phase) {
+        let ram = ram_gib();
+        let snap = self.shared.lock().map(|s| s.clone()).unwrap_or_default();
+        if !phase.active() {
+            // nvidia-smi only when it can have changed: at startup and after a stop
+            let hw = if snap.machine.is_none() || prev.active() {
+                Some(crate::recommend::detect())
+            } else {
+                snap.hw
+            };
+            let machine = hw.as_ref().and_then(|hw| machine(hw, ram));
+            self.measure_tries = 0;
+            self.update(|s| {
+                s.hw = hw;
+                s.machine = machine;
+                s.memory_ready = true;
+                s.ram_free = ram.map(|r| r.1);
+                s.measured = None;
+            });
+            return;
+        }
+        // the engine writes its last memory lines right after the model shows as loaded
+        let complete = |m: &Option<Measured>| m.as_ref().is_some_and(|m| m.vram_free.is_some());
+        let mut measured = snap.measured.clone();
+        if phase == Phase::Running && !complete(&measured) && self.measure_tries < 10 {
+            self.measure_tries += 1;
+            measured = snap.log_path.as_deref().and_then(memory::measure);
+        }
+        let model = self.cfg().model;
+        let learned = measured
+            .as_ref()
+            .filter(|m| complete(&measured) && !complete(&snap.measured) && m.is_model(&model))
+            .zip(snap.pack.as_ref())
+            .map(|(m, p)| {
+                let old = self.cfg().memory.get(&p.name).cloned();
+                (p.name.clone(), m.learn(p, snap.machine, crate::platform::local_timestamp().1, old.as_ref()))
+            });
+        let gave_up = self.measure_tries >= 10;
+        self.update(|s| {
+            s.memory_ready = s.machine.is_some() || measured.is_some() || gave_up;
+            s.ram_free = ram.map(|r| r.1);
+            s.measured = if phase == Phase::Running { measured } else { None };
+            if learned.is_some() {
+                s.learned = learned;
+                s.learned_count += 1;
+            }
         });
     }
 

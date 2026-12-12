@@ -1,0 +1,597 @@
+//! How a start would fill the VRAM and the RAM, before doing it. The sizes come from the header of the model file; the
+//! rules, from Basalt's documentation ("Memory floors") checked against real starts. Each start also corrects the
+//! estimate (`Learned`), and while Basalt runs the split it reports is shown instead. All of it is informative: when
+//! something cannot be read there is simply less to show.
+//!
+//! Basalt gives the experts all the VRAM left after the fixed part, so the VRAM is always "full"; what changes with the
+//! settings is how many experts stay there, in RAM or on the SSD. The conversation (KV cache) grows on demand and takes
+//! its room from the experts of the GPU: the bars show it at its full size.
+
+use crate::config::{arg_value, Config};
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+const GIB: f64 = (1u64 << 30) as f64;
+
+/// VRAM of the process beside the weights (CUDA context, sessions, scratch).
+const VRAM_OVERHEAD: f64 = 0.5;
+/// VRAM for what loads after the experts (windows, graphs, first requests).
+const VRAM_AFTER: f64 = 0.43;
+/// The MTP drafter backs its own KV at the start: this part of the model's (measured with int8 and nvfp4).
+const MTP_KV: f64 = 0.098;
+/// Default of --vram-reserve-mib on most models, and the floor Basalt imposes on Windows.
+const VRAM_RESERVE_MIB: f64 = 700.0;
+const VRAM_RESERVE_FLOOR_MIB: f64 = 256.0;
+/// VRAM the expert cache never gives to the conversation (a prompt chunk needs it).
+const VRAM_EXPERT_FLOOR: f64 = 0.63;
+/// RAM of the server and the engine before they share out the rest.
+const RAM_BASE: f64 = 3.0;
+/// RAM they take later (checkpoints, graphs), and the cached part of the experts read from the SSD.
+const RAM_LATER: f64 = 0.85;
+const RAM_PER_SSD: f64 = 0.28;
+/// Basalt leaves --ram-reserve-mib free plus this much.
+const RAM_RESERVE_MIB: f64 = 2048.0;
+const RAM_MARGIN: f64 = 2.25;
+/// With experts on the SSD it also keeps file cache: half of their size, up to this.
+const RAM_FILE_CACHE_MAX: f64 = 4.1;
+/// Experts added to the RAM at the end of the load, with what was left (measured: between 0 and 2.7).
+const RAM_TOP_UP: f64 = 1.3;
+
+/// Bytes per token of the KV cache, from Basalt's documentation.
+const KV_BYTES: &[(&str, &str, f64)] = &[
+    ("qwen4-35b", "int8", 12083.0),
+    ("qwen3.6-35b", "int8", 10547.0),
+    ("inkling-2-mini", "int8", 18432.0),
+    ("deepseek-v4.1", "fp8", 920.0),
+    ("deepseek-v4.1", "fp16", 3200.0),
+    ("ernie-5.5", "fp8", 4500.0),
+    ("ernie-5.5", "fp16", 8700.0),
+];
+
+/// Size of each KV format relative to int8.
+fn kv_factor(format: &str) -> Option<f64> {
+    Some(match format {
+        "int8" => 1.0,
+        "fp16" => 1.94,
+        "nvfp4" => 0.6,
+        "q4_0" => 0.55,
+        "k8v4" => 0.773,
+        "k8v5" => 0.883,
+        _ => return None,
+    })
+}
+
+// ------------------------------------------------------------------------------------------------ model file
+
+/// Sizes inside a .basalt file, in GiB.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pack {
+    pub name: String,
+    pub experts: f64,
+    /// Weights that always go to the GPU.
+    pub weights: f64,
+    pub mtp: f64,
+    /// Block drafter (DFlash 2, DSpark…): the default one when the file has it.
+    pub block_drafter: f64,
+    pub vision: f64,
+    /// N-gram table, read from the SSD or, with `--ple-io ram`, kept in RAM.
+    pub table: f64,
+}
+
+/// Reads the header: 64 KiB with a table of named sections (docs/model-file.md).
+pub fn read_pack(path: &Path) -> Option<Pack> {
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(64 << 10).read_to_end(&mut head).ok()?;
+    Some(Pack {
+        name: path.file_name()?.to_string_lossy().to_string(),
+        ..pack_from(&sections(&head)?)
+    })
+}
+
+fn sections(head: &[u8]) -> Option<Vec<(String, u64)>> {
+    if head.get(..8)? != b"BASALTMF" {
+        return None;
+    }
+    let n = u32::from_le_bytes(head.get(12..16)?.try_into().ok()?) as usize;
+    (0..n)
+        .map(|i| {
+            let e = head.get(64 + i * 128..64 + (i + 1) * 128)?;
+            let name = e[..64].split(|b| *b == 0).next()?;
+            let size = u64::from_le_bytes(e[72..80].try_into().ok()?);
+            Some((String::from_utf8_lossy(name).to_string(), size))
+        })
+        .collect()
+}
+
+fn pack_from(sections: &[(String, u64)]) -> Pack {
+    let mut p = Pack::default();
+    let has_dense = sections.iter().any(|(n, _)| n.starts_with("dense"));
+    for (name, size) in sections {
+        let g = *size as f64 / GIB;
+        match name.as_str() {
+            n if n == "meta" || n.starts_with("tokenizer") || n.ends_with(".index") => {}
+            n if n.starts_with("experts") => p.experts += g,
+            n if n.starts_with("vision") => p.vision += g,
+            n if n.starts_with("mtp") => p.mtp += g,
+            n if ["dflash", "dspark", "dfly"].iter().any(|d| n.starts_with(d)) => p.block_drafter += g,
+            // with dense sections, `gguf` only keeps what is not loaded (the n-gram table); without them it is the model
+            "gguf" if has_dense => p.table += g,
+            _ => p.weights += g,
+        }
+    }
+    p
+}
+
+// ------------------------------------------------------------------------------------------------ estimate
+
+/// Corrections learned from the last real start of a model.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Learned {
+    pub at: String,
+    pub vram_overhead: Option<f64>,
+    pub vram_after: Option<f64>,
+    /// KV bytes per token, as int8.
+    pub kv_bytes: Option<f64>,
+    pub ram_base: Option<f64>,
+}
+
+/// What the machine has free without Basalt, in GiB.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Machine {
+    pub vram_total: f64,
+    pub vram_free: f64,
+    pub ram_total: f64,
+    pub ram_free: f64,
+}
+
+/// Parts of a memory, in GiB.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Split {
+    pub total: f64,
+    /// Other programs and the system.
+    pub others: f64,
+    /// Basalt's fixed part.
+    pub fixed: f64,
+    pub experts: f64,
+    /// Conversations.
+    pub kv: f64,
+}
+
+impl Split {
+    pub fn free(&self) -> f64 {
+        (self.total - self.used()).max(0.0)
+    }
+    pub fn used(&self) -> f64 {
+        self.others + self.fixed + self.experts + self.kv
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Usage {
+    pub vram: Split,
+    pub ram: Split,
+    pub experts_total: f64,
+    pub experts_ssd: f64,
+    /// Little or nothing is expected on the SSD, but within the error of the estimate (about 1 GiB).
+    pub tight: bool,
+    /// Experts on the GPU while the conversation is empty.
+    pub experts_vram_empty: f64,
+    /// The size of the conversation is unknown for this model.
+    pub kv_unknown: bool,
+    /// The context asked for does not fit in the VRAM: tokens that do.
+    pub context_fits: Option<u64>,
+    /// GiB missing to load the model at all.
+    pub missing: Option<f64>,
+    /// Reported by Basalt, not estimated.
+    pub measured: bool,
+    /// Corrected with a real start.
+    pub learned: bool,
+}
+
+fn number(args: &[String], flag: &str) -> Option<f64> {
+    arg_value(args, flag)?.trim().parse().ok()
+}
+
+/// Several cards share the model in ways this does not model.
+pub fn several_gpus(args: &[String]) -> bool {
+    arg_value(args, "--gpu").is_some_and(|g| !matches!(g.trim(), "" | "0"))
+}
+
+/// VRAM of the drafter: the block one by default when the file has it.
+fn drafter_size(p: &Pack, args: &[String], learned: &Learned) -> f64 {
+    if number(args, "--spec").is_some_and(|s| s <= 1.0) {
+        0.0
+    } else if p.block_drafter > 0.0 && arg_value(args, "--drafter") != Some("mtp") {
+        p.block_drafter
+    } else if p.mtp > 0.0 {
+        let kv = kv_per_token(p, args, learned).unwrap_or(0.0) / GIB;
+        p.mtp + MTP_KV * kv * context(args)
+    } else {
+        0.0
+    }
+}
+
+fn context(args: &[String]) -> f64 {
+    number(args, "--max-context").unwrap_or(8192.0)
+}
+
+/// KV bytes per token with the format of the command line.
+fn kv_per_token(p: &Pack, args: &[String], learned: &Learned) -> Option<f64> {
+    let name = p.name.to_lowercase();
+    let documented = |format: &str| {
+        KV_BYTES
+            .iter()
+            .find(|(m, f, _)| name.starts_with(m) && *f == format)
+            .map(|x| x.2)
+    };
+    let format = arg_value(args, "--kv").unwrap_or(if documented("fp8").is_some() { "fp8" } else { "fp16" });
+    let int8 = learned.kv_bytes.or_else(|| documented("int8"));
+    documented(format)
+        .filter(|_| learned.kv_bytes.is_none())
+        .or_else(|| Some(int8? * kv_factor(format)?))
+}
+
+fn vision_in_ram(p: &Pack, args: &[String]) -> f64 {
+    match arg_value(args, "--vision") {
+        Some("dynamic") | Some("cpu") => p.vision,
+        _ => 0.0,
+    }
+}
+
+pub fn estimate(p: &Pack, args: &[String], m: &Machine, learned: Option<&Learned>) -> Usage {
+    let none = Learned::default();
+    let l = learned.unwrap_or(&none);
+    let mut u = Usage {
+        experts_total: p.experts,
+        learned: learned.is_some(),
+        ..Default::default()
+    };
+
+    // VRAM: the fixed part first; the experts and the conversation share the rest
+    let after = l.vram_after.unwrap_or(VRAM_AFTER);
+    let reserve = number(args, "--vram-reserve-mib").unwrap_or(VRAM_RESERVE_MIB).max(VRAM_RESERVE_FLOOR_MIB) / 1024.0;
+    let vision_gpu = match arg_value(args, "--vision") {
+        Some(v) if v.parse::<u32>().is_ok() => p.vision,
+        _ => 0.0,
+    };
+    let fixed = p.weights + drafter_size(p, args, l) + vision_gpu + l.vram_overhead.unwrap_or(VRAM_OVERHEAD) + after;
+    let room = m.vram_free - fixed - reserve;
+    if room < 0.0 {
+        u.missing = Some(-room);
+    }
+    let room = room.max(0.0);
+
+    let context = context(args);
+    let per_token = kv_per_token(p, args, l).map(|b| b / GIB);
+    u.kv_unknown = per_token.is_none();
+    let per_token = per_token.unwrap_or(0.0);
+    let resident = number(args, "--kv-resident").filter(|n| *n > 0.0 && *n < context);
+    let kv_want = per_token * resident.unwrap_or(context);
+    let kv_max = (room - p.experts.min(VRAM_EXPERT_FLOOR)).max(0.0);
+    if kv_want > kv_max && u.missing.is_none() {
+        u.context_fits = Some((kv_max / per_token) as u64);
+    }
+    let kv = kv_want.min(kv_max);
+    u.experts_vram_empty = p.experts.min(room);
+    u.vram = Split {
+        total: m.vram_total,
+        others: (m.vram_total - m.vram_free).max(0.0),
+        fixed: fixed.min(m.vram_free),
+        experts: p.experts.min(room - kv),
+        kv,
+    };
+
+    // RAM: what the load finds free, less the floors, holds the experts the GPU does not; the rest stay on the SSD
+    let table = if arg_value(args, "--ple-io") == Some("ram") { p.table } else { 0.0 };
+    let base = l.ram_base.unwrap_or(RAM_BASE) + vision_in_ram(p, args) + table;
+    let streamed = resident.map_or(0.0, |_| per_token * context);
+    let found = m.ram_free - base - streamed;
+    let outside = p.experts - u.experts_vram_empty;
+    let margin = number(args, "--ram-reserve-mib").unwrap_or(RAM_RESERVE_MIB) / 1024.0 + RAM_MARGIN;
+    let short = outside - (found - margin);
+    let mut ssd = if outside <= 0.0 || short <= 0.0 {
+        0.0
+    } else if short <= RAM_FILE_CACHE_MAX {
+        2.0 * short
+    } else {
+        short + RAM_FILE_CACHE_MAX
+    };
+    let before_top_up = ssd;
+    ssd = (ssd - RAM_TOP_UP).max(0.0);
+    if let Some(budget) = number(args, "--resident-budget-gib") {
+        ssd = ssd.max(outside - budget);
+    }
+    let ssd = ssd.clamp(0.0, outside.max(0.0));
+    u.experts_ssd = ssd;
+    u.tight = before_top_up > 0.0 && ssd < 0.5;
+    let fixed = (base + RAM_LATER + RAM_PER_SSD * ssd).min(m.ram_free);
+    let experts = (outside - ssd).clamp(0.0, m.ram_free - fixed);
+    let parked = number(args, "--conversation-cache-mib").unwrap_or(0.0) / 1024.0;
+    u.ram = Split {
+        total: m.ram_total,
+        others: (m.ram_total - m.ram_free).max(0.0),
+        fixed,
+        experts,
+        kv: (streamed + parked).clamp(0.0, m.ram_free - fixed - experts),
+    };
+    u
+}
+
+// ------------------------------------------------------------------------------------------------ real starts
+
+/// What the engine's log says about the last start.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Measured {
+    pub experts_vram: f64,
+    pub experts_ram: f64,
+    pub experts_ssd: f64,
+    /// VRAM left with everything loaded.
+    pub vram_free: Option<f64>,
+    /// VRAM free when the experts are placed, and what is set aside for later loads.
+    vram_before: Option<f64>,
+    vram_after: Option<f64>,
+    /// RAM the load found free.
+    ram_found: Option<f64>,
+    kv_bytes: Option<f64>,
+    /// Arguments of that start (first line of the app's log).
+    args: Vec<String>,
+}
+
+/// Reads the engine log named in `log` (the server's output, written by the app).
+pub fn measure(log: &Path) -> Option<Measured> {
+    let server = std::fs::read_to_string(log).ok()?;
+    let engine = server.lines().rev().find_map(|l| l.split_once("engine log: ")).map(|x| x.1.trim())?;
+    let mut f = std::fs::File::open(engine).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(512 << 10))).ok()?;
+    let mut buf = vec![];
+    f.read_to_end(&mut buf).ok()?;
+    let args = crate::config::split_args(server.lines().next().unwrap_or(""));
+    parse_engine_log(&String::from_utf8_lossy(&buf), args)
+}
+
+/// The number right before `after` in `text`.
+fn before(text: &str, after: &str) -> Option<f64> {
+    text.split_once(after)?.0.split_whitespace().last()?.trim_start_matches(['(', '+']).parse().ok()
+}
+
+fn parse_engine_log(text: &str, args: Vec<String>) -> Option<Measured> {
+    // only the last start
+    let start = text.rfind("VRAM reserve:").unwrap_or(0);
+    let text = &text[start..];
+    let line = |what: &str| text.lines().rev().find(|l| l.contains(what));
+    let mut m = Measured { args, ..Default::default() };
+
+    // "experts live in VRAM 3.7 GiB (22%), peer GPU …, RAM 7.3 GiB + 1.3 GiB topped up (51%), file (SSD) 4.7 GiB (28%); …"
+    let experts = line("experts live in VRAM")?;
+    m.experts_vram = before(experts.split_once("live in VRAM")?.1, "GiB")?;
+    let ram = experts.split_once(", RAM ")?.1;
+    let (ram, ssd) = ram.split_once("file (SSD)")?;
+    m.experts_ram = before(ram, "GiB")? + before(ram, "GiB topped up").unwrap_or(0.0);
+    m.experts_ssd = before(ssd, "GiB")?;
+
+    m.vram_free = line("of VRAM free with everything loaded").and_then(|l| before(l, "MiB of VRAM")).map(|x| x / 1024.0);
+    // "expert cache auto: 4.62 GiB free, 512 MiB reserved (+7 MiB for …, +368 MiB for …, +61 MiB for …) -> 2236 slots"
+    if let Some(l) = line("expert cache auto:") {
+        m.vram_before = before(l, "GiB free");
+        m.vram_after = l.split_once("reserved").map(|(_, rest)| {
+            rest.split('+').skip(1).filter_map(|p| p.split_whitespace().next()?.parse::<f64>().ok()).sum::<f64>() / 1024.0
+        });
+    }
+    m.ram_found = line("RAM floor").and_then(|l| before(l, "GiB free"));
+    // "elastic KV: 4096 cells backed per session, the other 0.91 GiB of KV are …"
+    if let (Some(l), Some(ctx)) = (line("cells backed per session"), number(&m.args, "--max-context")) {
+        let format = arg_value(&m.args, "--kv").unwrap_or("fp16");
+        m.kv_bytes = (|| {
+            let cells = before(l, "cells backed")?;
+            let gib = before(l, "GiB of KV")?;
+            (ctx > cells).then_some(())?;
+            Some(gib * GIB / (ctx - cells) / kv_factor(format)?)
+        })();
+    }
+    Some(m)
+}
+
+impl Measured {
+    /// Did that start load this model?
+    pub fn is_model(&self, model: &str) -> bool {
+        self.args.iter().any(|a| a == model.trim())
+    }
+
+    /// Corrections for the next estimates. `idle`: what was free before that start, if it is known.
+    pub fn learn(&self, p: &Pack, idle: Option<Machine>, at: String, old: Option<&Learned>) -> Learned {
+        let none = Learned::default();
+        let old = old.unwrap_or(&none);
+        let kv = Learned { kv_bytes: self.kv_bytes.or(old.kv_bytes), ..Default::default() };
+        // with the conversation streamed from RAM both memories hold parts of it: nothing to learn from there
+        let idle = idle.filter(|_| number(&self.args, "--kv-resident").unwrap_or(0.0) == 0.0);
+        let overhead = idle
+            .zip(self.vram_before)
+            .map(|(i, free)| i.vram_free - free - p.weights - drafter_size(p, &self.args, &kv))
+            .filter(|x| (0.0..4.0).contains(x));
+        let table = if arg_value(&self.args, "--ple-io") == Some("ram") { p.table } else { 0.0 };
+        let ram_base = idle
+            .zip(self.ram_found)
+            .map(|(i, found)| i.ram_free - found - vision_in_ram(p, &self.args) - table)
+            .filter(|x| (0.0..16.0).contains(x));
+        Learned {
+            at,
+            vram_overhead: overhead.or(old.vram_overhead),
+            vram_after: self.vram_after.or(old.vram_after),
+            kv_bytes: kv.kv_bytes,
+            ram_base: ram_base.or(old.ram_base),
+        }
+    }
+
+    /// The bars while Basalt runs: the experts it reported and the RAM free now. `est` fills in what it does not say.
+    pub fn usage(&self, est: &Usage, ram_free_now: f64) -> Usage {
+        let mut u = est.clone();
+        u.measured = true;
+        u.tight = false;
+        u.experts_ssd = self.experts_ssd;
+        u.experts_vram_empty = self.experts_vram;
+        u.vram.experts = (self.experts_vram - u.vram.kv).max(0.0);
+        if let Some(free) = self.vram_free {
+            u.vram.fixed = (u.vram.total - u.vram.others - free - u.vram.experts - u.vram.kv).max(0.0);
+        }
+        u.ram.experts = self.experts_ram;
+        u.ram.kv = 0.0; // already in what the system reports as used
+        u.ram.others = (u.ram.total - ram_free_now - u.ram.experts - u.ram.fixed).max(0.0);
+        u.ram.fixed = (u.ram.total - ram_free_now - u.ram.experts - u.ram.others).max(0.0);
+        u
+    }
+}
+
+/// What to show: what Basalt reported if it is running, or the estimate for these arguments. None if the model or the
+/// GPU cannot be read, or with several cards.
+pub fn current(cfg: &Config, args: &[String], snap: &crate::controller::Snapshot) -> Option<Usage> {
+    let pack = snap.pack.as_ref()?;
+    let learned = cfg.memory.get(&pack.name);
+    let guess = |args: &[String], m: &Machine| {
+        (m.vram_total > 0.0 && m.ram_total > 0.0 && !several_gpus(args)).then(|| estimate(pack, args, m, learned))
+    };
+    if let (Some(real), Some(ram_free)) = (&snap.measured, snap.ram_free) {
+        // the app may have been opened with Basalt already running: then what was free before is rebuilt
+        let machine = snap.machine.or_else(|| {
+            let hw = snap.hw.as_ref()?;
+            let (vram, ram) = (hw.vram_mib? as f64 / 1024.0, hw.ram_mib? as f64 / 1024.0);
+            let before = ram_free + real.experts_ram + RAM_BASE + RAM_LATER;
+            Some(Machine { vram_total: vram, vram_free: vram - 0.25, ram_total: ram, ram_free: before.min(ram) })
+        })?;
+        return Some(real.usage(&guess(&real.args, &machine)?, ram_free));
+    }
+    guess(args, snap.machine.as_ref()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::split_args;
+
+    /// Qwen4-35B-A3B-NVFP4.basalt
+    fn qwen4() -> Pack {
+        let s: Vec<(String, u64)> = [
+            ("tokenizer/vocab.json", 5740407u64),
+            ("dense", 130175488),
+            ("dense.index", 61383),
+            ("experts", 18119557120),
+            ("experts.layout", 1257),
+            ("gguf", 12060602368),
+            ("mtp/dense", 43940864),
+            ("mtp/experts", 226492416),
+            ("vision/mmproj", 902821632),
+            ("dense_i8", 1420887040),
+            ("dflash2", 549472768),
+            ("head_i8", 509552640),
+            ("hc_fp8", 353740800),
+            ("meta", 11945233),
+        ]
+        .iter()
+        .map(|(n, b)| (n.to_string(), *b))
+        .collect();
+        Pack { name: "Qwen4-35B-A3B-NVFP4.basalt".into(), ..pack_from(&s) }
+    }
+
+    /// RTX 5070 Laptop 8 GB, 32 GB of RAM.
+    fn machine(ram_free: f64) -> Machine {
+        Machine { vram_total: 7.96, vram_free: 7.706, ram_total: 31.64, ram_free }
+    }
+
+    fn near(a: f64, b: f64, tolerance: f64) {
+        assert!((a - b).abs() <= tolerance, "{a:.2} should be near {b:.2}");
+    }
+
+    /// Real starts: arguments, RAM free before → experts in VRAM, RAM and SSD.
+    #[test]
+    fn matches_real_starts() {
+        for (args, ram, vram, in_ram, ssd) in [
+            ("--max-context 131072 --kv nvfp4 --drafter mtp --vision dynamic --ple-io direct --vram-reserve-mib 512", 18.42, 3.7, 9.5, 3.7),
+            ("--max-context 131072 --kv int8 --drafter mtp --vision off", 19.47, 3.5, 12.0, 1.4),
+            ("--max-context 131072 --kv nvfp4 --drafter mtp --vision off --vram-reserve-mib 1500 --resident-budget-gib 6", 20.97, 2.8, 6.0, 8.1),
+        ] {
+            let u = estimate(&qwen4(), &split_args(args), &machine(ram), None);
+            near(u.experts_vram_empty, vram, 0.2);
+            near(u.ram.experts, in_ram, 1.3);
+            near(u.experts_ssd, ssd, 1.3);
+            near(u.experts_vram_empty + u.ram.experts + u.experts_ssd, u.experts_total, 0.01);
+            assert!(u.context_fits.is_none() && u.missing.is_none());
+        }
+    }
+
+    /// With 512K, Basalt said that 266240 (int8) and 401408 (nvfp4) tokens fit.
+    #[test]
+    fn context_that_does_not_fit() {
+        for (args, fits) in [
+            ("--max-context 524288 --kv int8 --drafter dflash2 --vram-reserve-mib 512", 266_240.0),
+            ("--max-context 524288 --kv nvfp4 --drafter mtp --vram-reserve-mib 512", 401_408.0),
+        ] {
+            let u = estimate(&qwen4(), &split_args(args), &machine(18.0), None);
+            near(u.context_fits.unwrap() as f64 / fits, 1.0, 0.12);
+        }
+        let streamed = split_args("--max-context 524288 --kv int8 --kv-resident 32768");
+        let u = estimate(&qwen4(), &streamed, &machine(28.0), None);
+        assert!(u.context_fits.is_none() && u.ram.kv > 5.0);
+    }
+
+    #[test]
+    fn other_machines() {
+        let args = split_args("--max-context 131072 --kv int8");
+        let big = Machine { vram_total: 32.0, vram_free: 31.0, ram_total: 64.0, ram_free: 50.0 };
+        let u = estimate(&qwen4(), &args, &big, None);
+        near(u.vram.experts, u.experts_total, 0.01);
+        assert!(u.experts_ssd == 0.0 && u.ram.experts == 0.0 && u.vram.free() > 5.0);
+        // a dense model bigger than the card; its KV size is not documented
+        let dense = pack_from(&[("gguf".into(), 20 << 30), ("vision/mmproj".into(), 1 << 30)]);
+        let u = estimate(&dense, &args, &machine(18.0), None);
+        assert!(u.missing.unwrap() > 12.0 && u.kv_unknown);
+        assert!(u.vram.used() <= u.vram.total + 1e-9 && u.ram.used() <= u.ram.total + 1e-9);
+        // no free RAM at all: still within the total
+        let u = estimate(&qwen4(), &split_args("--ple-io ram --conversation-cache-mib 99999"), &machine(1.0), None);
+        assert!(u.ram.used() <= u.ram.total + 1e-9 && u.vram.used() <= u.vram.total + 1e-9);
+    }
+
+    const LOG: &str = "\
+12-12 14:55:41 basalt generate: VRAM reserve: 512 MiB (--vram-reserve-mib)
+12-12 14:55:45 basalt generate: expert cache auto: 4.62 GiB free, 512 MiB reserved (+7 MiB for the draft head, +368 MiB for what the start loads after, +61 MiB for the first requests) -> 2236 slots
+12-12 14:55:45 basalt generate: elastic KV: 4096 cells backed per session, the other 0.91 GiB of KV are the expert cache's last 550 slots until a request needs them
+12-12 14:55:45 basalt generate: RAM floor 7.3 GiB (3.1 file cache) of 14.4 GiB free, 6.2 GiB experts on SSD, RAM copy target 7.0 GiB
+12-12 14:55:58 basalt generate: experts live in VRAM 3.7 GiB (22%), peer GPU 0.0 GiB (0%), RAM 6.8 GiB + 2.7 GiB topped up (56%), file (SSD) 3.7 GiB (22%); 16.9 GiB in all
+12-12 14:56:06 basalt serve: 651 MiB of VRAM free with everything loaded
+";
+
+    #[test]
+    fn learns_from_the_engine_log() {
+        let args = split_args("x serve --max-context 131072 --kv nvfp4 --drafter mtp --vision dynamic --vram-reserve-mib 512");
+        // an older start before it is ignored
+        let text = format!("{}{LOG}", LOG.replace("3.7 GiB (22%), peer", "1.0 GiB (6%), peer"));
+        let m = parse_engine_log(&text, args.clone()).unwrap();
+        assert_eq!((m.experts_vram, m.experts_ram, m.experts_ssd), (3.7, 9.5, 3.7));
+        near(m.vram_free.unwrap(), 0.636, 0.001);
+        let l = m.learn(&qwen4(), Some(machine(18.42)), "now".into(), None);
+        near(l.vram_after.unwrap(), 0.426, 0.001);
+        near(l.kv_bytes.unwrap(), 12_800.0, 300.0);
+        near(l.ram_base.unwrap(), 3.18, 0.02);
+        let u = estimate(&qwen4(), &args, &machine(18.42), Some(&l));
+        assert!(u.learned);
+        near(u.experts_vram_empty, 3.69, 0.03);
+        // without knowing what was free before, earlier corrections stay
+        let again = m.learn(&qwen4(), None, "later".into(), Some(&l));
+        assert_eq!((again.ram_base, again.vram_overhead), (l.ram_base, l.vram_overhead));
+
+        let now = m.usage(&u, 3.13);
+        near(now.ram.free(), 3.13, 0.01);
+        near(now.vram.free(), 0.636, 0.01);
+        assert!(now.measured && now.ram.experts == 9.5);
+    }
+
+    #[test]
+    fn unknown_logs_and_files_are_ignored() {
+        assert_eq!(parse_engine_log("basalt 9.0 says something else", vec![]), None);
+        let m = parse_engine_log("experts live in VRAM 3.7 GiB (22%), RAM 6.8 GiB (40%), file (SSD) 0.0 GiB", vec![]).unwrap();
+        assert_eq!((m.experts_ram, m.vram_free, m.kv_bytes), (6.8, None, None));
+        assert_eq!(sections(b"GGUF...."), None);
+        assert_eq!(sections(b"BASALTMF\x02\0\0\0\x09\0\0\0"), None); // truncated table
+    }
+}

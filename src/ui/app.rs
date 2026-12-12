@@ -37,6 +37,18 @@ pub struct BasaltApp {
     translucent: bool,
     icon: Option<egui::TextureHandle>,
     edit: Option<EditPaths>,
+    /// Extra arguments being typed (Settings → Advanced).
+    extra_edit: Option<String>,
+    /// Height the launch settings need, for the column beside them.
+    settings_h: f32,
+    /// Height the memory card needs, without the space shared out between its rows.
+    memory_h: f32,
+    /// Settings view with two columns: where the column drawn first puts its titles, and its end, for the other one to
+    /// line up with it. Empty with a single column.
+    marks: Vec<f32>,
+    /// Height of the language block (Settings → Installation).
+    language_h: f32,
+    last_learned: u32,
     show_notice: bool,
     /// Settings view (footer gear) instead of the normal content.
     view_settings: bool,
@@ -124,6 +136,12 @@ impl BasaltApp {
             translucent,
             icon,
             edit: None,
+            extra_edit: None,
+            settings_h: 0.0,
+            memory_h: 0.0,
+            marks: vec![],
+            language_h: 0.0,
+            last_learned: 0,
             show_notice: false,
             // `--settings [advanced|install|about]`: open straight into the settings view
             view_settings: std::env::args().any(|a| a == "--settings"),
@@ -153,6 +171,7 @@ impl BasaltApp {
     }
 
     fn save(&mut self) {
+        self.cfg.tidy();
         self.save_error = config::save(&self.cfg_path, &self.cfg).err();
         self.ctrl.send(Cmd::SetConfig(self.cfg.clone()));
     }
@@ -184,9 +203,11 @@ fn option_label(lang: Lang, o: &crate::config::LaunchOption) -> String {
 }
 
 /// Label of a choice, translated when it is a standard one (e.g. "Sin drafter" / "No drafter").
-fn choice_label(lang: Lang, c: &crate::config::Choice) -> String {
+fn choice_label(lang: Lang, key: &str, c: &crate::config::Choice) -> String {
     let shown = if c.label.is_empty() { c.value.clone() } else { c.label.clone() };
-    match crate::i18n::standard_choice_label(&c.value) {
+    match crate::i18n::standard_choice_label(key, &c.value) {
+        // "off" also belongs to other options, so there it is only translated if it was labelled "No drafter"
+        Some(names) if shown == c.value && c.value != "off" => pick(lang, names),
         Some((es, en)) if shown == es || shown == en => pick(lang, (es, en)),
         _ => shown,
     }
@@ -232,6 +253,8 @@ fn apply_backdrop(cc: &eframe::CreationContext<'_>, mode: &str) -> bool {
 
 /// Inner margin of the cards.
 const CARD_MARGIN: f32 = 14.0;
+/// Height a card adds to its content: margins and outline.
+const CARD_FRAME: f32 = 2.0 * CARD_MARGIN + 2.0;
 
 fn card(translucent: bool) -> egui::Frame {
     egui::Frame::default()
@@ -282,7 +305,11 @@ fn status_dot(ui: &mut egui::Ui, phase: Phase, time: f64) {
 
 /// Wide button: orange fill (primary) or outlined (secondary).
 fn big_button(ui: &mut egui::Ui, text: &str, primary: bool, enabled: bool) -> egui::Response {
-    let size = Vec2::new(ui.available_width(), 40.0);
+    tall_button(ui, text, primary, enabled, 40.0)
+}
+
+fn tall_button(ui: &mut egui::Ui, text: &str, primary: bool, enabled: bool, height: f32) -> egui::Response {
+    let size = Vec2::new(ui.available_width(), height);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -377,9 +404,9 @@ fn debug_log_pointer(ctx: &egui::Context) {
 }
 
 /// Progress bar the size of the main button: fills with orange from left to right. Clickable (cancel).
-fn progress_button(ui: &mut egui::Ui, text: &str, fraction: f32) -> egui::Response {
+fn progress_button(ui: &mut egui::Ui, text: &str, fraction: f32, height: f32) -> egui::Response {
     let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let p = ui.painter();
     p.rect_filled(rect, 7.0, alpha(RAISED, 150));
     let fill = egui::Rect::from_min_max(
@@ -545,6 +572,12 @@ fn resize_edges(ctx: &egui::Context) {
     if ctx.input(|i| i.pointer.primary_pressed()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
     }
+}
+
+/// Column of a settings tab that sets the height of the titles.
+enum Guide {
+    Left,
+    Right,
 }
 
 /// Section title inside a card.
@@ -733,54 +766,71 @@ fn help_button(ui: &mut egui::Ui, key: &str, title: &str, text: &str) {
     }
 }
 
-/// Snapping slider: log scale between the smallest and largest `stops`; near one it snaps to it, and in between
-/// it moves in steps of `step`. Orange while dragged, grey at rest. Returns true on release if the value changed.
-fn snap_slider(
-    ui: &mut egui::Ui,
-    id_key: &str,
-    value: &mut String,
-    stops: &[u64],
-    width: f32,
-    enabled: bool,
-    step: u64,
-) -> bool {
-    let (lo, hi) = (
-        *stops.first().unwrap_or(&1) as f64,
-        *stops.last().unwrap_or(&2) as f64,
-    );
-    let (llo, lhi) = (lo.max(1.0).log2(), hi.max(2.0).log2());
-    let to_t = |v: f64| ((v.max(1.0).log2() - llo) / (lhi - llo)).clamp(0.0, 1.0) as f32;
-    let current: f64 = value.trim().parse().unwrap_or(lo);
+/// Scale of a slider, from 0 to 1.
+enum Scale<'a> {
+    /// Logarithmic over values it snaps to; in between it moves in steps of 4096.
+    Stops(&'a [u64]),
+    /// Between the minimum of the range and a top, sticking to some values.
+    Linear(&'a config::Range, u64, &'a [u64]),
+}
 
-    let sense = if enabled {
-        Sense::click_and_drag()
-    } else {
-        Sense::hover()
-    };
+impl Scale<'_> {
+    fn position(&self, v: f64) -> f32 {
+        match self {
+            Scale::Stops(s) => {
+                let (lo, hi) = Self::ends(s);
+                ((v.max(1.0).log2() - lo) / (hi - lo)).clamp(0.0, 1.0) as f32
+            }
+            Scale::Linear(r, top, _) => ((v - r.min as f64) / (top - r.min).max(1) as f64).clamp(0.0, 1.0) as f32,
+        }
+    }
+
+    fn value(&self, t: f32) -> u64 {
+        match self {
+            Scale::Stops(s) => {
+                if let Some(near) = s.iter().find(|x| (self.position(**x as f64) - t).abs() < 0.055) {
+                    return *near;
+                }
+                let (lo, hi) = Self::ends(s);
+                let raw = 2f64.powf(lo + (hi - lo) * t as f64);
+                ((raw / 4096.0).round() as u64 * 4096).clamp(s[0], s[s.len() - 1])
+            }
+            Scale::Linear(r, top, magnets) => {
+                let distance = |m: &u64| (self.position(*m as f64) - t).abs();
+                match magnets.iter().min_by(|a, b| distance(a).total_cmp(&distance(b))) {
+                    Some(m) if distance(m) < 0.018 => *m,
+                    _ => r.snap(r.min as f64 + (top - r.min) as f64 * t as f64, *top),
+                }
+            }
+        }
+    }
+
+    fn ends(s: &[u64]) -> (f64, f64) {
+        ((s[0].max(1) as f64).log2(), (s[s.len() - 1].max(2) as f64).log2())
+    }
+}
+
+/// Slider: orange while dragged, grey at rest. While `value` is empty (Basalt's default) the knob is hollow and rests at
+/// `rest`; a double click goes back to it. Returns true on release if the value changed.
+fn slider(ui: &mut egui::Ui, id_key: &str, value: &mut String, scale: &Scale, rest: Option<u64>, width: f32, enabled: bool) -> bool {
+    let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), sense);
     let track = egui::Rect::from_center_size(rect.center(), Vec2::new(width - 16.0, 4.0));
     let id = ui.make_persistent_id(("slider-start", id_key));
     let mut changed = false;
 
-    if enabled && (resp.dragged() || resp.drag_started() || resp.clicked()) {
+    if enabled && (resp.dragged() || resp.drag_started() || resp.drag_stopped() || resp.clicked()) {
         if resp.drag_started() || resp.clicked() {
             ui.data_mut(|d| d.insert_temp(id, value.clone()));
         }
         if let Some(p) = resp.interact_pointer_pos() {
-            let t = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
-            let snap = stops
-                .iter()
-                .map(|s| (*s, to_t(*s as f64)))
-                .find(|(_, st)| (st - t).abs() < 0.055);
-            let v = match snap {
-                Some((s, _)) => s,
-                None => {
-                    let raw = 2f64.powf(llo + (lhi - llo) * t as f64);
-                    (((raw / step as f64).round() as u64) * step).clamp(lo as u64, hi as u64)
-                }
-            };
-            *value = v.to_string();
+            *value = scale.value(((p.x - track.left()) / track.width()).clamp(0.0, 1.0)).to_string();
         }
+    }
+    // two quick clicks on different places are two moves, not a double click
+    let same_place = || ui.data(|d| d.get_temp::<String>(id)).is_some_and(|b| b == *value);
+    if enabled && rest.is_some() && resp.double_clicked() && same_place() {
+        value.clear();
     }
     if resp.drag_stopped() || resp.clicked() {
         let before: Option<String> = ui.data_mut(|d| d.remove_temp(id));
@@ -789,52 +839,157 @@ fn snap_slider(
 
     let active = enabled && (resp.dragged() || resp.is_pointer_button_down_on());
     let hover = enabled && resp.hovered();
-    let t = to_t(value.trim().parse().unwrap_or(current));
-    let knob = egui::pos2(track.left() + track.width() * t, track.center().y);
+    let by_default = rest.is_some() && value.trim().is_empty();
+    let shown = value.trim().parse().ok().or(rest.map(|r| r as f64)).unwrap_or(0.0);
+    let knob = egui::pos2(track.left() + track.width() * scale.position(shown), track.center().y);
     let p = ui.painter();
     p.rect_filled(track, 2.0, alpha(RAISED, 220));
     let fill_col = if active {
         ACCENT
-    } else if enabled {
+    } else if enabled && !by_default {
         FG3
     } else {
         alpha(FG3, 110)
     };
-    p.rect_filled(
-        egui::Rect::from_min_max(track.left_top(), egui::pos2(knob.x, track.bottom())),
-        2.0,
-        fill_col,
-    );
-    for s in stops {
-        let x = track.left() + track.width() * to_t(*s as f64);
-        let c = if x <= knob.x + 0.5 {
-            fill_col
-        } else {
-            alpha(FG3, 150)
-        };
-        p.circle_filled(egui::pos2(x, track.center().y), 2.2, c);
+    p.rect_filled(egui::Rect::from_min_max(track.left_top(), egui::pos2(knob.x, track.bottom())), 2.0, fill_col);
+    {
+        let (Scale::Stops(marks) | Scale::Linear(_, _, marks)) = scale;
+        for s in *marks {
+            let x = track.left() + track.width() * scale.position(*s as f64);
+            let c = if x <= knob.x + 0.5 { fill_col } else { alpha(FG3, 150) };
+            p.circle_filled(egui::pos2(x, track.center().y), 2.2, c);
+        }
     }
     if active {
         p.circle_filled(knob, 11.0, alpha(ACCENT, 45));
     }
-    let knob_col = if active {
-        ACCENT
-    } else if hover {
-        FG
-    } else if enabled {
-        FG2
-    } else {
-        FG3
+    let knob_col = match (active, hover, enabled) {
+        (true, ..) => ACCENT,
+        (_, true, _) => FG,
+        (_, _, true) => FG2,
+        _ => FG3,
     };
-    p.circle_filled(knob, 7.0, knob_col);
-    p.circle_stroke(knob, 7.0, Stroke::new(1.0f32, alpha(BG, 200)));
+    if by_default && !active {
+        p.circle_filled(knob, 7.0, PANEL);
+        p.circle_stroke(knob, 6.2, Stroke::new(1.6f32, if hover { FG2 } else { FG3 }));
+    } else {
+        p.circle_filled(knob, 7.0, knob_col);
+        p.circle_stroke(knob, 7.0, Stroke::new(1.0f32, alpha(BG, 200)));
+    }
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand);
     }
     changed
 }
 
-/// 131072 -> "128K", 1048576 -> "1M"
+/// The value of a slider, as text that can be edited: the exact amount, with or without unit. `empty`: what Basalt uses
+/// when there is no value (shown in grey; clearing the text goes back to it); None if a value is required.
+fn amount_box(ui: &mut egui::Ui, lang: Lang, id_key: &str, value: &mut String, unit: &str, empty: Option<&str>, size: Vec2, enabled: bool) -> bool {
+    let id = ui.make_persistent_id(("amount", id_key));
+    let editing: Option<String> = ui.data(|d| d.get_temp(id));
+    let by_default = value.trim().is_empty();
+    let mut text = editing.clone().unwrap_or_else(|| {
+        config::format_amount(if by_default { empty.unwrap_or("") } else { value }, unit)
+    });
+    let col = match (enabled, by_default && editing.is_none()) {
+        (true, false) => FG,
+        _ => FG3,
+    };
+    let resp = ui
+        .allocate_ui(size, |ui| {
+            ui.add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut text)
+                    .id(id)
+                    .font(egui::FontId::monospace(12.5))
+                    .text_color(col)
+                    .horizontal_align(Align::Center)
+                    .vertical_align(Align::Center)
+                    .min_size(size)
+                    .desired_width(size.x),
+            )
+        })
+        .inner;
+    if resp.gained_focus() {
+        // edit the current amount, all selected so that typing replaces it
+        let start = if by_default { String::new() } else { config::format_amount(value, unit) };
+        let start = start.split(' ').next().unwrap_or("").to_string(); // without "MB": a double click takes it whole
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(start.chars().count()));
+        state.cursor.set_char_range(Some(all));
+        state.store(ui.ctx(), id);
+        ui.data_mut(|d| d.insert_temp(id, start));
+    } else if resp.lost_focus() {
+        ui.data_mut(|d| d.remove_temp::<String>(id));
+        let new = match config::parse_amount(&text, unit) {
+            Some(n) => n.to_string(),
+            None if text.trim().is_empty() && empty.is_some() => String::new(),
+            None => return false, // not an amount: the previous one stays
+        };
+        let changed = new != *value;
+        *value = new;
+        return changed;
+    } else if resp.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, text));
+    }
+    if enabled && empty.is_some() && !resp.has_focus() {
+        resp.on_hover_text(t(lang, "amount_hint"));
+    }
+    false
+}
+
+/// Colours of the parts of the memory bars (checked for contrast and colour-blind separation on the card).
+const MEM_OTHERS: Color32 = Color32::from_rgb(0x56, 0x60, 0x6a);
+const MEM_FIXED: Color32 = Color32::from_rgb(0x4d, 0x8f, 0xcb);
+const MEM_EXPERTS: Color32 = ACCENT;
+const MEM_KV: Color32 = Color32::from_rgb(0x2f, 0xae, 0x86);
+
+/// One memory: name, bar by parts (fractions of the total; the empty end is what stays free) and "used / total". The
+/// parts grow smoothly to their size. Without a value yet, an orange highlight runs along the empty bar.
+fn memory_bar(ui: &mut egui::Ui, name: &str, value: Option<&str>, parts: &[(f64, Color32)]) -> egui::Response {
+    const GAP: f32 = 2.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    let p = ui.painter();
+    let y = rect.center().y;
+    let mono = egui::FontId::monospace(12.0);
+    p.text(egui::pos2(rect.left(), y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), FG2);
+    if let Some(value) = value {
+        p.text(egui::pos2(rect.right(), y), egui::Align2::RIGHT_CENTER, value, mono, FG);
+    }
+    let bar = egui::Rect::from_min_max(egui::pos2(rect.left() + 44.0, y - 5.0), egui::pos2(rect.right() - 108.0, y + 5.0));
+    p.rect_filled(bar, 3.0, alpha(RAISED, 150));
+    let mut x = bar.left();
+    for (i, (fraction, col)) in parts.iter().enumerate() {
+        let shown = ui.ctx().animate_value_with_time(egui::Id::new(("memory-bar", name, i)), *fraction as f32, 0.35);
+        let w = bar.width() * shown;
+        if w > GAP {
+            let part = egui::Rect::from_min_max(egui::pos2(x, bar.top()), egui::pos2((x + w - GAP).min(bar.right()), bar.bottom()));
+            p.rect_filled(part, 2.0, *col);
+        }
+        x += w;
+    }
+    if value.is_none() {
+        // a band that fades out on both sides, from before the bar to after it, every 1.4 s
+        let half = bar.width() * 0.22;
+        let t = (ui.input(|i| i.time) / 1.4).fract() as f32;
+        let center = egui::lerp(bar.left() - half..=bar.right() + half, t);
+        let mut mesh = egui::Mesh::default();
+        for (dx, a) in [(-half, 0), (0.0, 210), (half, 0)] {
+            for y in [bar.top(), bar.bottom()] {
+                mesh.colored_vertex(egui::pos2(center + dx, y), alpha(ACCENT, a));
+            }
+        }
+        for i in [0, 2] {
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i + 1, i + 2, i + 3);
+        }
+        p.with_clip_rect(bar.intersect(p.clip_rect())).add(egui::Shape::mesh(mesh));
+        ui.ctx().request_repaint();
+    }
+    resp
+}
+
+/// 131072 -> "128K", 1048576 -> "1M" (rounded down)
 fn short_tokens(v: &str) -> String {
     match v.trim().parse::<u64>() {
         Ok(n) if n >= 1_048_576 && n % 1_048_576 == 0 => format!("{}M", n / 1_048_576),
@@ -901,6 +1056,139 @@ fn contours(ui: &egui::Ui, rect: egui::Rect) {
     }
 }
 
+/// From this width on, the main window and the settings use two columns.
+const WIDE: f32 = 700.0;
+const LABEL_GAP: f32 = 12.0;
+
+/// Label, control and side column of one option (see `option_rows`). Returns whether it changed.
+fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption, label_w: f32, locked: bool, limits: &config::Limits) -> bool {
+    const SIDE: f32 = 44.0;
+    const BOX: f32 = 84.0;
+    const ROW_H: f32 = 28.0;
+    let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let (lr, _) = ui.allocate_exact_size(Vec2::new(label_w + LABEL_GAP, ROW_H), Sense::hover());
+            ui.painter().text(
+                lr.left_center(),
+                egui::Align2::LEFT_CENTER,
+                option_label(lang, o),
+                egui::FontId::proportional(13.0),
+                FG2,
+            );
+            let w = (ui.available_width() - SIDE).max(80.0);
+            let stops = o.slider_stops();
+            // sliders: the bar and, beside it, the value, which can also be typed
+            let bar = w - BOX - 8.0;
+            let size = Vec2::new(BOX, 26.0);
+            if o.widget == "slider" && stops.len() >= 2 {
+                changed |= slider(ui, &o.key, &mut o.value, &Scale::Stops(&stops), None, bar, !locked);
+                ui.add_space(8.0);
+                changed |= amount_box(ui, lang, &o.key, &mut o.value, "tokens", None, size, !locked);
+            } else if o.widget == "range" {
+                let top = o.range.top(limits);
+                let default: Option<u64> = o.default_hint.parse().ok();
+                let rest = default.unwrap_or(o.range.auto_at).min(top);
+                let mut magnets = o.range.magnets.clone();
+                magnets.push(rest);
+                magnets.retain(|m| (o.range.min..=top).contains(m));
+                // "all" of a context that is being reduced under the value (it is cleared on release)
+                let all = o.key == "kv_resident" && o.value.trim().parse().is_ok_and(|v: u64| limits.context.is_some_and(|c| v >= c));
+                let mut value = if all { String::new() } else { o.value.clone() };
+                let before = value.clone();
+                let moved = slider(ui, &o.key, &mut value, &Scale::Linear(&o.range, top, &magnets), Some(rest), bar, !locked);
+                ui.add_space(8.0);
+                let empty = Some(if o.key == "kv_resident" { t(lang, "amount_all") } else { &o.default_hint });
+                let typed = amount_box(ui, lang, &o.key, &mut value, &o.range.unit, empty, size, !locked);
+                if typed && o.range.strict {
+                    if let Ok(v) = value.parse::<u64>() {
+                        // 0 is how Basalt writes "all"
+                        value = if v == 0 { String::new() } else { v.max(o.range.min).to_string() };
+                    }
+                }
+                // the default is the same as no value; on the bar, also the place where "auto" or "all" rests
+                let is_default = |v: u64| default == Some(v) || (moved && v == rest);
+                if (moved || typed) && value.parse().is_ok_and(is_default) {
+                    value.clear();
+                }
+                if value != before || moved || typed {
+                    o.value = value;
+                }
+                changed |= moved || typed;
+            } else {
+                ui.add_enabled_ui(!locked, |ui| {
+                    if o.choices.is_empty() {
+                        let path = matches!(o.widget.as_str(), "file" | "save");
+                        let hint = match o.default_hint.as_str() {
+                            "" => t(lang, "by_default").to_string(),
+                            v => format!("{}: {v}", t(lang, "by_default")),
+                        };
+                        let field = egui::TextEdit::singleline(&mut o.value)
+                            .hint_text(RichText::new(hint).color(FG3))
+                            .vertical_align(Align::Center);
+                        let r = ui.add_sized([if path { w - 36.0 } else { w }, 26.0], field);
+                        if o.widget == "number" && r.changed() {
+                            o.value.retain(|c| c.is_ascii_digit() || c == '.');
+                        }
+                        changed |= r.lost_focus();
+                        if path {
+                            ui.add_space(6.0);
+                            if ui.add_sized([30.0, 26.0], egui::Button::new("…")).clicked() {
+                                let dialog = rfd::FileDialog::new();
+                                let picked = if o.widget == "save" { dialog.save_file() } else { dialog.pick_file() };
+                                if let Some(p) = picked {
+                                    o.value = p.to_string_lossy().to_string();
+                                    changed = true;
+                                }
+                            }
+                        }
+                    } else {
+                        // while nothing is set, Basalt's default shows as chosen
+                        let default = o.value.trim().is_empty() && !o.default_hint.is_empty();
+                        let chosen = if default { &o.default_hint } else { &o.value };
+                        let current = o
+                            .choices
+                            .iter()
+                            .find(|c| c.value == *chosen)
+                            .map(|c| choice_label(lang, &o.key, c))
+                            .unwrap_or_else(|| chosen.clone());
+                        egui::ComboBox::from_id_salt(&o.key)
+                            .selected_text(current)
+                            .truncate()
+                            .width(w)
+                            .show_ui(ui, |ui| {
+                                for c in &o.choices {
+                                    let label = choice_label(lang, &o.key, c);
+                                    let selected = c.value == o.value || (default && c.value == o.default_hint);
+                                    if ui.selectable_label(selected, label).clicked() && !selected {
+                                        o.value = c.value.clone();
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    }
+                });
+            }
+            // fixed right column: "?" centred between the end of the control and the edge of the card (the column plus the
+            // card's inner margin, which lies to its right)
+            let (side, _) = ui.allocate_exact_size(Vec2::new(SIDE, ROW_H), Sense::hover());
+            let side_center = side.center() + Vec2::new(CARD_MARGIN / 2.0, 0.0);
+            // help can be opened even while the settings are locked
+            let help = if o.help.trim().is_empty() {
+                crate::i18n::option_help(lang, &o.key).to_string()
+            } else {
+                o.help.clone()
+            };
+            if !help.is_empty() && !o.hide_help {
+                let mut c = ui.new_child(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(side_center, Vec2::splat(20.0))),
+                );
+                help_button(&mut c, &o.key, &option_label(lang, o), &help);
+            }
+        });
+    changed
+}
+
 // ------------------------------------------------------------------------------------------------ eframe::App
 
 impl eframe::App for BasaltApp {
@@ -921,6 +1209,15 @@ impl eframe::App for BasaltApp {
             self.last_test_done = snap.test_done;
             if let Some(rec) = snap.test_result.clone() {
                 self.cfg.auto = Some(rec);
+                self.save();
+            }
+        }
+
+        // a real start corrected the memory estimate of its model
+        if snap.learned_count != self.last_learned {
+            self.last_learned = snap.learned_count;
+            if let Some((model, learned)) = snap.learned.clone() {
+                self.cfg.memory.insert(model, learned);
                 self.save();
             }
         }
@@ -961,26 +1258,41 @@ impl eframe::App for BasaltApp {
                     self.footer(ui, &snap);
                     return;
                 }
+                // the footer stays at the bottom, in the same place as in the settings view
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
+                    .max_height((ui.available_height() - 36.0).max(120.0))
                     .show(ui, |ui| {
-                        {
-                            self.status_card(ui, &snap, time);
+                        let total = ui.available_width();
+                        if total >= WIDE {
+                            // server and memory on the left, launch settings on the right, both as tall as the taller one
+                            let gap = 12.0;
+                            let left_w = (total * 0.37).clamp(330.0, 460.0);
+                            ui.horizontal_top(|ui| {
+                                let spacing = ui.spacing().item_spacing;
+                                let column = |ui: &mut egui::Ui, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::Min), |ui| {
+                                        ui.spacing_mut().item_spacing = spacing;
+                                        ui.set_width(w);
+                                        add(ui);
+                                    })
+                                    .response
+                                    .rect
+                                    .height()
+                                };
+                                let settings_h = self.settings_h; // without stretching, in the previous frame
+                                let h = column(ui, left_w, &mut |ui| self.server_column(ui, &snap, time, settings_h));
+                                column(ui, total - left_w - gap, &mut |ui| self.settings_card(ui, &snap, h));
+                            });
+                        } else {
+                            self.server_column(ui, &snap, time, 0.0);
                             ui.add_space(10.0);
-                            self.main_button(ui, &snap);
-                            self.messages(ui, &snap);
-                            if snap.phase == Phase::Running && self.cfg.ui.show_status {
-                                ui.add_space(10.0);
-                                self.data_card(ui, &snap);
-                            }
-                            if self.cfg.options.iter().any(|o| o.visible) {
-                                ui.add_space(10.0);
-                                self.settings_card(ui, &snap);
-                            }
+                            self.settings_card(ui, &snap, 0.0);
                         }
-                        ui.add_space(10.0);
-                        self.footer(ui, &snap);
                     });
+                ui.add_space(10.0);
+                self.footer(ui, &snap);
             });
 
         self.windows(ctx);
@@ -1000,6 +1312,23 @@ impl eframe::App for BasaltApp {
 }
 
 impl BasaltApp {
+    /// Status of the server, start/stop button, messages and memory. Beside the launch settings (`height` > 0) the button
+    /// is taller and the memory card stretches, so that both columns end at the same height.
+    fn server_column(&mut self, ui: &mut egui::Ui, snap: &Snapshot, time: f64, height: f32) {
+        self.status_card(ui, snap, time);
+        ui.add_space(10.0);
+        self.main_button(ui, snap, if height > 0.0 { 64.0 } else { 40.0 });
+        self.messages(ui, snap);
+        let data = snap.phase == Phase::Running && self.cfg.ui.show_status;
+        if self.cfg.ui.show_memory {
+            self.memory_card(ui, snap, if data { 0.0 } else { height });
+        }
+        if data {
+            ui.add_space(10.0);
+            self.data_card(ui, snap);
+        }
+    }
+
     fn handle_snapshot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.snapshot.clone() else {
             return;
@@ -1238,7 +1567,7 @@ impl BasaltApp {
                     // keep the content clear of the floating scroll bar on the right
                     egui::Frame::default().inner_margin(egui::Margin { left: 0, right: 10, top: 0, bottom: 0 }).show(ui, |ui| {
                         match tab {
-                            SettingsTab::Advanced => self.tab_advanced(ui),
+                            SettingsTab::Advanced => self.tab_advanced(ui, snap),
                             SettingsTab::Install => self.tab_install(ui, snap),
                             SettingsTab::About => self.tab_about(ui, snap),
                         }
@@ -1247,27 +1576,140 @@ impl BasaltApp {
         });
     }
 
-    fn tab_advanced(&mut self, ui: &mut egui::Ui) {
+    /// Two halves of a settings tab: side by side if there is room, one under the other if not. Side by side, `guide`
+    /// is drawn first and the other one lines up with its `marks`.
+    fn halves(&mut self, ui: &mut egui::Ui, guide: Guide, left: impl FnOnce(&mut Self, &mut egui::Ui), right: impl FnOnce(&mut Self, &mut egui::Ui)) {
+        self.marks.clear();
+        if ui.available_width() < WIDE - 60.0 {
+            left(self, ui);
+            self.marks.clear();
+            ui.add_space(10.0);
+            right(self, ui);
+            return;
+        }
+        let spacing = ui.spacing().item_spacing.x;
+        ui.spacing_mut().item_spacing.x = 32.0;
+        ui.columns(2, |c| {
+            for ui in c.iter_mut() {
+                ui.spacing_mut().item_spacing.x = spacing;
+            }
+            match guide {
+                Guide::Left => {
+                    left(self, &mut c[0]);
+                    right(self, &mut c[1]);
+                }
+                Guide::Right => {
+                    right(self, &mut c[1]);
+                    left(self, &mut c[0]);
+                }
+            }
+        });
+    }
+
+    /// Moves down to the height of a mark of the other column, if it is not below it already.
+    fn line_up(&self, ui: &mut egui::Ui, mark: usize) {
+        if let Some(y) = self.marks.get(mark) {
+            ui.add_space((y - ui.cursor().top()).max(0.0));
+        }
+    }
+
+    /// The options that are not in the main window, and how the app behaves.
+    fn tab_advanced(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let changed = std::cell::Cell::new(false);
+        self.halves(
+            ui,
+            Guide::Left,
+            |app, ui| changed.set(app.advanced_options(ui, snap)),
+            |app, ui| changed.set(app.advanced_app(ui, snap) || changed.get()),
+        );
+        if changed.get() {
+            self.save();
+        }
+    }
+
+    fn advanced_options(&mut self, ui: &mut egui::Ui, snap: &Snapshot) -> bool {
+        let lang = self.lang;
+        let mut changed = false;
+        let mut notice = snap.phase.active();
+        let shown = self.shown_options(snap);
+        for (group, title) in [
+            ("memory", "group_memory"),
+            ("conversation", "group_conversation"),
+            ("server", "group_server"),
+            ("gpu", "group_gpu"),
+        ] {
+            let rows: Vec<usize> = shown
+                .iter()
+                .copied()
+                .filter(|i| !self.cfg.options[*i].in_main() && self.cfg.options[*i].group == group)
+                .collect();
+            if !rows.is_empty() {
+                let title = ui.label(RichText::new(t(lang, title)).font(semibold(13.5)).color(FG)).rect;
+                self.marks.push(title.top());
+                if std::mem::take(&mut notice) {
+                    // painted on the title's line, so that it takes no room: everything has to fit without scrolling
+                    let right = egui::pos2(ui.max_rect().right(), title.center().y);
+                    let font = egui::FontId::proportional(11.5);
+                    ui.painter().text(right, egui::Align2::RIGHT_CENTER, t(lang, "next_start"), font, FG3);
+                }
+                changed |= self.option_rows(ui, snap, &rows);
+                ui.add_space(4.0);
+            }
+        }
+        // what the X does while Basalt runs (with Basalt stopped it always closes): drawn like one more option
+        let choice = |v: &str| config::Choice { value: v.into(), ..Default::default() };
+        let mut o = config::LaunchOption {
+            key: "close_action".into(),
+            value: self.cfg.ui.close_action.clone(),
+            choices: vec![choice("tray"), choice("stop"), choice("leave")],
+            default_hint: "tray".into(),
+            ..Default::default()
+        };
+        let label_w = ui
+            .painter()
+            .layout_no_wrap(option_label(lang, &o), egui::FontId::proportional(13.0), FG2)
+            .size()
+            .x;
+        if option_row(ui, lang, &mut o, label_w, false, &Default::default()) {
+            self.cfg.ui.close_action = o.value;
+            changed = true;
+        }
+        changed
+    }
+
+    fn advanced_app(&mut self, ui: &mut egui::Ui, snap: &Snapshot) -> bool {
         let lang = self.lang;
         let mut changed = false;
 
-        section(ui, t(lang, "menu_visible"));
-        for o in self.cfg.options.iter_mut() {
-            let label = option_label(lang, o);
-            changed |= ui
-                .checkbox(&mut o.visible, RichText::new(label).size(13.0).color(FG))
-                .changed();
+        // each title lines up with the one at its height on the left column
+        section(ui, t(lang, "extra_args"));
+        ui.label(RichText::new(t(lang, "extra_args_note")).size(11.5).color(FG3));
+        let text = self.extra_edit.get_or_insert_with(|| config::join_args(&self.cfg.extra_args));
+        let edit = egui::TextEdit::multiline(text)
+            .font(egui::FontId::monospace(12.0))
+            .desired_rows(2)
+            .desired_width(f32::INFINITY);
+        if ui.add_enabled(!snap.phase.active(), edit).lost_focus() {
+            let args = config::split_args(text);
+            self.extra_edit = None;
+            if args != self.cfg.extra_args {
+                self.cfg.extra_args = args;
+                changed = true;
+            }
         }
-        ui.horizontal(|ui| {
-            if small_button(ui, t(lang, "show_all"), true).clicked() {
-                self.cfg.options.iter_mut().for_each(|o| o.visible = true);
-                changed = true;
+        let flags = snap.probe.as_ref().and_then(|p| p.flags.as_ref());
+        for (title, list) in [
+            ("unknown_extra", self.cfg.build_args(flags).2),
+            ("extra_repeated", self.cfg.repeated_extra()),
+        ] {
+            if !list.is_empty() {
+                let text = format!("{}: {}", t(lang, title), list.join(" "));
+                ui.label(RichText::new(text).size(12.0).color(ACCENT));
             }
-            if small_button(ui, t(lang, "hide_all"), true).clicked() {
-                self.cfg.options.iter_mut().for_each(|o| o.visible = false);
-                changed = true;
-            }
-        });
+        }
+
+        ui.add_space(4.0);
+        self.line_up(ui, 1);
 
         // limit of each slider (context: 128K…1M; the real ceiling depends on the model and the memory)
         for o in self.cfg.options.iter_mut().filter(|o| o.widget == "slider") {
@@ -1275,7 +1717,6 @@ impl BasaltApp {
             if limits.is_empty() {
                 continue;
             }
-            ui.add_space(10.0);
             section(
                 ui,
                 &format!("{} {}", t(lang, "menu_limit"), option_label(lang, o).to_lowercase()),
@@ -1295,10 +1736,17 @@ impl BasaltApp {
                 }
             });
             ui.label(RichText::new(t(lang, "limit_note")).size(11.5).color(FG3));
+            ui.add_space(4.0);
         }
 
-        ui.add_space(10.0);
+        self.line_up(ui, 2);
         section(ui, t(lang, "sec_data"));
+        changed |= ui
+            .checkbox(
+                &mut self.cfg.ui.show_memory,
+                RichText::new(t(lang, "menu_show_memory")).size(13.0).color(FG),
+            )
+            .changed();
         changed |= ui
             .checkbox(
                 &mut self.cfg.ui.show_status,
@@ -1307,33 +1755,14 @@ impl BasaltApp {
                     .color(FG),
             )
             .changed();
-
-        // what the X does while Basalt runs (with Basalt stopped it always closes)
-        ui.add_space(10.0);
-        section(ui, t(lang, "sec_close"));
-        for (value, title, desc) in [
-            ("tray", "close_tray", "close_tray_desc"),
-            ("stop", "close_stop", "close_stop_desc"),
-            ("leave", "close_leave", "close_leave_desc"),
-        ] {
-            let selected = self.cfg.ui.close_action == value
-                || (value == "tray" && !matches!(self.cfg.ui.close_action.as_str(), "stop" | "leave"));
-            if ui.radio(selected, RichText::new(t(lang, title)).size(13.0).color(FG)).clicked() && !selected {
-                self.cfg.ui.close_action = value.to_string();
-                changed = true;
-            }
-            ui.horizontal(|ui| {
-                ui.add_space(24.0);
-                ui.add(egui::Label::new(RichText::new(t(lang, desc)).size(11.5).color(FG3)).wrap());
-            });
-        }
-
-        if changed {
-            self.save();
-        }
+        changed
     }
 
     fn tab_install(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        self.halves(ui, Guide::Left, |app, ui| app.install_paths(ui), |app, ui| app.install_state(ui, snap));
+    }
+
+    fn install_paths(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         if self.edit.is_none() {
             self.edit = Some(EditPaths {
@@ -1344,11 +1773,11 @@ impl BasaltApp {
             });
         }
         let e = self.edit.as_mut().unwrap();
-        let field = |ui: &mut egui::Ui, label: &str, value: &mut String, folder: bool| {
+        // returns the bottom of the text box
+        let field = |ui: &mut egui::Ui, label: &str, value: &mut String, folder: bool| -> f32 {
             ui.label(RichText::new(label).size(12.5).color(FG2));
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 80.0).max(120.0);
-                ui.add(egui::TextEdit::singleline(value).desired_width(w));
+            let row = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                 if small_button(ui, t(lang, "choose"), true).clicked() {
                     let picked = if folder {
                         rfd::FileDialog::new().pick_folder()
@@ -1361,7 +1790,9 @@ impl BasaltApp {
                         *value = p.to_string_lossy().to_string();
                     }
                 }
-            });
+                ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY)).rect.bottom()
+            })
+            .inner
         };
         section(ui, t(lang, "basalt_title"));
         field(ui, t(lang, "basalt_dir"), &mut e.basalt_dir, true);
@@ -1372,8 +1803,14 @@ impl BasaltApp {
                 .desired_rows(2)
                 .desired_width(f32::INFINITY),
         );
-        field(ui, t(lang, "log_dir"), &mut e.log_dir, true);
-        ui.add_space(6.0);
+        let bottom = field(ui, t(lang, "log_dir"), &mut e.log_dir, true);
+        self.marks.push(bottom + 2.0); // the outline of the box is drawn outside its rectangle
+    }
+
+    /// What was found in those folders, the language and, ending at the same height as the paths, saving them.
+    fn install_state(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let lang = self.lang;
+        section(ui, t(lang, "sec_state"));
         match (&snap.probe, snap.probing) {
             (_, true) => {
                 ui.label(RichText::new(t(lang, "checking")).size(12.5).color(FG2));
@@ -1406,7 +1843,21 @@ impl BasaltApp {
             }
             _ => {}
         }
-        ui.add_space(6.0);
+        if snap.phase.active() {
+            ui.label(RichText::new(t(lang, "install_locked")).size(11.5).color(FG3));
+        }
+
+        // the room left is shared out above and below the language
+        const SAVE_H: f32 = 40.0;
+        let bottom = self.marks.first().copied().unwrap_or(0.0);
+        let gap = ((bottom - SAVE_H - self.language_h - ui.cursor().top()) / 2.0).max(10.0);
+        ui.add_space(gap);
+        let top = ui.cursor().top();
+        self.language(ui);
+        self.language_h = ui.cursor().top() - top;
+        ui.add_space((bottom - SAVE_H - ui.cursor().top()).max(10.0));
+
+        let Some(e) = &self.edit else { return };
         let dirty = e.basalt_dir.trim() != self.cfg.basalt_dir
             || e.model.trim() != self.cfg.model
             || e.log_dir.trim() != self.cfg.log_dir
@@ -1435,16 +1886,11 @@ impl BasaltApp {
             self.save();
             self.ctrl.send(Cmd::Probe);
         }
-        if snap.phase.active() {
-            ui.label(
-                RichText::new(t(lang, "install_locked"))
-                    .size(11.5)
-                    .color(FG3),
-            );
-        }
+    }
 
-        // language: applied at once (no Save needed), independent of the system language
-        ui.add_space(14.0);
+    /// UI language: applied at once (no Save needed), independent of the system language.
+    fn language(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         section(ui, t(lang, "sec_language"));
         let current = match self.cfg.ui.language.as_str() {
             "es" => "es",
@@ -1465,30 +1911,42 @@ impl BasaltApp {
     }
 
     fn tab_about(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        self.halves(ui, Guide::Right, |app, ui| app.about_app(ui, snap), |app, ui| app.about_basalt(ui, snap));
+    }
+
+    fn about_app(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let lang = self.lang;
-        ui.horizontal(|ui| {
-            if let Some(icon) = &self.icon {
-                ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(28.0)));
-            }
-            ui.label(
-                RichText::new(format!("Basalt Manager {}", env!("CARGO_PKG_VERSION")))
-                    .font(semibold(16.0))
-                    .color(FG),
-            );
-        });
-        ui.add_space(4.0);
+        self.about_title(ui, &format!("Basalt Manager {}", env!("CARGO_PKG_VERSION")), false);
         ui.label(RichText::new(t(lang, "about_app")).size(12.5).color(FG2));
         ui.hyperlink("https://github.com/AGS26");
         if updater::SUPPORTED {
             ui.add_space(10.0);
+            self.line_up(ui, 0);
             section(ui, t(lang, "sec_updates"));
             self.updates(ui, snap);
         }
-        ui.add_space(10.0);
-        section(ui, "Basalt");
+    }
+
+    /// Name and version, the same on both columns; the icon is Basalt's.
+    fn about_title(&self, ui: &mut egui::Ui, text: &str, icon: bool) {
+        ui.horizontal(|ui| {
+            ui.set_min_height(28.0);
+            if let Some(icon) = self.icon.as_ref().filter(|_| icon) {
+                ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(28.0)));
+            }
+            ui.label(RichText::new(text).font(semibold(16.0)).color(FG));
+        });
+        ui.add_space(4.0);
+    }
+
+    fn about_basalt(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let lang = self.lang;
+        let version = snap.probe.as_ref().and_then(|p| p.version.as_deref()).unwrap_or("");
+        self.about_title(ui, format!("Basalt {}", version.trim_start_matches('v')).trim_end(), true);
         ui.label(RichText::new(t(lang, "about_basalt")).size(12.5).color(FG2));
         ui.hyperlink("https://basaltllm.com");
         ui.add_space(10.0);
+        self.marks.push(ui.cursor().top());
         section(ui, t(lang, "sec_files"));
         ui.horizontal_wrapped(|ui| {
             if small_button(ui, t(lang, "menu_logs"), true).clicked() {
@@ -1671,11 +2129,11 @@ impl BasaltApp {
         });
     }
 
-    fn main_button(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+    fn main_button(&mut self, ui: &mut egui::Ui, snap: &Snapshot, height: f32) {
         if snap.phase == Phase::Testing {
             let f = snap.test.as_ref().map_or(0.0, |x| x.0);
             // the status and % are already in the card above: the bar only says what clicking it does
-            let r = progress_button(ui, self.t("test_stop"), f);
+            let r = progress_button(ui, self.t("test_stop"), f, height);
             if r.clicked() {
                 self.ctrl.cancel_test();
             }
@@ -1687,7 +2145,7 @@ impl BasaltApp {
             Phase::Running | Phase::Idle => (self.t("stop"), false, true),
             Phase::Stopping | Phase::Testing => (self.t("stopping_btn"), false, false),
         };
-        if big_button(ui, text, primary, enabled && !self.quitting).clicked() {
+        if tall_button(ui, text, primary, enabled && !self.quitting, height).clicked() {
             self.ctrl.send(if primary { Cmd::Start } else { Cmd::Stop });
         }
     }
@@ -1772,132 +2230,237 @@ impl BasaltApp {
         });
     }
 
-    fn settings_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        let locked = snap.phase.active();
-        let flags = snap.probe.as_ref().and_then(|p| p.flags.clone());
+    /// VRAM and RAM by parts, and the experts left on the SSD: estimated for the current settings or, while Basalt runs,
+    /// what it reported. Until there is something to show, the same bars with a highlight running along them.
+    /// `column_h`: height the column must reach with this card (0 = only what it needs).
+    fn memory_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot, column_h: f32) {
+        const PARTS: [(&str, Color32); 4] =
+            [("mem_others", MEM_OTHERS), ("mem_fixed", MEM_FIXED), ("mem_experts", MEM_EXPERTS), ("mem_kv", MEM_KV)];
+        let lang = self.lang;
+        let flags = snap.probe.as_ref().and_then(|p| p.flags.as_ref());
+        let args = self.cfg.build_args(flags).0;
+        let usage = crate::memory::current(&self.cfg, &args, snap);
+        let gb = |x: f64| {
+            let s = format!("{x:.1}");
+            if lang == Lang::Es { s.replace('.', ",") } else { s }
+        };
+        ui.add_space(10.0);
+        let missing = column_h - ui.min_rect().height();
+        card(self.translucent).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let source = match &usage {
+                None if !snap.memory_ready => "mem_loading",
+                None => "",
+                Some(u) if u.measured => "mem_measured",
+                Some(u) if u.learned => "mem_learned",
+                Some(_) => "mem_estimate",
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t(lang, "memory")).font(semibold(14.0)).color(FG));
+                if !source.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(t(lang, source)).size(11.5).color(FG3));
+                    });
+                }
+            });
+            if usage.is_none() && snap.memory_ready {
+                let reason = if crate::memory::several_gpus(&args) {
+                    "mem_several_gpus"
+                } else if snap.pack.is_none() {
+                    "mem_no_model"
+                } else {
+                    "mem_no_gpu"
+                };
+                ui.add(egui::Label::new(RichText::new(t(lang, reason)).size(12.5).color(FG2)).wrap());
+                ui.add_space((missing - CARD_FRAME - ui.min_rect().height() - ui.spacing().item_spacing.y).max(0.0));
+                return;
+            }
+
+            let mut notes = vec![];
+            if let Some(u) = &usage {
+                if let Some(x) = u.missing {
+                    notes.push((t(lang, "mem_missing").replace("{}", &gb(x)), ACCENT));
+                }
+                if let Some(n) = u.context_fits {
+                    notes.push((t(lang, "mem_ctx").replace("{}", &(n / 1024).to_string()), ACCENT));
+                }
+                if u.kv_unknown {
+                    notes.push((t(lang, "mem_kv_unknown").to_string(), FG3));
+                }
+            }
+            // what is left to reach the height of the other column is shared out between the rows
+            let ssd = usage.as_ref().is_none_or(|u| u.experts_total > 0.0);
+            let gaps = 3.0 + ssd as u32 as f32 + !notes.is_empty() as u32 as f32;
+            let gap = ((missing - self.memory_h) / gaps).clamp(0.0, 18.0);
+
+            for name in ["VRAM", "RAM"] {
+                ui.add_space(gap);
+                let split = usage.as_ref().map(|u| if name == "VRAM" { &u.vram } else { &u.ram });
+                let Some(s) = split else {
+                    memory_bar(ui, name, None, &[(0.0, FG3); 4]);
+                    continue;
+                };
+                let sizes = [s.others, s.fixed, s.experts, s.kv];
+                let value = format!("{} / {} GB", gb(s.used()), gb(s.total));
+                let parts: Vec<_> = sizes.iter().zip(PARTS).map(|(x, p)| (x / s.total.max(0.1), p.1)).collect();
+                memory_bar(ui, name, Some(&value), &parts).on_hover_ui(|ui| {
+                    ui.set_max_width(300.0);
+                    egui::Grid::new(("mem-tip", name)).num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
+                        let keys = PARTS.iter().map(|p| p.0).chain(["mem_free"]);
+                        for (key, x) in keys.zip(sizes.into_iter().chain([s.free()])) {
+                            ui.label(RichText::new(t(lang, key)).size(12.5).color(FG2));
+                            ui.label(RichText::new(format!("{} GB", gb(x))).monospace().size(12.5).color(FG));
+                            ui.end_row();
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(t(lang, "mem_hint")).size(12.0).color(FG2));
+                });
+            }
+            if ssd {
+                ui.add_space(gap);
+                match &usage {
+                    None => {
+                        memory_bar(ui, "SSD", None, &[(0.0, FG3)]);
+                    }
+                    Some(u) => {
+                        let amount = if u.tight { "<1".to_string() } else { gb(u.experts_ssd) };
+                        let value = format!("{amount} / {} GB", gb(u.experts_total));
+                        let parts = [(u.experts_ssd / u.experts_total, MEM_EXPERTS)];
+                        memory_bar(ui, "SSD", Some(&value), &parts).on_hover_ui(|ui| {
+                            ui.set_max_width(300.0);
+                            ui.label(RichText::new(t(lang, "mem_ssd_hint")).size(12.0).color(FG2));
+                            if u.tight {
+                                ui.label(RichText::new(t(lang, "mem_tight")).size(12.0).color(FG));
+                            }
+                        });
+                    }
+                }
+            }
+            ui.add_space(gap);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (key, col) in PARTS {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
+                    ui.painter().rect_filled(egui::Rect::from_center_size(r.center(), Vec2::splat(8.0)), 2.0, col);
+                    ui.label(RichText::new(t(lang, key)).size(11.5).color(FG2));
+                    ui.add_space(4.0);
+                }
+            });
+            if !notes.is_empty() {
+                ui.add_space(gap);
+            }
+            for (text, col) in notes {
+                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(col)).wrap());
+            }
+            let natural = ui.min_rect().height() + CARD_FRAME - gap * gaps;
+            if (natural - self.memory_h).abs() > 0.5 {
+                self.memory_h = natural;
+                ui.ctx().request_repaint();
+            }
+        });
+    }
+
+    /// Options this computer can use (those for several GPUs only with more than one), as indexes.
+    fn shown_options(&self, snap: &Snapshot) -> Vec<usize> {
+        let multi_gpu = snap.hw.as_ref().is_some_and(|h| h.gpus > 1);
+        (0..self.cfg.options.len()).filter(|i| multi_gpu || !self.cfg.options[*i].multi_gpu).collect()
+    }
+
+    /// Launch settings of the main window: the sliders over two columns with the rest.
+    fn settings_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot, min_height: f32) {
         let mut changed = false;
         card(self.translucent).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(self.t("settings"))
-                        .font(semibold(14.0))
-                        .color(FG),
-                );
-                if locked {
+                ui.label(RichText::new(self.t("settings")).font(semibold(14.0)).color(FG));
+                if snap.phase.active() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(self.t("next_start")).size(11.5).color(FG3));
                     });
                 }
             });
             ui.add_space(4.0);
-            let cfg_view = self.cfg.clone();
-            // Rows: label (width of the longest one) · control (all the remaining width) · fixed column on the right with
-            // the "?" or the slider value, centred in that space (they do not move if the value changes length).
-            const SIDE: f32 = 44.0;
-            const GAP: f32 = 12.0;
-            const ROW_H: f32 = 28.0;
-            let lang = self.lang;
-            let label_w = self
-                .cfg
-                .options
-                .iter()
-                .filter(|o| o.visible)
-                .map(|o| {
-                    ui.painter()
-                        .layout_no_wrap(option_label(lang, o), egui::FontId::proportional(13.0), FG2)
-                        .size()
-                        .x
-                })
-                .fold(60.0f32, f32::max);
-            let lang = self.lang;
-            for o in self.cfg.options.iter_mut().filter(|o| o.visible) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    let (lr, _) = ui.allocate_exact_size(Vec2::new(label_w + GAP, ROW_H), Sense::hover());
-                    ui.painter().text(
-                        lr.left_center(),
-                        egui::Align2::LEFT_CENTER,
-                        option_label(lang, o),
-                        egui::FontId::proportional(13.0),
-                        FG2,
-                    );
-                    let w = (ui.available_width() - SIDE).max(80.0);
-                    let stops = o.slider_stops();
-                    let slider = o.widget == "slider" && stops.len() >= 2;
-                    if slider {
-                        changed |= snap_slider(ui, &o.key, &mut o.value, &stops, w, !locked, 4096);
-                    } else {
-                        ui.add_enabled_ui(!locked, |ui| {
-                            if o.choices.is_empty() {
-                                let r = ui.add_sized([w, 26.0], egui::TextEdit::singleline(&mut o.value));
-                                changed |= r.lost_focus();
-                            } else {
-                                let current = o
-                                    .choices
-                                    .iter()
-                                    .find(|c| c.value == o.value)
-                                    .map(|c| choice_label(lang, c))
-                                    .unwrap_or_else(|| o.value.clone());
-                                egui::ComboBox::from_id_salt(&o.key)
-                                    .selected_text(current)
-                                    .width(w)
-                                    .show_ui(ui, |ui| {
-                                        for c in &o.choices {
-                                            let label = choice_label(lang, c);
-                                            changed |=
-                                                ui.selectable_value(&mut o.value, c.value.clone(), label).changed();
-                                        }
-                                    });
-                            }
-                        });
-                    }
-                    // fixed right column: slider value or "?" centred between the end of the control and the edge
-                    // of the card (the column plus the card's inner margin, which lies to its right)
-                    let (side, _) = ui.allocate_exact_size(Vec2::new(SIDE, ROW_H), Sense::hover());
-                    let side_center = side.center() + Vec2::new(CARD_MARGIN / 2.0, 0.0);
-                    if slider {
-                        ui.painter().text(
-                            side_center,
-                            egui::Align2::CENTER_CENTER,
-                            short_tokens(&o.value),
-                            egui::FontId::monospace(13.0),
-                            if locked { FG3 } else { FG },
-                        );
-                    }
-                    // help can be opened even while the settings are locked
-                    let help = if o.help.trim().is_empty() {
-                        crate::i18n::option_help(lang, &o.key).to_string()
-                    } else {
-                        o.help.clone()
-                    };
-                    if !help.is_empty() && !o.hide_help && !slider {
-                        let mut c = ui.new_child(
-                            egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(side_center, Vec2::splat(20.0))),
-                        );
-                        help_button(&mut c, &o.key, &option_label(lang, o), &help);
+            let shown = self.shown_options(snap);
+            let key = |i: &usize| self.cfg.options[*i].key.as_str();
+            let of = |keys: &[&str]| -> Vec<usize> {
+                keys.iter().filter_map(|k| shown.iter().find(|i| key(i) == *k).copied()).collect()
+            };
+            let (top, left, mut right) = (of(config::MAIN_TOP), of(config::MAIN_LEFT), of(config::MAIN_RIGHT));
+            // custom options of the JSON
+            right.extend(shown.iter().filter(|i| {
+                self.cfg.options[**i].in_main() && !top.contains(i) && !left.contains(i) && !of(config::MAIN_RIGHT).contains(i)
+            }));
+            changed |= self.option_rows(ui, snap, &top);
+            if ui.available_width() >= 480.0 {
+                let spacing = ui.spacing().item_spacing.x;
+                ui.spacing_mut().item_spacing.x = 24.0;
+                ui.columns(2, |c| {
+                    for (ui, rows) in c.iter_mut().zip([&left, &right]) {
+                        ui.spacing_mut().item_spacing.x = spacing;
+                        changed |= self.option_rows(ui, snap, rows);
                     }
                 });
-                // notices under the control, aligned with it
-                let note = if cfg_view.option_supported(o, flags.as_ref()) == Some(false) {
-                    Some((t(lang, "unsupported").to_string(), ACCENT))
-                } else if !o.note.is_empty() {
-                    Some((o.note.clone(), FG3))
-                } else {
-                    None
-                };
-                if let Some((text, col)) = note {
-                    ui.horizontal(|ui| {
-                        ui.add_space(label_w + GAP);
-                        ui.label(RichText::new(text).size(11.5).color(col));
-                    });
-                }
-                ui.add_space(4.0);
+            } else {
+                changed |= self.option_rows(ui, snap, &[left, right].concat());
+            }
+            let natural = ui.min_rect().height() + CARD_FRAME;
+            if (natural - self.settings_h).abs() > 0.5 {
+                self.settings_h = natural;
+                ui.ctx().request_repaint();
+            }
+            // (a new item starts after the usual spacing)
+            let extra = min_height - natural - ui.spacing().item_spacing.y;
+            if extra > 0.0 {
+                ui.add_space(extra);
             }
         });
         if changed {
             self.save();
         }
+    }
+
+    /// One row per option: label (width of the longest one) · control (all the remaining width) · fixed column on the
+    /// right with the "?". Returns whether something changed.
+    fn option_rows(&mut self, ui: &mut egui::Ui, snap: &Snapshot, rows: &[usize]) -> bool {
+        let lang = self.lang;
+        let locked = snap.phase.active();
+        let flags = snap.probe.as_ref().and_then(|p| p.flags.as_ref());
+        let label_w = rows
+            .iter()
+            .map(|i| {
+                ui.painter()
+                    .layout_no_wrap(option_label(lang, &self.cfg.options[*i]), egui::FontId::proportional(13.0), FG2)
+                    .size()
+                    .x
+            })
+            .fold(60.0f32, f32::max);
+        let limits = config::Limits {
+            vram_mib: snap.hw.as_ref().and_then(|h| h.vram_mib),
+            ram_mib: snap.hw.as_ref().and_then(|h| h.ram_mib),
+            context: self.cfg.option("context").and_then(|o| o.value.trim().parse().ok()),
+        };
+        let mut changed = false;
+        for i in rows {
+            let o = &self.cfg.options[*i];
+            let note = if self.cfg.option_supported(o, flags) == Some(false) {
+                Some((t(lang, "unsupported").to_string(), ACCENT))
+            } else if o.flag == "--host" && self.cfg.exposed_without_key() {
+                Some((t(lang, "exposed").to_string(), ACCENT))
+            } else {
+                (!o.note.is_empty()).then(|| (o.note.clone(), FG3))
+            };
+            changed |= option_row(ui, lang, &mut self.cfg.options[*i], label_w, locked, &limits);
+            // notices under the control, aligned with it
+            if let Some((text, col)) = note {
+                ui.horizontal(|ui| {
+                    ui.add_space(label_w + LABEL_GAP);
+                    ui.add(egui::Label::new(RichText::new(text).size(11.5).color(col)).wrap());
+                });
+            }
+            ui.add_space(4.0);
+        }
+        changed
     }
 
     fn footer(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
@@ -1927,7 +2490,7 @@ impl BasaltApp {
                             .iter()
                             .filter_map(|o| rec.get(&o.key).map(|v| (o, v)))
                             .map(|(o, v)| {
-                                let shown = o.choices.iter().find(|c| &c.value == v).map(|c| choice_label(self.lang, c));
+                                let shown = o.choices.iter().find(|c| &c.value == v).map(|c| choice_label(self.lang, &o.key, c));
                                 format!("{}: {}", option_label(self.lang, o), shown.unwrap_or_else(|| short_tokens(v)))
                             })
                             .collect::<Vec<_>>()
@@ -2039,5 +2602,144 @@ impl BasaltApp {
                     }
                 });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{LaunchOption, Limits};
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2};
+
+    /// One option row in a window without a screen, driven with mouse and keyboard events.
+    struct Row {
+        ctx: egui::Context,
+        option: LaunchOption,
+        time: f64,
+        /// Times the row said "changed" (each one saves the settings).
+        saves: u32,
+    }
+
+    const WIDTH: f32 = 500.0;
+
+    impl Row {
+        fn new(key: &str, value: &str) -> Self {
+            let mut option = Config::default().option(key).unwrap().clone();
+            option.value = value.into();
+            let mut r = Row { ctx: egui::Context::default(), option, time: 0.0, saves: 0 };
+            load_fonts(&r.ctx);
+            r.frame(vec![]);
+            r
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(WIDTH, 60.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let limits = Limits { vram_mib: Some(8151), ram_mib: Some(32_400), context: Some(131_072) };
+            let (option, saves) = (&mut self.option, &mut self.saves);
+            let _ = self.ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    *saves += option_row(ui, Lang::En, option, 60.0, false, &limits) as u32;
+                });
+            });
+        }
+
+        fn button(&mut self, x: f32, pressed: bool) {
+            let pos = egui::pos2(x, 14.0);
+            let button = PointerButton::Primary;
+            self.frame(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }]);
+        }
+
+        fn click(&mut self, x: f32) {
+            self.button(x, true);
+            self.button(x, false);
+        }
+
+        /// x of a point of the bar (0 to 1): after the label (60 + 12), before the box (84 + 8) and the "?" (44).
+        fn bar(t: f32) -> f32 {
+            let (left, right) = (72.0 + 8.0, WIDTH - 44.0 - 84.0 - 8.0 - 8.0);
+            left + (right - left) * t
+        }
+
+        fn type_amount(&mut self, text: &str) {
+            self.click(WIDTH - 44.0 - 42.0);
+            self.frame(vec![]);
+            let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            self.frame(vec![if text.is_empty() { key(Key::Backspace) } else { Event::Text(text.into()) }]);
+            self.frame(vec![key(Key::Enter)]);
+            self.frame(vec![]);
+        }
+    }
+
+    #[test]
+    fn dragging_the_bar() {
+        let mut r = Row::new("vram_reserve", "");
+        r.button(Row::bar(0.1), true);
+        r.frame(vec![Event::PointerMoved(egui::pos2(Row::bar(0.5), 14.0))]);
+        assert_eq!(r.saves, 0, "saved only on release");
+        r.button(Row::bar(1.0), false);
+        assert_eq!((r.option.value.as_str(), r.saves), ("4032", 1)); // half of the VRAM
+    }
+
+    #[test]
+    fn magnets() {
+        // 2048 is at (2048 - 512) / (16128 - 512) = 0.098 of the bar; a bit further it still sticks to it
+        let mut r = Row::new("ram_reserve", "8192");
+        r.click(Row::bar(0.11));
+        assert_eq!(r.option.value, "", "Basalt's default");
+        let mut r = Row::new("vram_reserve", "2048");
+        r.click(Row::bar(0.075));
+        assert_eq!(r.option.value, "512");
+        let mut r = Row::new("vram_reserve", "2048");
+        r.click(Row::bar(0.12));
+        assert_eq!(r.option.value, "", "700, where the automatic value rests");
+    }
+
+    #[test]
+    fn typing_the_exact_amount() {
+        let mut r = Row::new("vram_reserve", "512");
+        r.type_amount("700");
+        assert_eq!((r.option.value.as_str(), r.saves), ("700", 1)); // replaces the old one; not a step of the bar
+        r.type_amount("1 GB");
+        assert_eq!(r.option.value, "1024");
+        r.type_amount("nonsense");
+        assert_eq!(r.option.value, "1024");
+        r.type_amount("");
+        assert_eq!((r.option.value.as_str(), r.saves), ("", 3)); // Basalt's default
+        let mut r = Row::new("context", "131072");
+        r.type_amount("100000");
+        assert_eq!(r.option.value, "100000");
+        r.type_amount("");
+        assert_eq!(r.option.value, "100000", "the context cannot be empty");
+    }
+
+    #[test]
+    fn back_to_the_default() {
+        // typing Basalt's default is the same as leaving it empty
+        let mut r = Row::new("ram_reserve", "4096");
+        r.type_amount("2048");
+        assert_eq!(r.option.value, "");
+        // a double click on the bar
+        let mut r = Row::new("ram_reserve", "4096");
+        r.click(Row::bar(0.7));
+        assert!(!r.option.value.is_empty());
+        r.click(Row::bar(0.7));
+        assert_eq!(r.option.value, "");
+        let mut r = Row::new("kv_resident", "65536");
+        r.click(Row::bar(1.0));
+        assert_eq!(r.option.value, "", "the right end is the whole conversation");
+        r.click(Row::bar(0.0));
+        assert_eq!(r.option.value, "20480", "and the left one, the least Basalt takes");
+        r.type_amount("5000");
+        assert_eq!(r.option.value, "20480");
+        // experts in RAM: the right end is "all that fit"
+        let mut r = Row::new("resident_budget", "6");
+        r.click(Row::bar(1.0));
+        assert_eq!(r.option.value, "");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "basalt-manager"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Unofficial lightweight manager for the Basalt local inference server: start/stop, status and launch settings."
 license = "MIT"

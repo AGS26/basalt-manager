@@ -9,25 +9,31 @@ use std::process::Command;
 pub struct Hw {
     pub gpu_name: Option<String>,
     pub vram_mib: Option<u64>,
+    /// Free when it was asked (Basalt may have been running).
+    pub vram_free_mib: Option<u64>,
+    /// NVIDIA cards in the computer.
+    pub gpus: usize,
     pub ram_mib: Option<u64>,
 }
 
 /// VRAM of GPU 0 (nvidia-smi ships with the NVIDIA driver on Windows and Linux) and total RAM.
 pub fn detect() -> Hw {
     let mut hw = Hw {
-        ram_mib: crate::platform::total_ram_mib(),
+        ram_mib: crate::platform::ram_mib().map(|r| r.0),
         ..Default::default()
     };
     let mut cmd = Command::new("nvidia-smi");
     cmd.args([
-        "--query-gpu=name,memory.total",
+        "--query-gpu=name,memory.total,memory.free",
         "--format=csv,noheader,nounits",
     ]);
     crate::platform::no_window(&mut cmd);
     if let Ok(out) = cmd.output() {
         let text = String::from_utf8_lossy(&out.stdout);
+        hw.gpus = text.lines().filter(|l| l.contains(',')).count();
         if let Some(line) = text.lines().next() {
-            let mut parts = line.rsplitn(2, ',');
+            let mut parts = line.rsplitn(3, ',');
+            hw.vram_free_mib = parts.next().and_then(|v| v.trim().parse().ok());
             hw.vram_mib = parts.next().and_then(|v| v.trim().parse().ok());
             hw.gpu_name = parts.next().map(|n| n.trim().to_string());
         }

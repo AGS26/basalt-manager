@@ -111,16 +111,14 @@ pub fn local_timestamp() -> (String, String) {
     }
 }
 
-pub fn total_ram_mib() -> Option<u64> {
+/// Physical RAM in MiB: (total, available).
+pub fn ram_mib() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = text
-        .lines()
-        .find(|l| l.starts_with("MemTotal:"))?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()?;
-    Some(kb / 1024)
+    let mib = |key: &str| -> Option<u64> {
+        let line = text.lines().find(|l| l.starts_with(key))?;
+        Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
+    };
+    Some((mib("MemTotal:")?, mib("MemAvailable:")?))
 }
 
 pub fn system_is_spanish() -> bool {

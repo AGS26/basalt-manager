@@ -21,7 +21,7 @@
         {"value": "786432", "label": "768K"},
         {"value": "1048576", "label": "1M"}
       ],
-      "widget": "slider", "limit": "262144", "hide_help": true, "visible": true
+      "widget": "slider", "limit": "262144", "hide_help": true
     },
     {
       "key": "kv", "label": "KV cache", "flag": "--kv", "value": "int8",
@@ -30,8 +30,7 @@
         {"value": "nvfp4", "label": "nvfp4"},
         {"value": "k8v4", "label": "k8v4"},
         {"value": "fp16", "label": "fp16"}
-      ],
-      "visible": true
+      ]
     },
     {
       "key": "drafter", "label": "Drafter", "flag": "--drafter", "value": "dflash2",
@@ -39,12 +38,11 @@
         {"value": "dflash2", "label": "DFlash 2"},
         {"value": "mtp", "label": "MTP"},
         {"value": "off", "label": "No drafter", "args": ["--spec", "0"]}
-      ],
-      "visible": true
+      ]
     },
     {
       "key": "port", "label": "Port", "flag": "--port", "value": "8080",
-      "choices": [], "visible": true
+      "choices": []
     },
     {
       "key": "vision", "label": "Vision", "flag": "--vision", "value": "dynamic",
@@ -52,8 +50,7 @@
         {"value": "dynamic", "label": "dynamic"},
         {"value": "off", "label": "off"},
         {"value": "cpu", "label": "cpu"}
-      ],
-      "visible": true
+      ]
     }
   ],
   "extra_args": [

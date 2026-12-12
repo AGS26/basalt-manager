@@ -22,6 +22,14 @@ fn agent(timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(timeout).build()
 }
 
+/// Adds the API key when one is configured (with a key, Basalt refuses /v1/* requests without it).
+fn with_key(cfg: &Config, req: ureq::Request) -> ureq::Request {
+    match cfg.api_key() {
+        Some(k) => req.set("Authorization", &format!("Bearer {k}")),
+        None => req,
+    }
+}
+
 fn body_json(resp: ureq::Response) -> Value {
     resp.into_string()
         .ok()
@@ -50,7 +58,7 @@ pub fn health(cfg: &Config) -> Health {
         return h;
     }
     // Plan B: the OpenAI endpoint. If it answers, the server is up even if we know nothing else.
-    match a.get(&format!("{base}/v1/models")).call() {
+    match with_key(cfg, a.get(&format!("{base}/v1/models"))).call() {
         Ok(_) => Health {
             reachable: true,
             ..Default::default()
@@ -76,8 +84,8 @@ pub fn from_health_json(v: &Value) -> Health {
 }
 
 pub fn status(cfg: &Config) -> Option<Value> {
-    agent(Duration::from_millis(2000))
-        .get(&format!("{}/v1/status", cfg.base_url()))
+    let a = agent(Duration::from_millis(2000));
+    with_key(cfg, a.get(&format!("{}/v1/status", cfg.base_url())))
         .call()
         .ok()
         .map(body_json)
@@ -91,9 +99,8 @@ pub enum Unload {
     Failed(String),
 }
 
-fn post(url: &str, body: &str, timeout: Duration) -> Unload {
-    match agent(timeout)
-        .post(url)
+fn post(cfg: &Config, url: &str, body: &str, timeout: Duration) -> Unload {
+    match with_key(cfg, agent(timeout).post(url))
         .set("Content-Type", "application/json")
         .send_string(body)
     {
@@ -111,10 +118,11 @@ fn post(url: &str, body: &str, timeout: Duration) -> Unload {
 /// Unloads the model (the engine saves its profile). /unload and, if missing, /v1/unload (the one Basalt's web UI uses).
 pub fn unload(cfg: &Config, model: Option<&str>) -> Unload {
     let base = cfg.base_url();
-    match post(&format!("{base}/unload"), "{}", Duration::from_secs(120)) {
+    match post(cfg, &format!("{base}/unload"), "{}", Duration::from_secs(120)) {
         Unload::NotFound => {
             let body = serde_json::json!({ "model": model.unwrap_or("") }).to_string();
             post(
+                cfg,
                 &format!("{base}/v1/unload"),
                 &body,
                 Duration::from_secs(120),
@@ -136,8 +144,8 @@ pub fn chat_speed(cfg: &Config, model: &str, prompt: &str, max_tokens: u32) -> R
         "stream": false,
     });
     let t0 = std::time::Instant::now();
-    let resp = agent(Duration::from_secs(300))
-        .post(&format!("{}/v1/chat/completions", cfg.base_url()))
+    let a = agent(Duration::from_secs(300));
+    let resp = with_key(cfg, a.post(&format!("{}/v1/chat/completions", cfg.base_url())))
         .set("Content-Type", "application/json")
         .send_string(&body.to_string())
         .map_err(|e| match e {

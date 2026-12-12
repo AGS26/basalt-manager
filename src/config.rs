@@ -42,6 +42,8 @@ pub struct Config {
     pub autotest: AutotestCfg,
     /// Recommendation applied by the Auto button: the test's if one was run; otherwise estimated from the hardware at startup.
     pub auto: Option<AutoRec>,
+    /// What real starts taught the memory estimate, per model file name (written by the app).
+    pub memory: std::collections::BTreeMap<String, crate::memory::Learned>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -112,17 +114,111 @@ pub struct LaunchOption {
     /// Explanation shown by the "?" button. Empty = the built-in one for known options (i18n::option_help).
     /// Lines "• value: explanation" are shown as bullets.
     pub help: String,
-    /// "slider" = slider that snaps to the values of `choices` (numeric, log scale); empty = dropdown
-    /// (or a text field if there are no `choices`).
+    /// "slider" = slider that snaps to the values of `choices` (numeric, log scale); "range" = slider over
+    /// `range`, with the exact value editable beside it; "number" = only digits; "file" / "save" = path with a button to choose it; empty = dropdown (or a text field if there are no `choices`).
     pub widget: String,
     /// Do not show the "?" button for this option.
     pub hide_help: bool,
     /// Sliders only: highest value offered (empty = the largest of `choices`). Changed in Settings → Advanced.
     pub limit: String,
-    pub visible: bool,
+    /// Heading in Settings → Advanced, for the options that are not in the main window (MAIN_TOP, MAIN_LEFT, MAIN_RIGHT):
+    /// "memory", "conversation", "server" or "gpu".
+    pub group: String,
+    /// Basalt's default, shown while the value is empty (an empty value passes nothing).
+    pub default_hint: String,
+    /// For `widget: "range"`.
+    pub range: Range,
+    /// Only offered on computers with more than one NVIDIA card.
+    pub multi_gpu: bool,
+}
+
+/// Linear slider of an amount. The exact value can also be typed, even outside the slider's ends.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Range {
+    pub min: u64,
+    pub max: u64,
+    pub step: u64,
+    /// "MiB", "GiB" or "tokens"
+    pub unit: String,
+    /// Takes `max` from the computer or the settings instead: "half_vram", "half_ram", "ram" or "context".
+    pub max_from: String,
+    /// Where the knob rests while the value is empty and Basalt decides (`default_hint` is not a number).
+    pub auto_at: u64,
+    /// Basalt does not take less than `min`: a smaller amount typed by hand is raised to it.
+    pub strict: bool,
+    /// Values the bar sticks to (besides the default): the recommended ones.
+    pub magnets: Vec<u64>,
+}
+
+/// What `Range::max_from` refers to, in MiB and tokens.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Limits {
+    pub vram_mib: Option<u64>,
+    pub ram_mib: Option<u64>,
+    pub context: Option<u64>,
+}
+
+impl Range {
+    pub fn top(&self, l: &Limits) -> u64 {
+        let unit = if self.unit == "GiB" { 1024 } else { 1 };
+        let top = match self.max_from.as_str() {
+            "half_vram" => l.vram_mib.map(|v| v / 2 / unit),
+            "half_ram" => l.ram_mib.map(|v| v / 2 / unit),
+            "ram" => l.ram_mib.map(|v| v / unit),
+            "context" => l.context,
+            _ => None,
+        };
+        let step = self.step.max(1);
+        (top.unwrap_or(self.max) / step * step).max(self.min + step)
+    }
+
+    /// Nearest value of the slider.
+    pub fn snap(&self, v: f64, top: u64) -> u64 {
+        let step = self.step.max(1);
+        ((v / step as f64).round().max(0.0) as u64 * step).clamp(self.min, top)
+    }
+}
+
+/// "131072" -> "128K", "1048576" -> "1M", "100000" -> "100000" (tokens); "512" -> "512 MB"; "6" -> "6 GB"
+pub fn format_amount(value: &str, unit: &str) -> String {
+    let v = value.trim();
+    match (unit, v.parse::<u64>()) {
+        (_, Err(_)) => v.to_string(),
+        ("tokens", Ok(n)) if n > 0 && n % 1_048_576 == 0 => format!("{}M", n / 1_048_576),
+        ("tokens", Ok(n)) if n > 0 && n % 1024 == 0 => format!("{}K", n / 1024),
+        ("MiB", Ok(n)) => format!("{n} MB"),
+        ("GiB", Ok(n)) => format!("{n} GB"),
+        (_, Ok(n)) => n.to_string(),
+    }
+}
+
+/// What the user typed, in the option's unit. Accepts a unit ("2 GB", "128K", "1M"); without one, the option's own. For
+/// tokens, a number under 1000 means thousands ("64" = 64K), as nobody wants a context of 64 tokens.
+pub fn parse_amount(text: &str, unit: &str) -> Option<u64> {
+    let text = text.trim().replace(',', ".").to_lowercase();
+    let end = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
+    let n: f64 = text[..end].parse().ok()?;
+    const K: f64 = 1024.0;
+    let factor = match (unit, text[end..].trim()) {
+        ("tokens", "") => if n < 1000.0 { K } else { 1.0 },
+        ("tokens", "k") => K,
+        ("tokens", "m") => K * K,
+        ("MiB", "" | "m" | "mb" | "mib") | ("GiB", "" | "g" | "gb" | "gib") => 1.0,
+        ("MiB", "g" | "gb" | "gib") => K,
+        ("GiB", "m" | "mb" | "mib") => 1.0 / K,
+        _ => return None,
+    };
+    Some((n * factor).round() as u64)
 }
 
 impl LaunchOption {
+    /// Shown in the main window: the important ones and any custom option of the JSON.
+    pub fn in_main(&self) -> bool {
+        [MAIN_TOP, MAIN_LEFT, MAIN_RIGHT].iter().any(|keys| keys.contains(&self.key.as_str()))
+            || !more_options().iter().any(|o| o.key == self.key)
+    }
+
     /// Numeric slider values that do not exceed the limit.
     pub fn slider_stops(&self) -> Vec<u64> {
         let limit: u64 = self.limit.trim().parse().unwrap_or(u64::MAX);
@@ -180,6 +276,8 @@ pub struct UiPrefs {
     pub settings_open: bool,
     /// Panel with the /v1/status data (model, speeds, VRAM…). Hidden by default: the web console already shows them.
     pub show_status: bool,
+    /// Card with the estimated (or, while Basalt runs, measured) use of VRAM and RAM.
+    pub show_memory: bool,
     /// What the X does while Basalt runs: "tray" (minimize to the tray), "stop" (quit and stop Basalt) or
     /// "leave" (quit without stopping Basalt, to free the app's memory).
     pub close_action: String,
@@ -195,6 +293,7 @@ impl Default for UiPrefs {
             tray_notice_shown: false,
             settings_open: true,
             show_status: false,
+            show_memory: true,
             close_action: "tray".into(),
             check_updates: true,
         }
@@ -250,7 +349,7 @@ impl Default for Config {
                     widget: "slider".into(),
                     hide_help: true,
                     limit: "262144".into(),
-                    visible: true,
+                    ..Default::default()
                 },
                 LaunchOption {
                     key: "kv".into(),
@@ -268,7 +367,7 @@ impl Default for Config {
                     widget: String::new(),
                     hide_help: false,
                     limit: String::new(),
-                    visible: true,
+                    ..Default::default()
                 },
                 LaunchOption {
                     key: "drafter".into(),
@@ -289,7 +388,7 @@ impl Default for Config {
                     widget: String::new(),
                     hide_help: false,
                     limit: String::new(),
-                    visible: true,
+                    ..Default::default()
                 },
                 LaunchOption {
                     key: "port".into(),
@@ -302,7 +401,7 @@ impl Default for Config {
                     widget: String::new(),
                     hide_help: false,
                     limit: String::new(),
-                    visible: true,
+                    ..Default::default()
                 },
                 LaunchOption {
                     key: "vision".into(),
@@ -315,7 +414,7 @@ impl Default for Config {
                     widget: String::new(),
                     hide_help: false,
                     limit: String::new(),
-                    visible: true,
+                    ..Default::default()
                 },
             ],
             extra_args: vec![],
@@ -324,8 +423,137 @@ impl Default for Config {
             ui: UiPrefs::default(),
             autotest: AutotestCfg::default(),
             auto: None,
+            memory: Default::default(),
+        }
+        .with_more_options()
+    }
+}
+
+/// Options of the main window: sliders over the whole width and, under them, two columns. The other known ones are in Settings → Advanced.
+pub const MAIN_TOP: &[&str] = &["context", "kv_resident", "vram_reserve", "ram_reserve", "resident_budget"];
+pub const MAIN_LEFT: &[&str] = &["kv", "drafter", "vision", "idle_unload"];
+pub const MAIN_RIGHT: &[&str] = &["ple_io", "max_running", "port", "listen"];
+
+/// Options that earlier builds had and belong elsewhere (reasoning effort: the chat client decides it).
+const RETIRED: &[&str] = &["effort"];
+
+/// Options added after the first version. They start empty, so they change nothing until used.
+fn more_options() -> Vec<LaunchOption> {
+    let o = |group: &str, key: &str, flag: &str, widget: &str, hint: &str, choices: &[&str]| LaunchOption {
+        key: key.into(),
+        flag: flag.into(),
+        widget: widget.into(),
+        group: group.into(),
+        default_hint: hint.into(),
+        // the labels come from i18n. While the value is empty the default one shows as chosen; without a default, "" is
+        // one more choice
+        choices: std::iter::once("")
+            .filter(|_| hint.is_empty() && !choices.is_empty())
+            .chain(choices.iter().copied())
+            .map(|v| ch(v, v))
+            .collect(),
+        multi_gpu: group == "gpu",
+        ..Default::default()
+    };
+    let amount = |group: &str, key: &str, flag: &str, hint: &str, range: Range| LaunchOption {
+        range,
+        ..o(group, key, flag, "range", hint, &[])
+    };
+    let mib = |min: u64, max: u64, step: u64, max_from: &str| Range {
+        min,
+        max,
+        step,
+        unit: "MiB".into(),
+        max_from: max_from.into(),
+        ..Default::default()
+    };
+    vec![
+        o("memory", "ple_io", "--ple-io", "", "direct", &["direct", "ram"]),
+        // unset, each model has its own: 700 on most
+        amount("memory", "vram_reserve", "--vram-reserve-mib", "auto", Range {
+            auto_at: 700,
+            strict: true,
+            magnets: vec![512, 1024],
+            ..mib(256, 4096, 64, "half_vram")
+        }),
+        amount("memory", "ram_reserve", "--ram-reserve-mib", "2048", Range { magnets: vec![4096], ..mib(512, 16384, 256, "half_ram") }),
+        // unset, all that fit: the right end
+        amount("memory", "resident_budget", "--resident-budget-gib", "auto", Range {
+            unit: "GiB".into(),
+            auto_at: u64::MAX,
+            strict: true,
+            ..mib(1, 64, 1, "ram")
+        }),
+        amount("memory", "checkpoint_pool", "--checkpoint-pool-mib", "4096", Range {
+            strict: true,
+            magnets: vec![1024, 2048],
+            ..mib(256, 8192, 256, "")
+        }),
+        // unset, the whole conversation: the right end. Less than 20480 is refused by Qwen4
+        amount("memory", "kv_resident", "--kv-resident", "all", Range {
+            unit: "tokens".into(),
+            auto_at: u64::MAX,
+            strict: true,
+            magnets: vec![32_768, 65_536],
+            ..mib(20_480, 131_072, 4096, "context")
+        }),
+        o("memory", "profile_save", "--expert-profile-save", "save", "", &[]),
+        o("conversation", "max_running", "--max-running", "number", "1", &[]),
+        amount("conversation", "conv_ram", "--conversation-cache-mib", "0", Range { magnets: vec![4096, 8192], ..mib(0, 16384, 512, "half_ram") }),
+        amount("conversation", "conv_disk", "--conversation-cache-disk-mib", "0", Range { magnets: vec![10_240, 20_480, 51_200], ..mib(0, 102_400, 1024, "") }),
+        o("server", "alias", "--alias", "", "", &[]),
+        o("server", "listen", "--host", "", "127.0.0.1", &["127.0.0.1", "0.0.0.0"]),
+        o("server", "api_key_file", "--api-key-file", "file", "", &[]),
+        o("server", "idle_unload", "--idle-unload", "", "", &["300", "900", "1800", "3600"]),
+        o("gpu", "gpu", "--gpu", "", "0", &[]),
+        o("gpu", "gpu_mode", "--gpu-mode", "", "", &["peer", "split", "tensor", "pool"]),
+    ]
+}
+
+/// Splits a line typed by the user into arguments: spaces separate, double quotes group. Backslashes are plain
+/// characters (Windows paths).
+pub fn split_args(line: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted, mut any) = (vec![], String::new(), false, false);
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            c => cur.push(c),
         }
     }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// The opposite of `split_args`.
+pub fn join_args(args: &[String]) -> String {
+    let quote = |a: &String| {
+        if a.is_empty() || a.contains(char::is_whitespace) {
+            format!("\"{a}\"")
+        } else {
+            a.clone()
+        }
+    };
+    args.iter().map(quote).collect::<Vec<_>>().join(" ")
+}
+
+/// Last value of a flag in a command line ("--kv int8" or "--kv=int8").
+pub fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter().enumerate().rev().find_map(|(i, a)| match a.strip_prefix(flag) {
+        Some("") => args.get(i + 1).map(String::as_str),
+        Some(rest) => rest.strip_prefix('='),
+        None => None,
+    })
 }
 
 pub fn default_status_fields() -> Vec<StatusField> {
@@ -367,6 +595,92 @@ pub fn default_status_fields() -> Vec<StatusField> {
 }
 
 impl Config {
+    /// Adds the options this version knows and the JSON (written by an older one) lacks. A value the user had in
+    /// `extra_args` moves to its option, so nothing is passed twice and the command line stays equivalent.
+    fn with_more_options(mut self) -> Self {
+        for o in self.options.extract_if(.., |o| RETIRED.contains(&o.key.as_str())) {
+            if !o.value.trim().is_empty() {
+                self.extra_args.extend([o.flag, o.value]); // what was set keeps applying
+            }
+        }
+        for mut new in more_options() {
+            // how a known option is shown belongs to the app, not to the JSON an older version wrote
+            if let Some(o) = self.options.iter_mut().find(|o| o.key == new.key) {
+                *o = LaunchOption {
+                    label: std::mem::take(&mut o.label),
+                    flag: std::mem::take(&mut o.flag),
+                    value: std::mem::take(&mut o.value),
+                    choices: if o.choices.is_empty() || !new.default_hint.is_empty() { new.choices } else { std::mem::take(&mut o.choices) },
+                    note: std::mem::take(&mut o.note),
+                    help: std::mem::take(&mut o.help),
+                    ..new
+                };
+                continue;
+            }
+            let known = self.options.iter().any(|o| {
+                o.flag == new.flag
+                    || o.choices.iter().flat_map(|c| c.args.iter().flatten()).any(|a| flag_name(a) == new.flag)
+            });
+            if known {
+                continue;
+            }
+            let found: Vec<usize> = (0..self.extra_args.len())
+                .filter(|i| flag_name(&self.extra_args[*i]) == new.flag)
+                .collect();
+            if let [i] = found[..] {
+                let inline = self.extra_args[i].split_once('=').map(|(_, v)| v.to_string());
+                let next = self.extra_args.get(i + 1).filter(|v| !v.starts_with("--")).cloned();
+                if let Some(v) = inline.clone().or(next).filter(|v| !v.trim().is_empty()) {
+                    self.extra_args.drain(i..i + if inline.is_some() { 1 } else { 2 });
+                    new.value = v;
+                }
+            }
+            self.options.push(new);
+        }
+        self.tidy();
+        self
+    }
+
+    /// Values that depend on another one: with at least the whole context in VRAM, that is all of the conversation (no
+    /// value), also if the context grows later.
+    pub fn tidy(&mut self) {
+        let number = |c: &Config, key: &str| c.option(key).and_then(|o| o.value.trim().parse::<u64>().ok());
+        if let (Some(context), Some(kv)) = (number(self, "context"), number(self, "kv_resident")) {
+            if kv >= context {
+                self.options.iter_mut().filter(|o| o.key == "kv_resident").for_each(|o| o.value.clear());
+            }
+        }
+    }
+
+    /// Flags of `extra_args` that an option already passes.
+    pub fn repeated_extra(&self) -> Vec<String> {
+        let own = Config { extra_args: vec![], ..self.clone() }.build_args(None).0;
+        self.extra_args
+            .iter()
+            .map(|a| flag_name(a))
+            .filter(|f| f.starts_with("--") && own.iter().any(|a| flag_name(a) == *f))
+            .map(String::from)
+            .collect()
+    }
+
+    /// API key clients must send, if one is configured (`--api-key-file`: first line of the file, or `--api-key`).
+    pub fn api_key(&self) -> Option<String> {
+        let (args, _, _) = self.build_args(None);
+        let from_file = arg_value(&args, "--api-key-file")
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| t.lines().next().map(|l| l.trim().to_string()));
+        from_file
+            .or_else(|| arg_value(&args, "--api-key").map(String::from))
+            .filter(|k| !k.is_empty())
+    }
+
+    /// Would other devices reach a server without a key?
+    pub fn exposed_without_key(&self) -> bool {
+        let (args, _, _) = self.build_args(None);
+        arg_value(&args, "--host").is_some_and(|h| !matches!(h, "127.0.0.1" | "localhost" | "::1"))
+            && self.api_key().is_none()
+    }
+
     pub fn option(&self, key: &str) -> Option<&LaunchOption> {
         self.options.iter().find(|o| o.key == key)
     }
@@ -511,6 +825,7 @@ pub fn config_path() -> PathBuf {
 pub fn load(path: &Path) -> Result<Config, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map(Config::with_more_options)
             .map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
@@ -596,6 +911,144 @@ mod tests {
         let (args, skipped, _) = c.build_args(None);
         assert!(skipped.is_empty());
         assert!(args.windows(2).any(|w| w == ["--kv", "int8"]));
+    }
+
+    /// A 0.2 configuration: the new options appear empty and hidden, what was in extra_args moves to them.
+    #[test]
+    fn older_json_gains_options_without_changing_the_command() {
+        let old: Config = serde_json::from_str(
+            r#"{"model":"m.basalt",
+                "options":[{"key":"port","flag":"--port","value":"8090"}],
+                "extra_args":["--alias","qwen4","--ple-io","direct","--vram-reserve-mib=512","--debug",
+                              "--expert-profile-save","C:\\my ia\\q.prof"]}"#,
+        )
+        .unwrap();
+        let before = old.build_args(None).0;
+        let new = old.with_more_options();
+        assert_eq!(new.extra_args, vec!["--debug"]);
+        assert_eq!(new.option("alias").unwrap().value, "qwen4");
+        assert_eq!(new.option("vram_reserve").unwrap().value, "512");
+        let after = new.build_args(None).0;
+        for f in ["--port", "--alias", "--ple-io", "--vram-reserve-mib", "--expert-profile-save"] {
+            assert_eq!(arg_value(&before, f), arg_value(&after, f), "{f}");
+        }
+        // the only difference in length is "--flag=value" written as two arguments
+        assert_eq!(after.len(), before.len() + 1);
+        // and doing it again changes nothing
+        assert_eq!(new.clone().with_more_options(), new);
+    }
+
+    /// Every option has a place: the main window or a heading of the settings.
+    #[test]
+    fn every_option_is_shown_somewhere() {
+        let c = cfg();
+        for key in MAIN_TOP.iter().chain(MAIN_LEFT).chain(MAIN_RIGHT) {
+            assert!(c.option(key).is_some(), "{key}");
+        }
+        for o in c.options.iter().filter(|o| !o.in_main()) {
+            assert!(["memory", "conversation", "server", "gpu"].contains(&o.group.as_str()), "{}", o.key);
+        }
+    }
+
+    #[test]
+    fn new_options_are_silent_by_default() {
+        let (args, _, _) = cfg().build_args(None);
+        for o in more_options() {
+            assert!(!args.contains(&o.flag) || o.flag == "--alias", "{}", o.flag);
+        }
+    }
+
+    #[test]
+    fn conversation_in_vram_never_exceeds_the_context() {
+        let mut c = cfg();
+        let set = |c: &mut Config, key: &str, v: &str| {
+            c.options.iter_mut().find(|o| o.key == key).unwrap().value = v.into();
+            c.tidy();
+        };
+        set(&mut c, "context", "131072");
+        set(&mut c, "kv_resident", "65536");
+        assert_eq!(arg_value(&c.build_args(None).0, "--kv-resident"), Some("65536"));
+        set(&mut c, "context", "32768");
+        assert_eq!(c.option("kv_resident").unwrap().value, "");
+        assert_eq!(arg_value(&c.build_args(None).0, "--kv-resident"), None);
+    }
+
+    #[test]
+    fn retired_options_leave_their_value_in_extra_args() {
+        let old: Config = serde_json::from_str(
+            r#"{"options":[{"key":"effort","flag":"--reasoning-effort","value":"high"},
+                           {"key":"idle_unload","flag":"--idle-unload","value":"120","widget":"number"},
+                           {"key":"ple_io","flag":"--ple-io","value":"","choices":[{"value":""},{"value":"ram"}]}]}"#,
+        )
+        .unwrap();
+        let new = old.with_more_options();
+        assert!(new.option("effort").is_none());
+        assert_eq!(new.extra_args, vec!["--reasoning-effort", "high"]);
+        let idle = new.option("idle_unload").unwrap();
+        assert!(idle.value == "120" && idle.choices.len() == 5 && idle.widget.is_empty());
+        assert_eq!(new.option("ple_io").unwrap().choices.len(), 2); // no "default" apart from the default one
+    }
+
+    #[test]
+    fn amounts() {
+        for (text, unit, want) in [
+            ("512", "MiB", Some(512)),
+            ("512 MB", "MiB", Some(512)),
+            ("1,5 GB", "MiB", Some(1536)),
+            ("6", "GiB", Some(6)),
+            ("2048 MB", "GiB", Some(2)),
+            ("128K", "tokens", Some(131_072)),
+            ("64", "tokens", Some(65_536)),
+            ("1m", "tokens", Some(1_048_576)),
+            ("100000", "tokens", Some(100_000)),
+            ("0", "tokens", Some(0)),
+            ("", "MiB", None),
+            ("abc", "MiB", None),
+            ("5 km", "MiB", None),
+        ] {
+            assert_eq!(parse_amount(text, unit), want, "{text} {unit}");
+        }
+        // what is shown can be typed back
+        for (v, unit) in [("131072", "tokens"), ("100000", "tokens"), ("1048576", "tokens"), ("2048", "MiB"), ("7", "GiB")] {
+            assert_eq!(parse_amount(&format_amount(v, unit), unit).unwrap().to_string(), v);
+        }
+    }
+
+    #[test]
+    fn ranges() {
+        let c = cfg();
+        let range = |key: &str| c.option(key).unwrap().range.clone();
+        let pc = Limits { vram_mib: Some(8151), ram_mib: Some(32_400), context: Some(131_072) };
+        assert_eq!(range("vram_reserve").top(&pc), 4032);
+        assert_eq!(range("resident_budget").top(&pc), 31);
+        assert_eq!(range("kv_resident").top(&pc), 131_072);
+        assert_eq!(range("ram_reserve").top(&Limits::default()), 16_384);
+        let kv = range("kv_resident");
+        assert_eq!(kv.snap(5000.0, 131_072), 20_480);
+        assert_eq!(kv.snap(33_000.0, 131_072), 32_768);
+        assert_eq!(range("vram_reserve").snap(0.0, 4032), 256);
+    }
+
+    #[test]
+    fn args_line_round_trip() {
+        let v = split_args(r#"--a  1 --p "C:\my dir\x.prof" --e "" --b=2"#);
+        assert_eq!(v, vec!["--a", "1", "--p", r"C:\my dir\x.prof", "--e", "", "--b=2"]);
+        assert_eq!(split_args(&join_args(&v)), v);
+        assert_eq!(arg_value(&v, "--b"), Some("2"));
+        assert_eq!(arg_value(&v, "--p"), Some(r"C:\my dir\x.prof"));
+        assert_eq!(arg_value(&v, "--none"), None);
+    }
+
+    #[test]
+    fn repeated_flags_and_exposure() {
+        let mut c = cfg();
+        assert!(c.repeated_extra().is_empty() && !c.exposed_without_key());
+        c.extra_args.extend(["--port".into(), "1".into(), "--host=0.0.0.0".into()]);
+        assert_eq!(c.repeated_extra(), vec!["--port"]);
+        assert!(c.exposed_without_key());
+        c.extra_args.extend(["--api-key".into(), "k".into()]);
+        assert_eq!(c.api_key().as_deref(), Some("k"));
+        assert!(!c.exposed_without_key());
     }
 
     #[test]
