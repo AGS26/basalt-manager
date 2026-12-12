@@ -308,7 +308,6 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "not_found" => s!("no encontrado", "not found"),
         "tested_with" => s!("Probado con", "Tested with"),
         // tray
-        "tray_open" => s!("Abrir Magma", "Open Magma"),
         "tray_copy_api" => s!("Copiar URL de la API", "Copy API URL"),
         "tray_quit_stop" => s!("Cerrar y apagar Basalt", "Quit and stop Basalt"),
         "tray_quit" => s!("Cerrar", "Quit"),

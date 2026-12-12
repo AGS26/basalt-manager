@@ -6,6 +6,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
@@ -329,14 +330,54 @@ pub fn show_other_instance() -> bool {
         if s.found.is_null() {
             return false;
         }
-        show_window(s.found as isize);
+        // only its own process can take it out of the tray: it is left a note, which it reads when it next draws
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(s.found, &mut pid);
+        AllowSetForegroundWindow(pid);
+        SetPropW(s.found, wide(SHOW_NOTE).as_ptr(), 1 as HANDLE);
+        windows_sys::Win32::Graphics::Gdi::RedrawWindow(s.found, std::ptr::null(), std::ptr::null_mut(), windows_sys::Win32::Graphics::Gdi::RDW_INTERNALPAINT);
     }
     true
+}
+
+const SHOW_NOTE: &str = "Magma.Show";
+
+/// Did another instance ask for this window? (see `show_other_instance`)
+pub fn asked_to_show(hwnd: isize) -> bool {
+    unsafe { !RemovePropW(hwnd as HWND, wide(SHOW_NOTE).as_ptr()).is_null() }
+}
+
+static IN_TRAY: AtomicBool = AtomicBool::new(false);
+
+pub fn in_tray() -> bool {
+    IN_TRAY.load(Ordering::SeqCst)
+}
+
+/// A cloaked window is not seen nor clicked, but it is still drawn.
+fn cloak(h: HWND, on: bool) {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    let on = on as i32;
+    unsafe { DwmSetWindowAttribute(h, DWMWA_CLOAK as u32, &on as *const i32 as *const c_void, 4) };
+}
+
+/// Tool windows have no button in the taskbar nor a place in Alt+Tab, and the other style keeps Windows from giving it the
+/// keyboard when the window in front closes.
+fn tool_window(h: HWND, on: bool) {
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let tool = (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize;
+        SetWindowLongPtrW(h, GWL_EXSTYLE, if on { style | tool } else { style & !tool });
+    }
 }
 
 pub fn show_window(hwnd: isize) {
     let h = hwnd as HWND;
     unsafe {
+        if IN_TRAY.swap(false, Ordering::SeqCst) {
+            ShowWindow(h, SW_HIDE); // the taskbar only looks at the style when a window appears
+            tool_window(h, false);
+            cloak(h, false);
+        }
         ShowWindow(
             h,
             if IsIconic(h) != 0 {
@@ -349,12 +390,26 @@ pub fn show_window(hwnd: isize) {
     }
 }
 
+/// Leaves only the tray icon. The window is not really hidden: Windows does not let a hidden one draw, and the event loop of
+/// eframe waits for that drawing without resting (a whole CPU core, up to 0.5.0).
 pub fn hide_window(hwnd: isize) {
-    unsafe { ShowWindow(hwnd as HWND, SW_HIDE) };
+    let h = hwnd as HWND;
+    if IN_TRAY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let minimized = IsIconic(h) != 0;
+        ShowWindow(h, SW_HIDE);
+        cloak(h, true);
+        tool_window(h, true);
+        ShowWindow(h, if minimized { SW_SHOWNOACTIVATE } else { SW_SHOWNA });
+    }
 }
 
-pub fn window_visible(hwnd: isize) -> bool {
-    unsafe { IsWindowVisible(hwnd as HWND) != 0 && IsIconic(hwnd as HWND) == 0 }
+/// Gives back the memory that is not being used. Most of it is what the graphics driver needs only to start (about 80 MB);
+/// what is needed again comes back by itself.
+pub fn free_memory() {
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
 }
 
 /// Borderless window: Windows 11 rounded corners and shadow (extending the frame by 1 px brings back the DWM shadow).

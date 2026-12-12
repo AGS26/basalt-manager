@@ -153,6 +153,11 @@ pub struct BasaltApp {
     quitting: bool,
     quit_stops: Option<u32>,
     allow_close: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    in_tray: bool,
+    /// When to give back the memory that is not used.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    free_memory_at: Option<Instant>,
     copied: Option<(String, Instant)>,
     save_error: Option<String>,
     /// Last test_done seen (to save the test result only once).
@@ -295,6 +300,8 @@ impl BasaltApp {
             quitting: false,
             quit_stops: None,
             allow_close: false,
+            in_tray: false,
+            free_memory_at: (!snapshot_mode).then(|| Instant::now() + Duration::from_secs(8)),
             copied: None,
             save_error: load_error,
             snapshot,
@@ -417,6 +424,24 @@ fn field_label(lang: Lang, f: &crate::config::StatusField) -> String {
 }
 
 impl BasaltApp {
+    /// The window going to the tray or coming back, also from the tray itself or another instance, and the memory.
+    #[cfg(windows)]
+    fn follow_tray(&mut self) {
+        if let Some(h) = self.hwnd.filter(|h| platform::asked_to_show(*h)) {
+            platform::show_window(h);
+        }
+        let in_tray = platform::in_tray();
+        if in_tray != self.in_tray {
+            self.in_tray = in_tray;
+            if in_tray {
+                self.free_memory_at = Some(Instant::now() + Duration::from_secs(2));
+            }
+        }
+        if self.free_memory_at.is_some_and(|at| Instant::now() >= at) {
+            self.free_memory_at = None;
+            platform::free_memory();
+        }
+    }
 
     fn hide_to_tray(&mut self) {
         #[cfg(windows)]
@@ -1398,7 +1423,6 @@ impl eframe::App for BasaltApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let snap = self.ctrl.snapshot();
-        let time = ctx.input(|i| i.time);
         debug_log_pointer(ctx);
         // new test result: it becomes Auto's recommendation (saved to the JSON)
         if snap.test_done != self.last_test_done {
@@ -1426,6 +1450,7 @@ impl eframe::App for BasaltApp {
 
         #[cfg(windows)]
         {
+            self.follow_tray();
             super::tray::refresh(&self.ctrl);
             if super::tray::QUIT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 self.quitting = true;
@@ -1446,7 +1471,27 @@ impl eframe::App for BasaltApp {
         }
         self.handle_quit(ctx, &snap);
         self.handle_close(ctx, &snap);
+        if !self.in_tray {
+            self.main_window(ctx, &snap);
+        }
+        self.windows(ctx, &snap);
+        self.results_window(ctx, &snap);
+        self.models_window(ctx, &snap);
+        self.versions_window(ctx, &snap);
+        resize_edges(ctx);
 
+        let fast = !self.in_tray
+            && (matches!(snap.phase, Phase::Starting | Phase::Stopping | Phase::Testing)
+                || self.copied.is_some()
+                || matches!(self.upd.state(), updater::State::Downloading(..)));
+        ctx.request_repaint_after(Duration::from_millis(if fast { 50 } else { 1000 }));
+    }
+}
+
+impl BasaltApp {
+    /// What is drawn only when it can be seen.
+    fn main_window(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        let time = ctx.input(|i| i.time);
         // fixed header at the top (acts as the title bar; does not scroll with the content)
         egui::TopBottomPanel::top("titlebar")
             .show_separator_line(false)
@@ -1509,27 +1554,8 @@ impl eframe::App for BasaltApp {
                 ui.add_space(10.0);
                 self.footer(ui, &snap);
             });
-
-        self.windows(ctx, &snap);
-        self.results_window(ctx, &snap);
-        self.models_window(ctx, &snap);
-        self.versions_window(ctx, &snap);
-        resize_edges(ctx);
-
-        let fast = matches!(
-            snap.phase,
-            Phase::Starting | Phase::Stopping | Phase::Testing
-        ) || self.copied.is_some()
-            || matches!(self.upd.state(), updater::State::Downloading(..));
-        ctx.request_repaint_after(if fast {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_millis(1000)
-        });
     }
-}
 
-impl BasaltApp {
     /// Status of the server, start/stop button, messages and memory. Beside the launch settings (`height` > 0) the button
     /// is taller and the memory card stretches, so that both columns end at the same height. `room`: what can be seen without
     /// scrolling.

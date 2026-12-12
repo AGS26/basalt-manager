@@ -48,7 +48,11 @@ around it: launching, stopping, configuration and status at a glance. Up to 0.3.
   prompts and keeps the best as Auto's recommendation (~5 min). With RAM to spare it also compares the n-gram table there
   and on the SSD. A window then shows the figures and what would change, to apply it or not. [How it works](#the-performance-test). Click the progress bar to stop it.
 - **System tray**: closing the window while Basalt runs can minimize to the tray, quit and stop Basalt, or quit and leave
-  Basalt running (Settings → Advanced).
+  Basalt running (Settings → Advanced). A click on the icon opens the window; the right button, the menu to start or stop
+  Basalt, open its web console, copy the API address or quit.
+- **Light**: about 20 MB of RAM with the window open and 5 MB in the tray, where it uses about 1 % of a CPU core, so that the
+  memory and the processor are left for the model (measured on one computer, with Intel graphics; Windows keeps more memory
+  reserved).
 - **Settings view** (gear): the other launch settings, context limit (automatic for the model and your VRAM, or fixed:
   128K…1M), close behaviour, installation paths, language, about. Tabs and card stay in place; only the card's content scrolls.
 - **Updates itself**: looks for a new version at startup (can be turned off in Settings → About). An arrow next to the

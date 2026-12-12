@@ -1,5 +1,5 @@
-//! Tray icon (Windows). Its events arrive on the main thread even while the window is hidden (when egui
-//! does not call update), so everything that does not need the window is handled here: showing it, start/stop, copy…
+//! Tray icon (Windows). Its events arrive on the main thread, also between one update of the window and the
+//! next, so everything that does not need the window is handled here: showing it, start/stop, copy…
 
 use crate::controller::{Cmd, Controller, Phase};
 use crate::i18n::{t, Lang};
@@ -15,7 +15,6 @@ pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 struct TrayState {
     icon: TrayIcon,
-    open: MenuItem,
     start_stop: MenuItem,
     web: MenuItem,
     copy: MenuItem,
@@ -47,16 +46,14 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
         return false;
     };
 
-    let open = MenuItem::with_id("open", t(lang, "tray_open"), true, None);
     let start_stop = MenuItem::with_id("startstop", t(lang, "start"), true, None);
     let web = MenuItem::with_id("web", t(lang, "open_web"), true, None);
     let copy = MenuItem::with_id("copy", t(lang, "tray_copy_api"), true, None);
     let quit = MenuItem::with_id("quit", t(lang, "tray_quit"), true, None);
     let menu = Menu::new();
-    let sep1 = PredefinedMenuItem::separator();
-    let sep2 = PredefinedMenuItem::separator();
+    let separator = PredefinedMenuItem::separator();
     if menu
-        .append_items(&[&open, &sep1, &start_stop, &web, &copy, &sep2, &quit])
+        .append_items(&[&start_stop, &web, &copy, &separator, &quit])
         .is_err()
     {
         return false;
@@ -73,7 +70,6 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
     TRAY.with(|s| {
         *s.borrow_mut() = Some(TrayState {
             icon: tray,
-            open,
             start_stop,
             web,
             copy,
@@ -85,19 +81,12 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
     let (c1, x1) = (ctrl.clone(), ctx.clone());
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
         match e {
+            // always opens it: if a click also hid it, the second one of a double click would undo the first
             TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } => {
-                if platform::window_visible(hwnd) {
-                    if c1.phase().active() {
-                        platform::hide_window(hwnd);
-                    }
-                } else {
-                    platform::show_window(hwnd);
-                }
-            }
+            } => platform::show_window(hwnd),
             TrayIconEvent::Enter { .. }
             | TrayIconEvent::Move { .. }
             | TrayIconEvent::Click { .. } => {}
@@ -111,7 +100,6 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
         let cfg = ctrl.config();
         let id: &MenuId = e.id();
         match id.0.as_str() {
-            "open" => platform::show_window(hwnd),
             "startstop" => match ctrl.phase() {
                 Phase::Running | Phase::Starting | Phase::Idle => ctrl.send(Cmd::Stop),
                 Phase::Stopped | Phase::Error => ctrl.send(Cmd::Start),
@@ -175,7 +163,6 @@ pub fn refresh(ctrl: &Controller) {
         }
         st.last = key;
         let _ = st.icon.set_tooltip(Some(&tip));
-        st.open.set_text(t(lang, "tray_open"));
         st.web.set_text(t(lang, "open_web"));
         st.copy.set_text(t(lang, "tray_copy_api"));
         let (label, enabled) = match snap.phase {
