@@ -16,7 +16,7 @@ const BIN: f32 = BUTTON_W + 22.0;
 const SIZE_RIGHT: f32 = BIN + 26.0;
 const FIT_LEFT: f32 = SIZE_RIGHT + 150.0;
 const TYPE_LEFT: f32 = FIT_LEFT + 150.0;
-const GOOD: Color32 = MEM_KV;
+pub(super) const GOOD: Color32 = MEM_KV;
 /// The two answers to a question, in the place of the last columns.
 const ANSWER_W: f32 = 95.0;
 /// Wide, so that the explanation fits in the window even when the list is short.
@@ -103,7 +103,7 @@ enum Action {
     Refresh,
 }
 
-fn decimal(lang: Lang, x: f64) -> String {
+pub(super) fn decimal(lang: Lang, x: f64) -> String {
     let s = format!("{x:.1}");
     if lang == Lang::Es { s.replace('.', ",") } else { s }
 }
@@ -137,7 +137,7 @@ fn type_labels(lang: Lang, m: &Model) -> (&'static str, String) {
 }
 
 /// Seconds as "40 s", "12 min" or "2 h 5 min".
-fn duration_label(s: u64) -> String {
+pub(super) fn duration_label(s: u64) -> String {
     match s {
         0..=59 => format!("{s} s"),
         60..=3599 => format!("{} min", s.div_ceil(60)),
@@ -605,7 +605,7 @@ impl BasaltApp {
 }
 
 /// A drawn bin (no font dependency).
-fn bin_button(ui: &mut egui::Ui, rect: egui::Rect, key: &str, enabled: bool) -> egui::Response {
+pub(super) fn bin_button(ui: &mut egui::Ui, rect: egui::Rect, key: &str, enabled: bool) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(rect, ui.id().with(("bin", key)), sense);
     let hover = enabled && resp.hovered();
@@ -629,7 +629,7 @@ fn bin_button(ui: &mut egui::Ui, rect: egui::Rect, key: &str, enabled: bool) -> 
 }
 
 /// Button of a row: filled if it is the next step.
-fn row_button(ui: &mut egui::Ui, text: &str, primary: bool, enabled: bool) -> egui::Response {
+pub(super) fn row_button(ui: &mut egui::Ui, text: &str, primary: bool, enabled: bool) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), sense);
     let hover = enabled && resp.hovered();

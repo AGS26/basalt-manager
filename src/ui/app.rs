@@ -5,6 +5,8 @@
 mod models;
 #[path = "results.rs"]
 mod results;
+#[path = "versions.rs"]
+mod versions_window;
 
 use super::*;
 use crate::api;
@@ -15,6 +17,7 @@ use crate::i18n::{t, Lang};
 use crate::launcher;
 use crate::platform;
 use crate::updater::{self, Updater};
+use crate::versions::{self, Versions};
 use eframe::egui::{self, Align, Color32, CursorIcon, Layout, RichText, Sense, Stroke, Vec2};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -159,6 +162,10 @@ pub struct BasaltApp {
     models: Option<models::ModelsView>,
     /// `--models` with `--snapshot`: in the main window.
     models_snapshot: bool,
+    versions: Versions,
+    versions_view: Option<versions_window::VersionsView>,
+    /// `--versions` with `--snapshot`: in the main window.
+    versions_snapshot: bool,
     /// `--results`: opens that window with the saved results (with `--snapshot`, in the main window).
     results_snapshot: bool,
     snapshot: Option<PathBuf>,
@@ -226,6 +233,19 @@ impl BasaltApp {
         let ctx = cc.egui_ctx.clone();
         let catalog = Catalog::new(std::sync::Arc::new(move || ctx.request_repaint()));
 
+        let ctx = cc.egui_ctx.clone();
+        let versions = Versions::new(std::sync::Arc::new(move || ctx.request_repaint()));
+        if versions::SUPPORTED {
+            versions.look(&cfg, false);
+            #[cfg(debug_assertions)]
+            if snapshot.is_some() {
+                versions::demo(&versions);
+            }
+            if cfg.ui.check_updates && snapshot.is_none() {
+                versions.check(false);
+            }
+        }
+
         #[cfg(windows)]
         if snapshot.is_none() {
             if let Some(h) = hwnd {
@@ -236,6 +256,7 @@ impl BasaltApp {
         let snapshot_mode = snapshot.is_some();
         let show_results = std::env::args().any(|a| a == "--results");
         let show_models = std::env::args().any(|a| a == "--models");
+        let show_versions = std::env::args().any(|a| a == "--versions");
         let mut app = BasaltApp {
             ctrl,
             upd,
@@ -285,9 +306,15 @@ impl BasaltApp {
             catalog,
             models: None,
             models_snapshot: show_models && snapshot_mode,
+            versions,
+            versions_view: None,
+            versions_snapshot: show_versions && snapshot_mode,
         };
         if show_models {
             app.open_models();
+        }
+        if show_versions {
+            app.open_versions();
         }
         if show_results && !snapshot_mode {
             app.open_results();
@@ -1393,6 +1420,8 @@ impl eframe::App for BasaltApp {
         }
 
         self.select_downloaded(&snap);
+        self.use_installed(&snap);
+        self.mark_tested(&snap);
         self.follow_model(&snap);
 
         #[cfg(windows)]
@@ -1409,6 +1438,10 @@ impl eframe::App for BasaltApp {
         }
         if self.models_snapshot {
             self.models_in_main(ctx, &snap);
+            return;
+        }
+        if self.versions_snapshot {
+            self.versions_in_main(ctx, &snap);
             return;
         }
         self.handle_quit(ctx, &snap);
@@ -1480,6 +1513,7 @@ impl eframe::App for BasaltApp {
         self.windows(ctx, &snap);
         self.results_window(ctx, &snap);
         self.models_window(ctx, &snap);
+        self.versions_window(ctx, &snap);
         resize_edges(ctx);
 
         let fast = matches!(
@@ -1528,8 +1562,9 @@ impl BasaltApp {
         let Some(path) = self.snapshot.clone() else {
             return;
         };
-        // the list of models comes from the Internet
-        let waiting = self.models_snapshot && self.catalog.state().loading && self.started.elapsed() < Duration::from_secs(30);
+        // these lists come from the Internet
+        let loading = (self.models_snapshot && self.catalog.state().loading) || (self.versions_snapshot && self.versions.state().checking);
+        let waiting = loading && self.started.elapsed() < Duration::from_secs(30);
         if !self.shot_sent && !waiting && self.started.elapsed() > Duration::from_millis(2500) {
             self.shot_sent = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
@@ -1594,9 +1629,9 @@ impl BasaltApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose); // waits for the stop to finish
             return;
         }
-        // with Basalt stopped the X always closes the app, unless it is downloading a model
+        // with Basalt stopped the X always closes the app, unless it is downloading something
         let action = if !snap.phase.active() {
-            let downloading = self.catalog.active().is_some();
+            let downloading = self.catalog.active().is_some() || self.versions.active().is_some();
             if downloading && cfg!(windows) && self.cfg.ui.close_action == "tray" { "tray" } else { "leave" }
         } else {
             match self.cfg.ui.close_action.as_str() {
@@ -1968,19 +2003,26 @@ impl BasaltApp {
     }
 
     fn tab_install(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        let mut models = false;
-        self.halves(ui, Guide::Left, |app, ui| models = app.install_paths(ui), |app, ui| app.install_state(ui, snap));
+        let (mut versions, mut models) = (false, false);
+        self.halves(ui, Guide::Left, |app, ui| (versions, models) = app.install_paths(ui), |app, ui| app.install_state(ui, snap));
+        if versions {
+            self.open_versions();
+        }
         if models {
             self.open_models();
         }
     }
 
-    /// Returns whether the button to download models was clicked.
-    fn install_paths(&mut self, ui: &mut egui::Ui) -> bool {
+    /// Returns whether the buttons for the versions of Basalt and for the models were clicked.
+    fn install_paths(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
         let lang = self.lang;
         let models = match self.catalog.active() {
             Some(a) => format!("{} {:.0} %", t(lang, "upd_downloading"), a.fraction() * 100.0),
             None => t(lang, "models_open").to_string(),
+        };
+        let versions = match self.versions.active() {
+            Some(a) => format!("{} {:.0} %", t(lang, "ver_installing_short"), a.fraction() * 100.0),
+            None => t(lang, "ver_open").to_string(),
         };
         if self.edit.is_none() {
             self.edit = Some(EditPaths {
@@ -2015,13 +2057,18 @@ impl BasaltApp {
             .inner
         };
         section(ui, t(lang, "basalt_title"));
-        field(ui, t(lang, "basalt_dir"), &mut e.basalt_dir, true);
-        let clicked = ui
-            .horizontal(|ui| {
-                ui.label(RichText::new(t(lang, "model")).size(12.5).color(FG2));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| small_button(ui, &models, true).clicked()).inner
+        // label and, at the other end, the button to get one
+        let heading = |ui: &mut egui::Ui, label: &str, button: Option<&str>| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).size(12.5).color(FG2));
+                let Some(text) = button else { return false };
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| small_button(ui, text, true).clicked()).inner
             })
-            .inner;
+            .inner
+        };
+        let open_versions = heading(ui, t(lang, "basalt_dir"), Some(versions.as_str()).filter(|_| versions::SUPPORTED));
+        field(ui, "", &mut e.basalt_dir, true);
+        let open_models = heading(ui, t(lang, "model"), Some(&models));
         field(ui, "", &mut e.model, false);
         ui.label(RichText::new(t(lang, "dll_dirs")).size(12.5).color(FG2));
         ui.add(
@@ -2031,7 +2078,7 @@ impl BasaltApp {
         );
         let bottom = field(ui, t(lang, "log_dir"), &mut e.log_dir, true);
         self.marks.push(bottom + 2.0); // the outline of the box is drawn outside its rectangle
-        clicked
+        (open_versions, open_models)
     }
 
     /// What was found in those folders, the language and, ending at the same height as the paths, saving them.
@@ -2097,17 +2144,16 @@ impl BasaltApp {
                 != self.cfg.env_path_prepend;
         if big_button(ui, t(lang, "save"), true, dirty && !snap.phase.active()).clicked() {
             let e = self.edit.take().unwrap();
+            let typed: Vec<String> = e.dll_dirs.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+            let same_dlls = typed == self.cfg.env_path_prepend;
+            let dir = PathBuf::from(e.basalt_dir.trim());
             if e.basalt_dir.trim() != self.cfg.basalt_dir {
-                self.cfg.executable.clear();
+                let runtime = versions::Env::of(&self.cfg).runtime(&self.cfg, &dir).unwrap_or_default();
+                self.cfg.use_install(&dir, &runtime);
             }
-            self.cfg.basalt_dir = e.basalt_dir.trim().to_string();
-            self.cfg.env_path_prepend = e
-                .dll_dirs
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(String::from)
-                .collect();
+            if !same_dlls {
+                self.cfg.env_path_prepend = typed; // what is written there counts more
+            }
             self.cfg.log_dir = e.log_dir.trim().to_string();
             let path = e.model.trim();
             if path != self.cfg.model {
@@ -2487,46 +2533,27 @@ impl BasaltApp {
                 ui.label(RichText::new(format!("• {p}")).size(12.5).color(ACCENT));
             }
         }
-        if let Some((v, path)) = snap.probe.as_ref().and_then(|p| p.newer.first()).cloned() {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!("{}: {v}", self.t("newer_found")))
-                        .size(12.5)
-                        .color(ACCENT),
-                );
-                if small_button(ui, self.t("use"), !snap.phase.active()).clicked() {
-                    self.switch_install(path);
-                }
-            });
+        if let Some(text) = self.version_notice(snap).filter(|_| versions::SUPPORTED) {
+            // one line of text, not a button: it takes less room from the rest
+            let line = RichText::new(format!("{text}  ·  {}", self.t("ver_see"))).size(12.5).color(ACCENT);
+            let r = ui.add(egui::Label::new(line).selectable(false).sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand);
+            if r.clicked() {
+                self.open_versions();
+            }
         }
         if let Some(e) = &self.save_error {
             ui.label(RichText::new(e).size(12.0).color(ERROR));
         }
     }
 
-    /// Switch to another Basalt folder: DLL folders that were inside the old one move to the new one if they
-    /// exist there (otherwise the old ones are kept, since they still work).
-    fn switch_install(&mut self, new_dir: PathBuf) {
-        let old = PathBuf::from(&self.cfg.basalt_dir);
-        let new_dir_s = new_dir.to_string_lossy().to_string();
-        self.cfg.env_path_prepend = self
-            .cfg
-            .env_path_prepend
-            .iter()
-            .map(|p| {
-                let pb = PathBuf::from(p);
-                match pb.strip_prefix(&old) {
-                    Ok(rest) if new_dir.join(rest).is_dir() => {
-                        new_dir.join(rest).to_string_lossy().to_string()
-                    }
-                    _ => p.clone(),
-                }
-            })
-            .collect();
-        self.cfg.basalt_dir = new_dir_s;
-        self.cfg.executable.clear();
-        self.save();
+    /// A version of Basalt that has loaded a model here is a tested one: the header no longer warns about it.
+    fn mark_tested(&mut self, snap: &Snapshot) {
+        let version = snap.probe.as_ref().and_then(|p| p.version.as_deref()).and_then(crate::probe::parse_version);
+        let Some(v) = version.filter(|_| snap.phase == Phase::Running && !snap.probing) else { return };
+        if crate::probe::parse_version(&self.cfg.tested_version) != Some(v) {
+            self.cfg.tested_version = versions::label(v);
+            self.save();
+        }
     }
 
     fn data_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {

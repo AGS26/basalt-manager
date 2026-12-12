@@ -1,10 +1,11 @@
-//! Console mode: `Magma.exe start | stop | status | args | test`. Uses the same core as the window.
+//! Console mode: `Magma.exe start | stop | status | args | test | versions | install | use`. Uses the same core as the window.
 
 use crate::api;
 use crate::config;
 use crate::i18n::{t, Lang};
 use crate::launcher;
 use crate::probe;
+use crate::versions;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ pub fn is_cli(arg: Option<&str>) -> bool {
     matches!(
         arg,
         Some(
-            "start" | "stop" | "status" | "args" | "test" | "help" | "--help" | "-h" | "--version"
+            "start" | "stop" | "status" | "args" | "test" | "versions" | "install" | "use" | "help" | "--help" | "-h" | "--version"
         )
     )
 }
@@ -189,13 +190,6 @@ pub fn run(args: &[String]) -> i32 {
             for pr in probe::preflight(&cfg, &p, lang) {
                 out(&format!("problem:    {pr}"));
             }
-            for (v, dir) in &p.newer {
-                out(&format!(
-                    "{}: {v} in {}",
-                    t(lang, "newer_found"),
-                    dir.display()
-                ));
-            }
             0
         }
         Some("test") => {
@@ -246,6 +240,92 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
         }
+        Some("versions") => {
+            let s = versions::State { installed: versions::installed(&cfg, &[], true), ..Default::default() };
+            for i in &s.installed {
+                let mark = if i.dir == std::path::Path::new(cfg.basalt_dir.trim()) { "*" } else { " " };
+                let note = if i.ready { "" } else { "  (without its Python: Magma.exe install prepares it)" };
+                out(&format!("{mark} {:8} {}{note}", versions::label(i.version), i.dir.display()));
+            }
+            match versions::published() {
+                Ok(list) => list.iter().filter(|r| !s.installed.iter().any(|i| i.version == r.version)).for_each(|r| {
+                    out(&format!("  {:8} {}  {:.0} MB", versions::label(r.version), r.date, r.size as f64 / 1e6));
+                }),
+                Err(e) => {
+                    out(&format!("error: {e}"));
+                    return 1;
+                }
+            }
+            0
+        }
+        Some("install") => {
+            let wanted = args.get(1).and_then(|v| probe::parse_version(v));
+            let here = versions::installed(&cfg, &[], true);
+            let found = here.iter().find(|i| Some(i.version) == wanted);
+            let target = match (found, versions::published()) {
+                (Some(i), _) if i.ready => {
+                    out(&format!("{} is already in {}", versions::label(i.version), i.dir.display()));
+                    return 0;
+                }
+                (Some(i), _) => versions::Target::Folder(i.version, i.dir.clone()),
+                (None, Ok(list)) => match list.into_iter().find(|r| wanted.is_none_or(|w| w == r.version)) {
+                    Some(r) => versions::Target::Release(r),
+                    None => {
+                        out("error: no such version");
+                        return 1;
+                    }
+                },
+                (None, Err(e)) => {
+                    out(&format!("error: {e}"));
+                    return 1;
+                }
+            };
+            let n = versions::needs(&cfg, &target);
+            let mb = |n: u64| n / 1_000_000;
+            out(&format!("to download: up to {} MB (Basalt {}, Python {}, CUDA {})", mb(n.download()), mb(n.basalt), mb(n.python), mb(n.cuda)));
+            let last = std::cell::Cell::new(-1);
+            let result = versions::install(&cfg, &target, &std::sync::atomic::AtomicBool::new(false), &|a| {
+                let percent = (a.fraction() * 20.0) as i32 * 5;
+                if last.replace(percent) != percent {
+                    out(&format!("[{percent:>3} %]"));
+                }
+            });
+            match result {
+                Ok(dir) => {
+                    let version = match &target {
+                        versions::Target::Release(r) => r.version,
+                        versions::Target::Folder(v, _) => *v,
+                    };
+                    out(&format!("installed in {}\nto use it: Magma.exe use {}", dir.display(), versions::label(version)));
+                    0
+                }
+                Err(e) => {
+                    out(&format!("error: {e:?}"));
+                    1
+                }
+            }
+        }
+        Some("use") => {
+            let wanted = args.get(1).and_then(|v| probe::parse_version(v));
+            let found = versions::installed(&cfg, &[], true).into_iter().find(|i| Some(i.version) == wanted);
+            let env = versions::Env::of(&cfg);
+            let Some((i, runtime)) = found.and_then(|i| env.runtime(&cfg, &i.dir).map(|r| (i, r))) else {
+                out("error: that version is not installed (Magma.exe versions)");
+                return 1;
+            };
+            if api::health(&cfg).reachable {
+                out("error: stop Basalt first (Magma.exe stop)");
+                return 1;
+            }
+            let mut c = cfg.clone();
+            c.use_install(&i.dir, &runtime);
+            if let Err(e) = config::save(&path, &c) {
+                out(&format!("could not save: {e}"));
+                return 1;
+            }
+            out(&format!("Basalt {}  ({})", versions::label(i.version), c.basalt_dir));
+            0
+        }
         _ => {
             out("Magma - usage:");
             out("  Magma.exe                     opens the window");
@@ -254,9 +334,13 @@ pub fn run(args: &[String]) -> i32 {
             out("  Magma.exe status              shows whether Basalt is up");
             out("  Magma.exe args                dry run: what is detected and the command line that would be used");
             out("  Magma.exe test                runs the performance test and saves Auto's recommendation");
+            out("  Magma.exe versions            lists the versions of Basalt: installed (* in use) and published");
+            out("  Magma.exe install [X.Y.Z]     installs that version of Basalt, or the latest one, beside the others");
+            out("  Magma.exe use X.Y.Z           changes to a version that is installed");
             out("  Magma.exe --settings [tab]    opens the window on Settings (advanced | install | about)");
             out("  Magma.exe --results           opens the window with the results of the last test");
             out("  Magma.exe --models            opens the window with the models to download");
+            out("  Magma.exe --versions          opens the window with the versions of Basalt");
             out(&format!("  config: {}", path.display()));
             0
         }

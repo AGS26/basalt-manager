@@ -386,14 +386,14 @@ fn save(m: &Model, dir: &Path, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> 
 
 /// Speed of a download, and how often it is worth telling.
 #[derive(Default)]
-struct Meter {
+pub struct Meter {
     last: Option<(Instant, Step)>,
     speed: f64,
 }
 
 impl Meter {
     /// The speed, if enough time has passed since the last time or the step is another one.
-    fn tick(&mut self, step: Step, now: Instant) -> Option<f64> {
+    pub fn tick(&mut self, step: Step, now: Instant) -> Option<f64> {
         if let Some((at, before)) = self.last {
             let seconds = now.duration_since(at).as_secs_f64();
             match (before, step) {

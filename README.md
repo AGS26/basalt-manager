@@ -9,7 +9,7 @@ let it measure the best ones for your machine — without a terminal.
 Basalt's own web console (served by Basalt while it runs) stays the place for deep monitoring; Magma handles the process
 around it: launching, stopping, configuration and status at a glance. Up to 0.3.0 it was called *Basalt Manager*.
 
-> Status: v0.4, Windows 10/11 x64. Linux (Fedora, Arch-based) is planned: the core is portable and
+> Status: v0.5, Windows 10/11 x64. Linux (Fedora, Arch-based) is planned: the core is portable and
 > `cargo check --target x86_64-unknown-linux-gnu` passes, but the tray and single-instance parts are still stubs there.
 
 ## Features
@@ -27,6 +27,8 @@ around it: launching, stopping, configuration and status at a glance. Up to 0.3.
   your computer and why, whether they are dense or mixtures of experts and how many parameters are active, downloads them
   (pause and go on whenever you like), deletes them and leaves the settings ready to start with the one you choose.
   [More about it](#downloading-models).
+- **Updates Basalt**: tells you when there is a new version, shows what it brings, installs it beside the one you have with the
+  Python and the CUDA libraries it needs, and lets you go back to the previous one. [More about it](#versions-of-basalt).
 - **Launch settings** as controls: a snapping context slider and dropdowns for KV cache, drafter, port and vision, each
   with a "?" explaining what it does and when to pick each value.
 - **More settings when you need them**: the main window has the most useful ones (also memory reserves, experts in RAM,
@@ -52,7 +54,7 @@ around it: launching, stopping, configuration and status at a glance. Up to 0.3.
 - **Updates itself**: looks for a new version at startup (can be turned off in Settings → About). An arrow next to the
   window buttons downloads it, a thin line shows the progress and "Update" restarts the app into it. Basalt keeps running
   meanwhile.
-- **Command line** in the same executable: `Magma.exe start | stop | status | args | test`.
+- **Command line** in the same executable: `Magma.exe start | stop | status | args | test | versions | install | use`.
 - Dark, frameless window in the style of Basalt's website, with Windows 11 acrylic and rounded corners.
 - English and Spanish UI: automatic (Spanish systems get Spanish, everything else English) or chosen in
   Settings → Installation, applied at once.
@@ -71,18 +73,21 @@ The app hard-codes as little as possible about Basalt beyond its most stable sur
 - `/v1/status` is read as generic JSON through dotted paths that are also in the JSON; anything missing shows "—".
 - Stopping tries `/unload`, then `/v1/unload`, then closes the processes (with a warning that the profile may not have
   been saved).
-- A newer `basalt-v*` folder next to the configured one is offered with one click.
+- Before a new version of Basalt takes its place, it is started to check that it answers, and the settings you use that it
+  does not take are named.
 - `Magma.exe args` prints what the app detects and the exact command line it would run, without starting anything.
 
 ## Getting started (Windows)
 
-1. Install a [Basalt release](https://github.com/jesdga95/basalt/releases), following Basalt's instructions (CUDA 13
-   runtime, Python environment). The model can be downloaded from the app, in step 3.
+1. Unzip a [Basalt release](https://github.com/jesdga95/basalt/releases) into a folder of its own, for example
+   `C:\basalt\basalt-v0.7.3-windows-x64`. The Python and the CUDA libraries it needs can come from the app, in step 3, as
+   can the model.
 2. Download the portable zip of the [latest release](https://github.com/AGS26/basalt-manager/releases/latest) and unzip it
    wherever you like (a folder you can write to, so that it can update itself), or build it (below). The executable is not
    signed, so Windows SmartScreen may warn the first time: "More info" → "Run anyway".
-3. Run it, open Settings (gear) → **Installation**, and set the Basalt folder, the model file and, if the CUDA runtime is
-   not on your `PATH`, the folder that holds its DLLs. Save.
+3. Run it, open Settings (gear) → **Installation**, set the Basalt folder and save. Then **Versions…** → **Install**
+   prepares what that version lacks, and **Download models…** gets a model. If you already have them, set the model
+   file and, if the CUDA runtime is not on your `PATH`, the folder that holds its DLLs.
 4. Press **Auto** (or run **Test**) and **Start Basalt**.
 
 The configuration is saved as `magma.json` next to the executable if that file or `portable.txt` exists there
@@ -96,6 +101,7 @@ The configuration is saved as `magma.json` next to the executable if that file o
 | `basalt_dir` | Basalt release folder (the one that contains `bin/`) |
 | `model`, `model_flag` | Model pack, and the flag that passes it (`--model`; empty = positional) |
 | `env_path_prepend` | Folders added to `PATH` for the Basalt process only (e.g. CUDA runtime DLLs) |
+| `python` | Python that runs Basalt's server, passed as `--python` (empty = the `.venv` in Basalt's folder). Written when changing the version |
 | `log_dir` | Where Basalt's output is written (`<basalt_dir>/logs` if empty) |
 | `options` | The launch settings shown in the UI: `key`, `label`, `flag`, `value` (empty = Basalt's default, nothing is passed), `choices` (each may carry its own `args`), `widget` (`slider`, `range`, `number`, `file`, `save`), `limit`, `fixed_limit` (false: the context limit follows the model), `help`, `group`, `default_hint`. An option of your own is shown in the main window |
 | `extra_args` | Fixed arguments appended to every launch |
@@ -116,9 +122,13 @@ Magma.exe stop                unloads the model and stops Basalt
 Magma.exe status              shows whether Basalt is up
 Magma.exe args                dry run: what is detected and the command line that would be used
 Magma.exe test                runs the performance test and saves Auto's recommendation
+Magma.exe versions            lists the versions of Basalt: installed (* in use) and published
+Magma.exe install [X.Y.Z]     installs that version of Basalt, or the latest one, beside the others
+Magma.exe use X.Y.Z           changes to a version that is installed
 Magma.exe --settings [tab]    opens the window on Settings (advanced | install | about)
 Magma.exe --results           opens the window with the results of the last test
 Magma.exe --models            opens the window with the models to download
+Magma.exe --versions          opens the window with the versions of Basalt
 ```
 
 Diagnostics: set the environment variable `MAGMA_DEBUG` to log every mouse click the window receives to
@@ -192,11 +202,37 @@ GPUs.
   default, and the lists, Auto and the test only offer what it takes. A new pack of a model you already used starts with
   the settings of the other one.
 
+## Versions of Basalt
+
+A line under the main button says when there is a new version. It opens the window (also in Settings → Installation →
+**Versions…**) with the published and the installed versions and the release notes: first what changes for those who already
+use Basalt, then the highlights.
+
+- **Installing** downloads the release, checks it against the SHA-256 GitHub publishes, unpacks it apart and starts it once.
+  Only if it answers does it get its folder, beside the others. A cut or an error leaves the installation you had as it was,
+  and the download goes on from where it stopped. It can be done while Basalt runs.
+- **Changing** is automatic if Basalt is stopped and the new version takes all your settings. If not, it waits with a **Use**
+  button, which restarts Basalt after asking. Going back is the same button on the old version: settings are kept.
+- **Python and CUDA.** A Basalt release brings neither. They are kept once for all the versions in `env`, beside them, and
+  nothing is installed in Windows:
+
+  | In `env` | What it is | Download |
+  |---|---|---|
+  | `uv-*.exe` | [uv](https://docs.astral.sh/uv/), the tool Basalt's documentation uses to make its Python environment | 16 MB |
+  | `python` | A private Python | 22 MB |
+  | `packages-*` | The packages a version pins (`uv.lock` or `requirements.txt`). Another set gets another folder, so the previous version keeps working | 21 MB |
+  | `cuda` | cuBLAS and the CUDA runtime, from NVIDIA's packages on PyPI | 436 MB |
+
+  What you already have is used: a version with its own `.venv` keeps it, and CUDA libraries found inside a version are
+  shared without downloading or copying them (hard links, so they stay if that version is deleted).
+- **Deleting** a version is always up to you. The one in use cannot be deleted, nor one with your models or settings inside.
+- The whole folder can be moved: set the new Basalt folder and press **Install** to make its environment again.
+
 ## Updates and network use
 
 The app talks to the local Basalt server and, to look for updates, to GitHub: it reads the latest release of this
-repository at startup (unless turned off) and downloads nothing until you click. The window of models
-asks Hugging Face for the list when you open it. The new executable is accepted only if
+repository and of Basalt's at startup (unless turned off) and downloads nothing until you click. The window of models
+asks Hugging Face for the list when you open it. Installing a version of Basalt downloads from GitHub and PyPI. The new executable is accepted only if
 its SHA-256 matches the one GitHub publishes and it starts; then it takes the place of the old one, which is deleted on
 the next start.
 
@@ -216,9 +252,10 @@ cargo build --release                           # target/release/Magma.exe
 ```
 src/
   main.rs         entry point: window or command-line mode
-  cli.rs          start | stop | status | args | test
+  cli.rs          start | stop | status | args | test | versions | install | use
   config.rs       magma.json: paths, options as data, status fields
-  probe.rs        version, accepted flags (--help), pre-start check, newer installs
+  probe.rs        version, accepted flags (--help), pre-start check
+  versions.rs     versions of Basalt: releases, installing, shared Python and CUDA, changing and deleting
   catalog.rs      models on Hugging Face: list, fit, download
   family.rs       what each model accepts
   download.rs     HTTPS downloads: resumable, verified with SHA-256
@@ -230,7 +267,7 @@ src/
   recommend.rs    hardware-based recommendation for Auto
   autotest.rs     the performance test
   i18n.rs         English and Spanish texts
-  ui/             egui window (app.rs), models (models.rs), test results (results.rs), theme and fonts (mod.rs), tray (tray.rs)
+  ui/             egui window (app.rs), models (models.rs), versions (versions.rs), test results (results.rs), theme and fonts (mod.rs), tray (tray.rs)
   platform/       OS-specific code behind the same functions (windows.rs, linux.rs)
 tests/fixtures/   real Basalt help output and /v1/status samples used by the unit tests
 ```

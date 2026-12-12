@@ -2,6 +2,7 @@
 //! flags, values, paths of the status data. A Basalt update is then fixed by editing the JSON.
 
 use crate::family::Family;
+use crate::versions::{self, Runtime};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,9 @@ pub struct Config {
     pub serve_args: Vec<String>,
     /// Host used to talk to the server.
     pub host: String,
+    /// Python Basalt runs its server with (`--python`); empty = it looks for it (`.venv` in its folder, or the PATH).
+    /// Written when changing the version of Basalt (versions.rs).
+    pub python: String,
     /// Folders prepended to the PATH of the Basalt process (e.g. CUDA DLLs). For the child only.
     pub env_path_prepend: Vec<String>,
     /// Logs folder; empty = <basalt_dir>/logs.
@@ -313,6 +317,8 @@ pub struct UiPrefs {
     pub close_action: String,
     /// Look for a new version of the app at startup (asks GitHub; nothing is downloaded until the user clicks).
     pub check_updates: bool,
+    /// Newest version of Basalt there was when the user chose an older one: it is not announced again.
+    pub passed_over: String,
 }
 
 impl Default for UiPrefs {
@@ -326,6 +332,7 @@ impl Default for UiPrefs {
             show_memory: true,
             close_action: "tray".into(),
             check_updates: true,
+            passed_over: String::new(),
         }
     }
 }
@@ -357,6 +364,7 @@ impl Default for Config {
             model_flag: "--model".into(),
             serve_args: vec!["serve".into()],
             host: "127.0.0.1".into(),
+            python: String::new(),
             env_path_prepend: vec![],
             log_dir: String::new(),
             options: vec![
@@ -841,6 +849,45 @@ impl Config {
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(std::env::temp_dir).join("basalt").join("models"))
     }
 
+    /// `--python`, unless the user already passes one.
+    pub fn python_args(&self) -> Vec<String> {
+        let own = self.extra_args.iter().chain(&self.serve_args).any(|a| flag_name(a) == "--python");
+        let python = self.python.trim();
+        if own || python.is_empty() { vec![] } else { vec!["--python".into(), python.into()] }
+    }
+
+    /// Folder with the versions of Basalt, one beside the other.
+    pub fn basalt_home(&self) -> PathBuf {
+        let parent = Path::new(self.basalt_dir.trim()).parent().filter(|d| !d.as_os_str().is_empty());
+        parent.map(Path::to_path_buf).unwrap_or_else(|| dirs::home_dir().unwrap_or_else(std::env::temp_dir).join("basalt"))
+    }
+
+    /// Changes to another folder of Basalt, that runs with `runtime`. The settings stay as they are: what a version does
+    /// not take is only left out when starting it, so going back leaves everything as it was.
+    pub fn use_install(&mut self, dir: &Path, runtime: &Runtime) {
+        let old = PathBuf::from(self.basalt_dir.trim());
+        let mut paths: Vec<String> = vec![];
+        for p in &self.env_path_prepend {
+            let inside = Path::new(p.trim()).strip_prefix(&old).ok().filter(|_| !old.as_os_str().is_empty());
+            let moved = inside.map(|rest| dir.join(rest)).filter(|d| d.is_dir());
+            match moved {
+                // the shared libraries take the place of those that were inside the old version
+                _ if inside.is_some() && runtime.cuda.is_some() && versions::has_cuda(Path::new(p.trim())) => {}
+                Some(d) => paths.push(d.to_string_lossy().to_string()),
+                None => paths.push(p.clone()),
+            }
+        }
+        if let Some(cuda) = runtime.cuda.as_ref().map(|c| c.to_string_lossy().to_string()) {
+            if !paths.contains(&cuda) {
+                paths.insert(0, cuda);
+            }
+        }
+        self.env_path_prepend = paths;
+        self.python = runtime.python.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        self.basalt_dir = dir.to_string_lossy().to_string();
+        self.executable.clear();
+    }
+
     /// Port: the value of the "port" option; if missing, Basalt's default (8080).
     pub fn port(&self) -> u16 {
         self.option("port")
@@ -898,6 +945,7 @@ impl Config {
             }
             args.push(self.model.trim().to_string());
         }
+        args.extend(self.python_args());
         let ok = |a: &str| match supported {
             Some(set) => !a.starts_with("--") || set.contains(flag_name(a)),
             None => true,

@@ -244,7 +244,7 @@ fn transfer(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::cell::Cell;
     use std::io::{BufRead, BufReader};
@@ -267,7 +267,7 @@ mod tests {
 
     /// Tiny HTTP server with Range support. The first responses are cut after `cuts` bytes. Returns the URL and
     /// the offsets asked for.
-    fn serve(body: Vec<u8>, cuts: &[usize]) -> (String, std::sync::mpsc::Receiver<usize>) {
+    pub fn serve(body: Vec<u8>, cuts: &[usize]) -> (String, std::sync::mpsc::Receiver<usize>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/f", l.local_addr().unwrap());
         let (tx, rx) = std::sync::mpsc::channel();

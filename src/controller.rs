@@ -237,6 +237,7 @@ impl Worker {
                     let reprobe = old.basalt_dir != c.basalt_dir
                         || old.executable != c.executable
                         || old.env_path_prepend != c.env_path_prepend
+                        || old.python != c.python
                         || old.serve_args != c.serve_args;
                     // the language can change at run time (Settings → Installation): messages follow it, and the
                     // pre-start problems are rebuilt in the new language

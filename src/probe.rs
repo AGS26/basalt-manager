@@ -1,5 +1,5 @@
 //! What is found out about the Basalt installation at run time instead of assumed:
-//! version, accepted flags (`--help`), pre-start check and other versions installed next to it.
+//! version, accepted flags (`--help`) and pre-start check.
 
 use crate::config::Config;
 use crate::platform;
@@ -14,7 +14,6 @@ pub struct ProbeResult {
     pub version: Option<String>,
     /// Flags listed by `--help`; None if it could not be read (then nothing is filtered).
     pub flags: Option<HashSet<String>>,
-    pub newer: Vec<(String, PathBuf)>,
 }
 
 /// Prepares a Command for the Basalt executable with the extended PATH (child only) and no window.
@@ -100,6 +99,7 @@ pub fn help_flags(cfg: &Config, exe: &Path) -> Option<HashSet<String>> {
     };
     let mut engine = read(vec!["--help".into()])?;
     let mut serve_args = cfg.serve_args.clone();
+    serve_args.extend(cfg.python_args()); // it is its server that answers
     serve_args.push("--help".into());
     engine.extend(read(serve_args)?);
     Some(engine)
@@ -144,40 +144,6 @@ pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
     Some((a, b, c))
 }
 
-/// Other basalt-v* folders next to the configured one, newer than it and with an executable.
-pub fn newer_installs(cfg: &Config) -> Vec<(String, PathBuf)> {
-    let dir = Path::new(&cfg.basalt_dir);
-    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
-    else {
-        return vec![];
-    };
-    let current = parse_version(name);
-    let exe = if cfg!(windows) {
-        "basalt.exe"
-    } else {
-        "basalt"
-    };
-    let mut found: Vec<((u32, u32, u32), String, PathBuf)> = std::fs::read_dir(parent)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
-            let n = path.file_name()?.to_str()?.to_string();
-            if !n.to_ascii_lowercase().starts_with("basalt-v")
-                || !path.join("bin").join(exe).is_file()
-            {
-                return None;
-            }
-            let v = parse_version(&n)?;
-            (current.map_or(false, |c| v > c))
-                .then(|| (v, format!("v{}.{}.{}", v.0, v.1, v.2), path))
-        })
-        .collect();
-    found.sort_by(|a, b| b.0.cmp(&a.0));
-    found.into_iter().map(|(_, v, p)| (v, p)).collect()
-}
-
 /// Pre-start checks. Returns the problems as readable text (empty = all good).
 pub fn preflight(cfg: &Config, probe: &ProbeResult, lang: crate::i18n::Lang) -> Vec<String> {
     use crate::i18n::t;
@@ -191,6 +157,9 @@ pub fn preflight(cfg: &Config, probe: &ProbeResult, lang: crate::i18n::Lang) -> 
         None => problems.push(t(lang, "pf_no_exe").to_string()),
         Some(_) if probe.version.is_none() => problems.push(t(lang, "pf_exe_fails").to_string()),
         _ => {}
+    }
+    if !cfg.python.trim().is_empty() && !Path::new(cfg.python.trim()).is_file() {
+        problems.push(format!("{}: {}", t(lang, "pf_no_python"), cfg.python));
     }
     if cfg.model.trim().is_empty() {
         problems.push(t(lang, "pf_no_model").to_string());
@@ -210,7 +179,6 @@ pub fn run(cfg: &Config) -> ProbeResult {
         executable,
         version,
         flags,
-        newer: newer_installs(cfg),
     }
 }
 

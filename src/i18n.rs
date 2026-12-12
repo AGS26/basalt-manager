@@ -132,7 +132,7 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
             • Red local: también otros dispositivos de tu red. Pon antes una clave de API: sin ella, cualquiera de la red puede usarlo.",
         ("listen", false) => "Who can connect to Basalt.\n\
             \n\
-            • This computer only: the usual and safest choice.\n\
+            • This PC only: the usual and safest choice.\n\
             • Local network: other devices on your network too. Set an API key first: without one, anyone on the network can use it.",
         ("api_key_file", true) => "Fichero de texto cuya primera línea es la clave que deben enviar los clientes. Vacío: sin clave.\n\
             Esta app la lee de ahí para hablar con Basalt; no la guarda en su configuración.",
@@ -212,7 +212,7 @@ pub fn standard_choice_label(key: &str, value: &str) -> Option<(&'static str, &'
         "3600" => Some(("1 hora", "1 hour")),
         "off" => Some(("Sin drafter", "No drafter")),
         "" => Some(("Por defecto", "Default")),
-        "127.0.0.1" => Some(("Solo este equipo", "This computer only")),
+        "127.0.0.1" => Some(("Solo este equipo", "This PC only")),
         "0.0.0.0" => Some(("Red local", "Local network")),
         _ => None,
     }
@@ -307,7 +307,6 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "all_ok" => s!("Todo en orden", "All good"),
         "not_found" => s!("no encontrado", "not found"),
         "tested_with" => s!("Probado con", "Tested with"),
-        "newer_found" => s!("Hay otra versión de Basalt", "Another Basalt version found"),
         // tray
         "tray_open" => s!("Abrir Magma", "Open Magma"),
         "tray_copy_api" => s!("Copiar URL de la API", "Copy API URL"),
@@ -322,6 +321,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "pf_dir_missing" => s!("No existe la carpeta de Basalt", "Basalt folder not found"),
         "pf_no_exe" => s!("No encuentro bin/basalt dentro de la carpeta de Basalt", "bin/basalt not found in the Basalt folder"),
         "pf_exe_fails" => s!("El ejecutable de Basalt no responde a --version (¿faltan DLL de CUDA en el PATH?)", "Basalt does not answer --version (CUDA DLLs missing from PATH?)"),
+        "pf_no_python" => s!("No existe el Python de Basalt", "Basalt's Python not found"),
         "pf_no_model" => s!("No hay modelo configurado", "No model set"),
         "pf_model_missing" => s!("No existe el modelo", "Model file not found"),
         "port_busy" => s!("El puerto ya está en uso", "The port is already in use"),
@@ -549,10 +549,57 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "models_different" => s!("En la carpeta hay otra versión de este fichero; se sustituirá", "The folder has another version of this file; it will be replaced"),
         "models_no_space" => s!("Faltan {} libres en el disco", "{} more are needed on the disk"),
         "models_failed" => s!("No se pudo descargar", "Could not download"),
+        // versions of Basalt
+        "ver_open" => s!("Versiones…", "Versions…"),
+        "ver_title" => s!("Versiones de Basalt", "Basalt versions"),
+        "ver_help" => s!(
+            "Las versiones se instalan una al lado de otra, y puedes volver a una anterior cuando quieras: tus ajustes no cambian.\n\
+            \n\
+            • Instalar: descarga esa versión y, si faltan, el Python y las librerías de CUDA que necesita. Se comprueba que arranca antes de darla por instalada. Puedes hacerlo con Basalt en marcha.\n\
+            • Usar: pasa a ser la versión de Basalt. Si está en marcha, se reinicia con ella.\n\
+            • Borrar: solo la carpeta de esa versión; nunca la que se usa, ni una que tenga dentro tus modelos.\n\
+            \n\
+            Python y CUDA se guardan una sola vez para todas, en la carpeta «env», sin instalar nada en Windows.",
+            "Versions are installed one beside the other, and you can go back to an earlier one at any time: your settings do not change.\n\
+            \n\
+            • Install: downloads that version and, if they are missing, the Python and the CUDA libraries it needs. It is tried before it counts as installed. You can do it while Basalt runs.\n\
+            • Use: it becomes the version of Basalt. If it is running, it restarts with it.\n\
+            • Delete: only the folder of that version; never the one in use, nor one with your models inside.\n\
+            \n\
+            Python and CUDA are kept only once for all of them, in the \"env\" folder, without installing anything in Windows."
+        ),
+        "ver_available" => s!("Basalt {} disponible", "Basalt {} available"),
+        "ver_waiting" => s!("Basalt {} está instalada", "Basalt {} is installed"),
+        "ver_see" => s!("Ver…", "See…"),
+        "ver_installing" => s!("Instalando Basalt", "Installing Basalt"),
+        "ver_installing_short" => s!("Instalando", "Installing"),
+        "ver_new" => s!("nueva", "new"),
+        "ver_date" => s!("Publicada el", "Published on"),
+        "ver_page" => s!("Ver su página en GitHub", "See its page on GitHub"),
+        "ver_install" => s!("Instalar", "Install"),
+        "ver_current" => s!("Elegida", "Selected"),
+        "ver_use_hint" => s!("Pasa a ser la versión de Basalt, con los mismos ajustes", "It becomes the version of Basalt, with the same settings"),
+        "ver_switch_ask" => s!("Basalt se reiniciará con ella y se perderá la conversación en curso.", "Basalt will restart with it, and the current conversation will be lost."),
+        "ver_delete_ask_venv" => s!("¿Borrar del disco, con el Python que tiene dentro? Se liberan {}", "Delete from the disk, with the Python inside it? It frees {}"),
+        "ver_lost" => s!("No admite ajustes que usas", "It does not take settings you use"),
+        "ver_not_ready" => s!("Está en la carpeta, pero le falta el Python o CUDA que necesita", "It is in the folder, without the Python or CUDA it needs"),
+        "ver_needs" => s!("Se descargan como mucho:", "Downloads at most:"),
+        "ver_unpack" => s!("Descomprimiendo…", "Unpacking…"),
+        "ver_python" => s!("Preparando su Python…", "Preparing its Python…"),
+        "ver_check" => s!("Comprobando que arranca…", "Checking that it starts…"),
+        "ver_failed" => s!("No se pudo instalar", "Could not install"),
+        "ver_no_start" => s!("Descargada, pero no arranca en este equipo", "Downloaded, but it does not start on this computer"),
+        "ver_belongings" => s!("No se borra: tiene dentro algo tuyo", "Not deleted: something of yours is inside"),
+        "ver_show_all" => s!("Ver también las antiguas", "Also show the old ones"),
+        "ver_notes" => s!("Novedades de la", "What is new in"),
+        "ver_upgrading" => s!("Cambios al actualizar", "Changes when updating"),
+        "ver_issues" => s!("Problemas conocidos", "Known issues"),
+        "ver_highlights" => s!("Lo más destacado", "Highlights"),
+        "ver_all_notes" => s!("Ver todos los cambios en GitHub", "See all the changes on GitHub"),
         // updates of the app
         "sec_updates" => s!("Actualizaciones", "Updates"),
         "upd_check" => s!("Buscar actualizaciones", "Check for updates"),
-        "upd_at_start" => s!("Buscar actualizaciones al iniciar", "Check for updates at startup"),
+        "upd_at_start" => s!("Buscar actualizaciones de Magma y Basalt al iniciar", "Check for updates of Magma and Basalt at startup"),
         "upd_latest" => s!("Tienes la última versión.", "You have the latest version."),
         "upd_check_failed" => s!("No se pudo comprobar", "Could not check"),
         "upd_available" => s!("Nueva versión:", "New version:"),
