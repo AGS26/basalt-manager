@@ -125,6 +125,8 @@ pub struct BasaltApp {
     settings_h: f32,
     /// Extra space between its rows.
     row_gap: f32,
+    /// Height of the main button: less when the column would not fit in the window.
+    button_h: f32,
     /// Height the memory card needs, without the space shared out between its rows.
     memory_h: f32,
     /// Settings view with two columns: where the column drawn first puts its titles, and its end, for the other one to
@@ -248,6 +250,7 @@ impl BasaltApp {
             extra_edit: None,
             settings_h: 0.0,
             row_gap: 0.0,
+            button_h: BUTTON_H.1,
             memory_h: 0.0,
             marks: vec![],
             language_h: 0.0,
@@ -343,6 +346,14 @@ impl BasaltApp {
 
 fn pick(lang: Lang, (es, en): (&'static str, &'static str)) -> String {
     (if lang == Lang::Es { es } else { en }).to_string()
+}
+
+/// Least and usual height of the main button beside the launch settings.
+const BUTTON_H: (f32, f32) = (40.0, 64.0);
+
+/// Height of the main button, in a column whose other parts take `rest`, to be seen whole in `room`.
+fn button_height(rest: f32, room: f32) -> f32 {
+    (room - rest).clamp(BUTTON_H.0, BUTTON_H.1).floor()
 }
 
 /// A message that is not an error and fits beside the status, so that the rest of the window does not move down.
@@ -1429,9 +1440,10 @@ impl eframe::App for BasaltApp {
                     return;
                 }
                 // the footer stays at the bottom, in the same place as in the settings view
+                let room = (ui.available_height() - 36.0).max(120.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .max_height((ui.available_height() - 36.0).max(120.0))
+                    .max_height(room)
                     .show(ui, |ui| {
                         let total = ui.available_width();
                         if total >= WIDE {
@@ -1452,11 +1464,11 @@ impl eframe::App for BasaltApp {
                                     .height()
                                 };
                                 let settings_h = self.settings_h; // without stretching, in the previous frame
-                                let h = column(ui, left_w, &mut |ui| self.server_column(ui, &snap, time, settings_h));
+                                let h = column(ui, left_w, &mut |ui| self.server_column(ui, &snap, time, settings_h, room));
                                 column(ui, total - left_w - gap, &mut |ui| self.settings_card(ui, &snap, h));
                             });
                         } else {
-                            self.server_column(ui, &snap, time, 0.0);
+                            self.server_column(ui, &snap, time, 0.0, room);
                             ui.add_space(10.0);
                             self.settings_card(ui, &snap, 0.0);
                         }
@@ -1485,13 +1497,24 @@ impl eframe::App for BasaltApp {
 
 impl BasaltApp {
     /// Status of the server, start/stop button, messages and memory. Beside the launch settings (`height` > 0) the button
-    /// is taller and the memory card stretches, so that both columns end at the same height.
-    fn server_column(&mut self, ui: &mut egui::Ui, snap: &Snapshot, time: f64, height: f32) {
+    /// is taller and the memory card stretches, so that both columns end at the same height. `room`: what can be seen without
+    /// scrolling.
+    fn server_column(&mut self, ui: &mut egui::Ui, snap: &Snapshot, time: f64, height: f32, room: f32) {
         self.status_card(ui, snap, time);
         ui.add_space(10.0);
-        self.main_button(ui, snap, if height > 0.0 { 64.0 } else { 40.0 });
+        let button = if height > 0.0 { self.button_h } else { BUTTON_H.0 };
+        self.main_button(ui, snap, button);
         self.messages(ui, snap);
         let data = snap.phase == Phase::Running && self.cfg.ui.show_status;
+        if height > 0.0 {
+            // a message or a note of the memory card takes its room from the button
+            let memory = if self.cfg.ui.show_memory { 10.0 + ui.spacing().item_spacing.y + self.memory_h } else { 0.0 };
+            let fits = button_height(ui.min_rect().height() - button + memory, room);
+            if (fits - self.button_h).abs() > 0.5 {
+                self.button_h = fits;
+                ui.ctx().request_repaint();
+            }
+        }
         if self.cfg.ui.show_memory {
             self.memory_card(ui, snap, if data { 0.0 } else { height });
         }
@@ -3044,6 +3067,13 @@ mod tests {
             self.frame(vec![key(Key::Enter)]);
             self.frame(vec![]);
         }
+    }
+
+    #[test]
+    fn the_button_makes_room() {
+        assert_eq!(button_height(400.0, 530.0), 64.0);
+        assert_eq!(button_height(480.0, 530.0), 50.0);
+        assert_eq!(button_height(700.0, 530.0), 40.0, "never too small to be the main one");
     }
 
     #[test]
