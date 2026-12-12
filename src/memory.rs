@@ -47,6 +47,9 @@ const KV_BYTES: &[(&str, &str, f64)] = &[
     ("deepseek-v4.1", "fp16", 3200.0),
     ("ernie-5.5", "fp8", 4500.0),
     ("ernie-5.5", "fp16", 8700.0),
+    // from a real start (fp8) and the contexts its documentation says that fit
+    ("gemma-4-26b", "fp8", 5120.0),
+    ("gemma-4-26b", "fp16", 9216.0),
 ];
 
 /// Size of each KV format relative to int8.
@@ -79,14 +82,21 @@ pub struct Pack {
     pub table: f64,
 }
 
+pub const HEADER_BYTES: u64 = 64 << 10;
+/// Part of a DSpark drafter that goes to the GPU: Basalt keeps the most used quarter of its experts there (2.41 of
+/// 7.47 GiB on DeepSeek, by its documentation).
+const DSPARK_VRAM: f64 = 0.32;
+
 /// Reads the header: 64 KiB with a table of named sections (docs/model-file.md).
 pub fn read_pack(path: &Path) -> Option<Pack> {
     let mut head = Vec::new();
-    std::fs::File::open(path).ok()?.take(64 << 10).read_to_end(&mut head).ok()?;
-    Some(Pack {
-        name: path.file_name()?.to_string_lossy().to_string(),
-        ..pack_from(&sections(&head)?)
-    })
+    std::fs::File::open(path).ok()?.take(HEADER_BYTES).read_to_end(&mut head).ok()?;
+    parse_pack(&path.file_name()?.to_string_lossy(), &head)
+}
+
+/// The same from the first `HEADER_BYTES` of a file that may be elsewhere.
+pub fn parse_pack(name: &str, head: &[u8]) -> Option<Pack> {
+    Some(Pack { name: name.to_string(), ..pack_from(&sections(head)?) })
 }
 
 fn sections(head: &[u8]) -> Option<Vec<(String, u64)>> {
@@ -106,7 +116,10 @@ fn sections(head: &[u8]) -> Option<Vec<(String, u64)>> {
 
 fn pack_from(sections: &[(String, u64)]) -> Pack {
     let mut p = Pack::default();
-    let has_dense = sections.iter().any(|(n, _)| n.starts_with("dense"));
+    let has = |prefix: &str| sections.iter().any(|(n, _)| n.starts_with(prefix));
+    // with dense sections, `gguf` only keeps what is not loaded (the n-gram table), unless the table has its own section;
+    // without them it is the model
+    let table_in_gguf = has("dense") && !has("engram");
     for (name, size) in sections {
         let g = *size as f64 / GIB;
         match name.as_str() {
@@ -114,9 +127,10 @@ fn pack_from(sections: &[(String, u64)]) -> Pack {
             n if n.starts_with("experts") => p.experts += g,
             n if n.starts_with("vision") => p.vision += g,
             n if n.starts_with("mtp") => p.mtp += g,
-            n if ["dflash", "dspark", "dfly"].iter().any(|d| n.starts_with(d)) => p.block_drafter += g,
-            // with dense sections, `gguf` only keeps what is not loaded (the n-gram table); without them it is the model
-            "gguf" if has_dense => p.table += g,
+            n if n.starts_with("dspark") => p.block_drafter += g * DSPARK_VRAM,
+            n if ["dflash", "dfly"].iter().any(|d| n.starts_with(d)) => p.block_drafter += g,
+            "gguf" if table_in_gguf => p.table += g,
+            "engram" => p.table += g,
             _ => p.weights += g,
         }
     }
@@ -262,6 +276,8 @@ pub fn estimate(p: &Pack, args: &[String], m: &Machine, learned: Option<&Learned
     let room = m.vram_free - fixed - reserve;
     if room < 0.0 {
         u.missing = Some(-room);
+    } else if p.experts > room && crate::family::of(&p.name).is_some_and(|f| !f.experts_outside) {
+        u.missing = Some(p.experts - room);
     }
     let room = room.max(0.0);
 
@@ -456,16 +472,19 @@ pub fn current(cfg: &Config, args: &[String], snap: &crate::controller::Snapshot
         (m.vram_total > 0.0 && m.ram_total > 0.0 && !several_gpus(args)).then(|| estimate(pack, args, m, learned))
     };
     if let (Some(real), Some(ram_free)) = (&snap.measured, snap.ram_free) {
-        // the app may have been opened with Basalt already running: then what was free before is rebuilt
-        let machine = snap.machine.or_else(|| {
-            let hw = snap.hw.as_ref()?;
-            let (vram, ram) = (hw.vram_mib? as f64 / 1024.0, hw.ram_mib? as f64 / 1024.0);
-            let before = ram_free + real.experts_ram + RAM_BASE + RAM_LATER;
-            Some(Machine { vram_total: vram, vram_free: vram - 0.25, ram_total: ram, ram_free: before.min(ram) })
-        })?;
-        return Some(real.usage(&guess(&real.args, &machine)?, ram_free));
+        return Some(real.usage(&guess(&real.args, &idle_machine(snap)?)?, ram_free));
     }
     guess(args, snap.machine.as_ref()?)
+}
+
+/// What the machine has free without Basalt. The app may have been opened with it already running: then it is rebuilt.
+pub fn idle_machine(snap: &crate::controller::Snapshot) -> Option<Machine> {
+    snap.machine.or_else(|| {
+        let (real, ram_free, hw) = (snap.measured.as_ref()?, snap.ram_free?, snap.hw.as_ref()?);
+        let (vram, ram) = (hw.vram_mib? as f64 / 1024.0, hw.ram_mib? as f64 / 1024.0);
+        let before = ram_free + real.experts_ram + RAM_BASE + RAM_LATER;
+        Some(Machine { vram_total: vram, vram_free: vram - 0.25, ram_total: ram, ram_free: before.min(ram) })
+    })
 }
 
 #[cfg(test)]
@@ -589,6 +608,17 @@ pub mod tests {
         near(now.ram.free(), 3.13, 0.01);
         near(now.vram.free(), 0.636, 0.01);
         assert!(now.measured && now.ram.experts == 9.5);
+    }
+
+    /// The n-gram table is never loaded, whether it is inside `gguf` or in its own section.
+    #[test]
+    fn tables_are_not_weights() {
+        let g = |n: &str, gib: u64| (n.to_string(), gib << 30);
+        let deepseek = pack_from(&[g("dense", 1), g("experts", 123), g("gguf", 7), g("engram", 103), g("dspark/gguf", 7)]);
+        assert_eq!((deepseek.weights, deepseek.table, deepseek.experts), (8.0, 103.0, 123.0));
+        near(deepseek.block_drafter, 2.24, 0.01);
+        let qwen4 = pack_from(&[g("dense_i8", 1), g("experts", 17), g("gguf", 11)]);
+        assert_eq!((qwen4.weights, qwen4.table), (1.0, 11.0));
     }
 
     #[test]

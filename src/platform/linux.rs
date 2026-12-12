@@ -121,6 +121,15 @@ pub fn ram_mib() -> Option<(u64, u64)> {
     Some((mib("MemTotal:")?, mib("MemAvailable:")?))
 }
 
+/// Bytes the user can still write on the disk of an existing folder.
+pub fn disk_free(dir: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::statvfs(path.as_ptr(), &mut s) } == 0;
+    ok.then(|| s.f_bavail as u64 * s.f_frsize as u64)
+}
+
 pub fn system_is_spanish() -> bool {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()

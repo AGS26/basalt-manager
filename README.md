@@ -9,16 +9,24 @@ let it measure the best ones for your machine — without a terminal.
 Basalt's own web console (served by Basalt while it runs) stays the place for deep monitoring; Magma handles the process
 around it: launching, stopping, configuration and status at a glance. Up to 0.3.0 it was called *Basalt Manager*.
 
-> Status: v0.3, Windows 10/11 x64. Linux (Fedora, Arch-based) is planned: the core is portable and
+> Status: v0.4, Windows 10/11 x64. Linux (Fedora, Arch-based) is planned: the core is portable and
 > `cargo check --target x86_64-unknown-linux-gnu` passes, but the tray and single-instance parts are still stubs there.
 
 ## Features
 
 - **Start / stop** in one button. Stopping first unloads the model cleanly (Basalt saves its expert profile), retries
-  while Basalt is busy, then closes the process tree. Only processes whose executable lives in the configured Basalt
-  folder are ever closed.
-- **Status**: stopped / loading (with %) / running, the server URL and the API URL with copy buttons, and optionally live
-  data from `/v1/status` (model, context, uptime, last decode/prefill speed, VRAM, GPU temperature and power, RAM).
+  while Basalt is busy, then closes the process tree; while it is still loading it is closed at once. Only
+  processes whose executable lives in the configured Basalt folder are ever closed.
+- **Status**: stopped / loading / running, the server URL and the API URL with copy buttons, and optionally live data from
+  `/v1/status` (model, context, uptime, last decode/prefill speed, VRAM, GPU temperature and power, RAM). The main button
+  fills up and says what Basalt is doing while it loads, and empties as a stop gives the memory back.
+- **Choose the model** next to the status, among the ones on your disk. If Basalt is running, it restarts with it after
+  asking. Each one keeps its own settings and test result.
+- **Download models**: a window (from that list, or Settings → Installation) with the models published on
+  Hugging Face by Basalt's author and, marked as "community", those its documentation links to. It says which ones fit in
+  your computer and why, whether they are dense or mixtures of experts and how many parameters are active, downloads them
+  (pause and go on whenever you like), deletes them and leaves the settings ready to start with the one you choose.
+  [More about it](#downloading-models).
 - **Launch settings** as controls: a snapping context slider and dropdowns for KV cache, drafter, port and vision, each
   with a "?" explaining what it does and when to pick each value.
 - **More settings when you need them**: the main window has the most useful ones (also memory reserves, experts in RAM,
@@ -39,8 +47,8 @@ around it: launching, stopping, configuration and status at a glance. Up to 0.3.
   and on the SSD. A window then shows the figures and what would change, to apply it or not. [How it works](#the-performance-test). Click the progress bar to stop it.
 - **System tray**: closing the window while Basalt runs can minimize to the tray, quit and stop Basalt, or quit and leave
   Basalt running (Settings → Advanced).
-- **Settings view** (gear): the other launch settings, context limit (128K…1M), close behaviour, installation paths, language,
-  about. Tabs and card stay in place; only the card's content scrolls.
+- **Settings view** (gear): the other launch settings, context limit (automatic for the model and your VRAM, or fixed:
+  128K…1M), close behaviour, installation paths, language, about. Tabs and card stay in place; only the card's content scrolls.
 - **Updates itself**: looks for a new version at startup (can be turned off in Settings → About). An arrow next to the
   window buttons downloads it, a thin line shows the progress and "Update" restarts the app into it. Basalt keeps running
   meanwhile.
@@ -51,12 +59,14 @@ around it: launching, stopping, configuration and status at a glance. Up to 0.3.
 
 ## Designed to survive Basalt updates
 
-The app hard-codes nothing about Basalt beyond its most stable surface:
+The app hard-codes as little as possible about Basalt beyond its most stable surface:
 
 - **Launch flags are data, not code**: every setting in `magma.json` names its flag and values. A renamed flag
   is a JSON edit, not a new build.
 - At run time the app reads `basalt --help` and `basalt serve --help`. A setting whose flag the installed Basalt does not
   list is skipped and marked "not supported". If the help cannot be read, nothing is filtered.
+- What each known model accepts (KV formats, longest context, drafters) is built in, from Basalt's documentation. It only
+  narrows the lists and what Auto proposes: a model the app does not know starts with Basalt's own defaults.
 - "Is it up?" uses `/health` and falls back to the OpenAI-standard `/v1/models`.
 - `/v1/status` is read as generic JSON through dotted paths that are also in the JSON; anything missing shows "—".
 - Stopping tries `/unload`, then `/v1/unload`, then closes the processes (with a warning that the profile may not have
@@ -66,8 +76,8 @@ The app hard-codes nothing about Basalt beyond its most stable surface:
 
 ## Getting started (Windows)
 
-1. Install a [Basalt release](https://github.com/jesdga95/basalt/releases) and a `.basalt` model pack, following
-   Basalt's instructions (CUDA 13 runtime, Python environment).
+1. Install a [Basalt release](https://github.com/jesdga95/basalt/releases), following Basalt's instructions (CUDA 13
+   runtime, Python environment). The model can be downloaded from the app, in step 3.
 2. Download the portable zip of the [latest release](https://github.com/AGS26/basalt-manager/releases/latest) and unzip it
    wherever you like (a folder you can write to, so that it can update itself), or build it (below). The executable is not
    signed, so Windows SmartScreen may warn the first time: "More info" → "Run anyway".
@@ -87,12 +97,14 @@ The configuration is saved as `magma.json` next to the executable if that file o
 | `model`, `model_flag` | Model pack, and the flag that passes it (`--model`; empty = positional) |
 | `env_path_prepend` | Folders added to `PATH` for the Basalt process only (e.g. CUDA runtime DLLs) |
 | `log_dir` | Where Basalt's output is written (`<basalt_dir>/logs` if empty) |
-| `options` | The launch settings shown in the UI: `key`, `label`, `flag`, `value` (empty = Basalt's default, nothing is passed), `choices` (each may carry its own `args`), `widget` (`slider`, `range`, `number`, `file`, `save`), `limit`, `help`, `group`, `default_hint`. An option of your own is shown in the main window |
+| `options` | The launch settings shown in the UI: `key`, `label`, `flag`, `value` (empty = Basalt's default, nothing is passed), `choices` (each may carry its own `args`), `widget` (`slider`, `range`, `number`, `file`, `save`), `limit`, `fixed_limit` (false: the context limit follows the model), `help`, `group`, `default_hint`. An option of your own is shown in the main window |
 | `extra_args` | Fixed arguments appended to every launch |
 | `status_fields` | Data shown from `/v1/status`: `label`, dotted `path`, optional `total_path`, `format` |
 | `autotest` | What the test combines (`vary`), what it then tries one by one on the winner (`then`) and the tie margin (`tie_percent`) |
 | `auto` | The current recommendation (written by the app) |
 | `memory` | What real starts taught the memory estimate, per model (written by the app) |
+| `models_dir` | Folder for the downloaded models (empty = that of the current model) |
+| `models` | Settings of the models used before, which come back with them (written by the app) |
 | `ui` | `language` (`auto`/`es`/`en`), `backdrop` (`acrylic`/`mica`/`none`), `close_action` (`tray`/`stop`/`leave`), `check_updates`, … |
 
 ## Command line
@@ -106,6 +118,7 @@ Magma.exe args                dry run: what is detected and the command line tha
 Magma.exe test                runs the performance test and saves Auto's recommendation
 Magma.exe --settings [tab]    opens the window on Settings (advanced | install | about)
 Magma.exe --results           opens the window with the results of the last test
+Magma.exe --models            opens the window with the models to download
 ```
 
 Diagnostics: set the environment variable `MAGMA_DEBUG` to log every mouse click the window receives to
@@ -118,7 +131,8 @@ may or may not make up for what it gives up. The **Test** button (or `Magma.exe 
 and hardware instead of guessing. Basalt must be stopped; it takes about 5 minutes and can be cancelled by clicking the
 progress bar.
 
-**What it compares.** Four combinations: drafter (DFlash 2 or MTP) × KV cache (`int8` or `nvfp4`). Everything else stays as
+**What it compares.** On Qwen4, four combinations: drafter (DFlash 2 or MTP) × KV cache (`int8` or `nvfp4`). Models
+without those options are compared with the KV formats they have. Everything else stays as
 in your settings, except the memory options, which are set to the calculated ones so that a leftover value does not spoil
 the measurements.
 
@@ -162,10 +176,27 @@ the rules in Basalt's documentation to the memory that is free now. On Qwen4-35B
 1 GiB; other models use the same rules with less data behind them until their first start. It is not shown with several
 GPUs.
 
+## Downloading models
+
+- **Does it fit?** The app reads the first 64 KB of each file, which say how big each part is, and applies the
+  [memory estimate](#how-the-memory-estimate-works) with your settings and the memory free now. *Fits*: all of it goes to
+  the GPU and the RAM. *Tight*: part of the experts is read from the SSD, or the context has to be shorter. *Too big*: there
+  is not enough VRAM for what must be there, or more than half of the experts would be read from the SSD.
+- **Dense or MoE.** In a mixture of experts only the *active* parameters work on each token, so they tell the speed, and the
+  experts that do not fit in the GPU can wait in RAM. A dense model works whole and has to fit in the GPU. The figures are
+  those its authors give; Inkling 2 Mini runs some layers three times, which counts as 5.4B active.
+- **Downloads** go on if the window is closed, continue after a cut or another day, and the file only gets its name once its
+  SHA-256 matches the one Hugging Face publishes. The free space is checked first. One at a time.
+- **Changing the model** keeps the settings of the previous one (context, KV cache, drafter, vision, expert profile, alias
+  and the result of the test) for when you go back to it. In the new one, what that model does not accept goes back to its
+  default, and the lists, Auto and the test only offer what it takes. A new pack of a model you already used starts with
+  the settings of the other one.
+
 ## Updates and network use
 
 The app talks to the local Basalt server and, to look for updates, to GitHub: it reads the latest release of this
-repository at startup (unless turned off) and downloads nothing until you click. The new executable is accepted only if
+repository at startup (unless turned off) and downloads nothing until you click. The window of models
+asks Hugging Face for the list when you open it. The new executable is accepted only if
 its SHA-256 matches the one GitHub publishes and it starts; then it takes the place of the old one, which is deleted on
 the next start.
 
@@ -188,6 +219,8 @@ src/
   cli.rs          start | stop | status | args | test
   config.rs       magma.json: paths, options as data, status fields
   probe.rs        version, accepted flags (--help), pre-start check, newer installs
+  catalog.rs      models on Hugging Face: list, fit, download
+  family.rs       what each model accepts
   download.rs     HTTPS downloads: resumable, verified with SHA-256
   updater.rs      updates of the app from its GitHub releases
   api.rs          tolerant HTTP client (/health, /v1/models, /v1/status, unload, chat speed)
@@ -197,7 +230,7 @@ src/
   recommend.rs    hardware-based recommendation for Auto
   autotest.rs     the performance test
   i18n.rs         English and Spanish texts
-  ui/             egui window (app.rs), theme and fonts (mod.rs), tray (tray.rs)
+  ui/             egui window (app.rs), models (models.rs), test results (results.rs), theme and fonts (mod.rs), tray (tray.rs)
   platform/       OS-specific code behind the same functions (windows.rs, linux.rs)
 tests/fixtures/   real Basalt help output and /v1/status samples used by the unit tests
 ```

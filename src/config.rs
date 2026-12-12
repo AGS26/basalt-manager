@@ -1,13 +1,14 @@
 //! Configuration (magma.json). Everything that depends on the Basalt version lives here as data:
 //! flags, values, paths of the status data. A Basalt update is then fixed by editing the JSON.
 
+use crate::family::Family;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE: &str = "magma.json";
 /// Its name while the app was called Basalt Manager (up to 0.3.0).
-const OLD_CONFIG_FILE: &str = "basalt-manager.json";
+pub const OLD_CONFIG_FILE: &str = "basalt-manager.json";
 /// An empty file with this name next to the executable turns on portable mode (the release zip brings it). It is not the
 /// JSON itself so that unzipping a new version over an old one never overwrites the settings.
 pub const PORTABLE_MARKER: &str = "portable.txt";
@@ -46,7 +47,22 @@ pub struct Config {
     pub auto: Option<AutoRec>,
     /// What real starts taught the memory estimate, per model file name (written by the app).
     pub memory: std::collections::BTreeMap<String, crate::memory::Learned>,
+    /// Folder for the downloaded models; empty = that of the current model.
+    pub models_dir: String,
+    /// Settings left behind by the models used before, per file name: they come back with the model (written by the app).
+    pub models: std::collections::BTreeMap<String, ModelSettings>,
 }
+
+/// What belongs to a model and not to the computer.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct ModelSettings {
+    /// Option -> value.
+    pub values: std::collections::BTreeMap<String, String>,
+    pub auto: Option<AutoRec>,
+}
+
+const PER_MODEL: &[&str] = &["context", "kv", "drafter", "vision", "ple_io", "kv_resident", "profile_save", "alias"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -131,8 +147,10 @@ pub struct LaunchOption {
     pub widget: String,
     /// Do not show the "?" button for this option.
     pub hide_help: bool,
-    /// Sliders only: highest value offered (empty = the largest of `choices`). Changed in Settings → Advanced.
+    /// Sliders only: highest value offered (empty = the largest of `choices`). Settings → Advanced.
     pub limit: String,
+    /// The user chose the limit; if not, it follows the model and the computer (recommend::context_limit).
+    pub fixed_limit: bool,
     /// Heading in Settings → Advanced, for the options that are not in the main window (MAIN_TOP, MAIN_LEFT, MAIN_RIGHT):
     /// "memory", "conversation", "server" or "gpu".
     pub group: String,
@@ -247,12 +265,12 @@ impl LaunchOption {
 
     /// Selectable limits: every value except the two smallest (with 32K…1M: 128K…1M).
     pub fn limit_choices(&self) -> Vec<u64> {
-        let all: Vec<u64> = self
-            .choices
-            .iter()
-            .filter_map(|c| c.value.trim().parse().ok())
-            .collect();
-        all.into_iter().skip(2).collect()
+        self.all_stops().into_iter().skip(2).collect()
+    }
+
+    /// The numeric choices, whatever the limit.
+    pub fn all_stops(&self) -> Vec<u64> {
+        self.choices.iter().filter_map(|c| c.value.trim().parse().ok()).collect()
     }
 }
 
@@ -436,6 +454,8 @@ impl Default for Config {
             autotest: AutotestCfg::default(),
             auto: None,
             memory: Default::default(),
+            models_dir: String::new(),
+            models: Default::default(),
         }
         .with_more_options()
     }
@@ -647,6 +667,7 @@ impl Config {
             new.value = self.take_extra(&new.flag).unwrap_or_default();
             self.options.push(new);
         }
+        self.offer_model_kv();
         self.tidy();
         self
     }
@@ -705,6 +726,119 @@ impl Config {
 
     pub fn option(&self, key: &str) -> Option<&LaunchOption> {
         self.options.iter().find(|o| o.key == key)
+    }
+
+    fn set(&mut self, key: &str, value: String) {
+        self.options.iter_mut().filter(|o| o.key == key).for_each(|o| o.value = value.clone());
+    }
+
+    /// What is known of the configured model.
+    pub fn family(&self) -> Option<&'static Family> {
+        crate::family::of(&file_name(&self.model))
+    }
+
+    /// Would the configured model take this value? Yes, if the model is not a known one.
+    pub fn accepts(&self, key: &str, value: &str) -> bool {
+        self.family().is_none_or(|f| f.accepts(key, value))
+    }
+
+    /// Choices that make sense for the configured model. One without any of its own gets "" (Basalt's default).
+    pub fn choices_for(&self, o: &LaunchOption) -> Vec<Choice> {
+        let mut out: Vec<Choice> = o.choices.iter().filter(|c| self.accepts(&o.key, &c.value)).cloned().collect();
+        let nothing = !out.iter().any(|c| c.value != "off") && o.choices.iter().any(|c| c.value != "off");
+        if o.default_hint.is_empty() && !out.iter().any(|c| c.value.is_empty()) && (nothing || o.value.trim().is_empty()) && o.key != "vision" {
+            out.insert(0, ch("", ""));
+        }
+        out
+    }
+
+    /// Changes the model. Its settings come back if it was used before; if not, the ones of the previous model that it
+    /// does not accept, or that only made sense with it, go back to their default.
+    pub fn use_model(&mut self, path: &str) {
+        let (old, new) = (file_name(&self.model), file_name(path));
+        let old_family = self.family();
+        self.model = path.trim().to_string();
+        if old == new {
+            return; // the same file in another folder
+        }
+        if !old.is_empty() {
+            let values = PER_MODEL.iter().filter_map(|k| self.option(k).map(|o| (k.to_string(), o.value.clone()))).collect();
+            self.models.insert(old, ModelSettings { values, auto: self.auto.clone() });
+        }
+        if new.is_empty() {
+            self.auto = None;
+            return; // none: the options wait for the next one
+        }
+        if let Some(saved) = self.models.remove(&new) {
+            for (key, value) in saved.values {
+                self.set(&key, value);
+            }
+            self.auto = saved.auto;
+            return;
+        }
+        // the test measured the other model
+        self.auto = None;
+        let family = self.family();
+        let is_same = |other: Option<&Family>| family.zip(other).is_some_and(|(a, b)| a.same(b));
+        if !is_same(old_family) {
+            // what was set for another pack of the same model suits this one
+            let sibling = self.models.iter().find(|(file, _)| is_same(crate::family::of(file))).map(|(_, m)| m.values.clone());
+            match sibling {
+                Some(values) => values.into_iter().for_each(|(key, value)| self.set(&key, value)),
+                None => self.set("alias", String::new()),
+            }
+        }
+        // each model keeps its own profile of experts, beside the one that was in use
+        let profile = self
+            .option("profile_save")
+            .map(|o| o.value.clone())
+            .into_iter()
+            .chain(self.models.values().filter_map(|m| m.values.get("profile_save").cloned()))
+            .find(|v| !v.trim().is_empty());
+        let own = profile.map(|p| Path::new(p.trim()).with_file_name(&new).with_extension("prof").to_string_lossy().to_string());
+        self.set("profile_save", own.unwrap_or_default());
+        let Some(family) = family else {
+            // nothing is known about it: what Basalt does by default is what is sure to work
+            for key in ["kv", "drafter", "ple_io", "kv_resident", "profile_save"] {
+                self.set(key, String::new());
+            }
+            self.set("vision", "off".into());
+            return;
+        };
+        for key in PER_MODEL {
+            let Some(value) = self.option(key).map(|o| o.value.clone()) else { continue };
+            if family.accepts(key, &value) {
+                continue;
+            }
+            self.set(key, match *key {
+                "kv" => family.usual_kv().to_string(),
+                "context" => family.max_context.to_string(),
+                "vision" => "off".to_string(),
+                _ => String::new(),
+            });
+        }
+        self.offer_model_kv();
+    }
+
+    /// The formats only some models have, for the list of the KV cache.
+    fn offer_model_kv(&mut self) {
+        let wanted = self.family().is_some_and(|f| f.kv.contains(&"fp8"));
+        if let Some(o) = self.options.iter_mut().find(|o| o.key == "kv" && wanted && !o.choices.is_empty()) {
+            if !o.choices.iter().any(|c| c.value == "fp8") {
+                o.choices.push(ch("fp8", "fp8"));
+            }
+        }
+    }
+
+    /// Where new models are saved.
+    pub fn models_dir(&self) -> PathBuf {
+        let parent = |p: &str| Path::new(p.trim()).parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf);
+        if !self.models_dir.trim().is_empty() {
+            return PathBuf::from(self.models_dir.trim());
+        }
+        parent(&self.model)
+            .or_else(|| parent(&self.basalt_dir).map(|d| d.join("models")))
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(std::env::temp_dir).join("basalt").join("models"))
     }
 
     /// Port: the value of the "port" option; if missing, Basalt's default (8080).
@@ -821,6 +955,11 @@ impl Config {
                 .all(|a| set.contains(flag_name(a))),
         )
     }
+}
+
+/// Name of a file without its folder ("" for an empty path).
+pub fn file_name(path: &str) -> String {
+    Path::new(path.trim()).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
 /// "--max-context=4" -> "--max-context"
@@ -968,6 +1107,80 @@ mod tests {
         assert_eq!(after.len(), before.len() + 1);
         // and doing it again changes nothing
         assert_eq!(new.clone().with_more_options(), new);
+    }
+
+    /// Nothing of the previous model is left that would stop the new one from starting, and it all comes back with it.
+    #[test]
+    fn changing_the_model() {
+        let dir = std::path::Path::new("models");
+        let at = |name: &str| dir.join(name).to_string_lossy().to_string();
+        let value = |c: &Config, key: &str| c.option(key).unwrap().value.clone();
+        let mut c = Config { model: at("Qwen4-35B-A3B-NVFP4.basalt"), ..Config::default() };
+        for (key, v) in [("context", "524288"), ("kv", "nvfp4"), ("drafter", "mtp"), ("vision", "dynamic"), ("ple_io", "direct"),
+                         ("kv_resident", "32768"), ("alias", "qwen4"), ("port", "8090")] {
+            c.set(key, v.into());
+        }
+        c.set("profile_save", at("qwen4.prof"));
+        c.auto = Some(AutoRec { source: "test".into(), ..Default::default() });
+        let before = c.clone();
+
+        // another pack of the same model: only what depends on the file changes
+        c.use_model(&at("Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt"));
+        assert_eq!((value(&c, "alias"), value(&c, "kv"), value(&c, "drafter")), ("qwen4".into(), "nvfp4".into(), "mtp".into()));
+        assert_eq!(value(&c, "profile_save"), at("Qwen4-35B-A3B-STQ-2.500bpw-8GB.prof"));
+        assert!(c.auto.is_none());
+
+        c.use_model(&at("Gemma-4-12B-it-F8.basalt"));
+        for key in ["drafter", "ple_io", "kv_resident", "profile_save", "alias"] {
+            assert_eq!(value(&c, key), "", "{key}");
+        }
+        assert_eq!((value(&c, "kv"), value(&c, "vision"), value(&c, "context")), ("fp8".into(), "off".into(), "262144".into()));
+        assert_eq!(value(&c, "port"), "8090");
+        let offered = |c: &Config, key: &str| -> Vec<String> {
+            c.choices_for(c.option(key).unwrap()).into_iter().map(|c| c.value).collect()
+        };
+        assert_eq!(offered(&c, "kv"), ["fp16", "fp8"]);
+        assert_eq!(offered(&c, "drafter"), ["", "off"]);
+        assert_eq!(offered(&c, "vision"), ["off"]);
+
+        // a pack not used yet of a model that was: with the settings of the other one
+        let mut back = c.clone();
+        back.use_model(&at("Qwen4-35B-A3B-MXFP8.basalt"));
+        assert_eq!((value(&back, "alias"), value(&back, "kv"), value(&back, "drafter")), ("qwen4".into(), "nvfp4".into(), "mtp".into()));
+        assert_eq!(value(&back, "profile_save"), at("Qwen4-35B-A3B-MXFP8.prof"));
+
+        // none selected, and then one again
+        let mut none = c.clone();
+        none.use_model("");
+        assert!(none.model.is_empty() && none.family().is_none());
+        none.use_model(&at("Gemma-4-26B-A4B-it-NVFP4-F8.basalt"));
+        assert_eq!((value(&none, "kv"), value(&none, "drafter")), ("fp8".into(), String::new()));
+        none.use_model("");
+        none.use_model(&before.model);
+        assert_eq!(none.build_args(None), before.build_args(None));
+
+        // a model that is not known: Basalt's defaults. The profiles come back with one that has them
+        c.use_model(&at("New-Model.basalt"));
+        assert_eq!((value(&c, "kv"), value(&c, "profile_save")), (String::new(), String::new()));
+        c.use_model(&at("Qwen3.8-FN-UD-IQ1_S.basalt"));
+        assert_eq!(value(&c, "profile_save"), at("Qwen3.8-FN-UD-IQ1_S.prof"));
+
+        c.use_model(&before.model);
+        assert_eq!((c.auto.clone(), c.build_args(None)), (before.auto.clone(), before.build_args(None)));
+        assert_eq!(offered(&c, "kv"), ["int8", "nvfp4", "k8v4", "fp16"]);
+        // the same file in another folder keeps everything
+        c.use_model("elsewhere/Qwen4-35B-A3B-NVFP4.basalt");
+        assert_eq!(value(&c, "alias"), "qwen4");
+    }
+
+    #[test]
+    fn folder_for_the_models() {
+        let mut c = Config { basalt_dir: "ia/basalt-v0.7.3".into(), ..Config::default() };
+        assert_eq!(c.models_dir(), Path::new("ia").join("models"));
+        c.model = "packs/m.basalt".into();
+        assert_eq!(c.models_dir(), Path::new("packs"));
+        c.models_dir = "other".into();
+        assert_eq!(c.models_dir(), Path::new("other"));
     }
 
     /// Every option has a place: the main window or a heading of the settings.

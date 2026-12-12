@@ -3,7 +3,7 @@
 //! becomes Auto's recommendation. It only uses what the app already uses (start/stop) and the standard chat API.
 
 use crate::api;
-use crate::config::{AutoRec, Config, TestRow};
+use crate::config::{AutoRec, Config, LaunchOption, TestRow, Vary};
 use crate::i18n::{t, Lang};
 use crate::launcher;
 use crate::platform;
@@ -20,6 +20,18 @@ const PROMPTS: [(&str, u32); 2] = [
       and why that makes it faster than a dense model of the same size.", 350),
 ];
 
+/// Values to try of an option, in order of preference: those the model accepts. If it has none of those formats of the KV
+/// cache, its own ones, the default first.
+fn candidates(cfg: &Config, v: &Vary, opt: &LaunchOption) -> Vec<String> {
+    let offered = |x: &&String| opt.choices.iter().any(|c| c.value == **x) && cfg.accepts(&v.key, x);
+    let mut vals: Vec<String> = v.values.iter().filter(offered).cloned().collect();
+    if vals.is_empty() && v.key == "kv" {
+        let own: Vec<String> = cfg.family().map(|f| f.kv.iter().map(|x| x.to_string()).collect()).unwrap_or_default();
+        vals = own.iter().filter(offered).cloned().collect();
+    }
+    vals
+}
+
 /// Combinations to try: the product of `vary`, limited to options and values that exist in the configuration.
 pub fn combos(cfg: &Config) -> Vec<BTreeMap<String, String>> {
     let mut out: Vec<BTreeMap<String, String>> = vec![BTreeMap::new()];
@@ -27,11 +39,7 @@ pub fn combos(cfg: &Config) -> Vec<BTreeMap<String, String>> {
         let Some(opt) = cfg.option(&v.key) else {
             continue;
         };
-        let vals: Vec<&String> = v
-            .values
-            .iter()
-            .filter(|x| opt.choices.iter().any(|c| &c.value == *x))
-            .collect();
+        let vals = candidates(cfg, v, opt);
         if vals.is_empty() {
             continue;
         }
@@ -40,7 +48,7 @@ pub fn combos(cfg: &Config) -> Vec<BTreeMap<String, String>> {
             .flat_map(|base| {
                 vals.iter().map(move |val| {
                     let mut m = base.clone();
-                    m.insert(v.key.clone(), (*val).clone());
+                    m.insert(v.key.clone(), val.clone());
                     m
                 })
             })
@@ -63,10 +71,8 @@ pub fn pick_best(cfg: &Config, rows: &[TestRow]) -> Option<usize> {
             .vary
             .iter()
             .map(|v| {
-                r.values
-                    .get(&v.key)
-                    .and_then(|x| v.values.iter().position(|y| y == x))
-                    .unwrap_or(9)
+                let order = cfg.option(&v.key).map(|o| candidates(cfg, v, o)).unwrap_or_default();
+                r.values.get(&v.key).and_then(|x| order.iter().position(|y| y == x)).unwrap_or(9)
             })
             .sum()
     };
@@ -127,7 +133,7 @@ pub fn run(
                 let pid = child.id();
                 let outcome = measure(&c, &mut child, &started.log, lang, cancel, &|f, w| step(f, w));
                 step(0.93, t(lang, "stopping_btn"));
-                launcher::stop(&c, Some(pid), lang, &|_| {});
+                launcher::stop(&c, Some(pid), &|_| {});
                 let _ = child.wait();
                 match outcome {
                     Ok((load_s, speeds)) => {
@@ -217,6 +223,7 @@ fn second_phase(cfg: &Config, memory: &BTreeMap<String, String>) -> Vec<(String,
     cfg.autotest
         .then
         .iter()
+        .filter(|v| v.values.iter().all(|x| cfg.accepts(&v.key, x)))
         .filter(|v| v.key != "ple_io" || memory.get("ple_io").is_some_and(|x| x == "ram"))
         .filter_map(|v| cfg.option(&v.key).map(|o| (v, o)))
         .flat_map(|(v, o)| {
@@ -303,6 +310,18 @@ mod tests {
         assert!(c
             .iter()
             .all(|m| m.contains_key("drafter") && m.contains_key("kv")));
+    }
+
+    /// With a model that has other formats, those are compared, and a tie goes to the more precise one.
+    #[test]
+    fn combinations_of_another_model() {
+        let mut cfg = Config::default();
+        cfg.use_model("Gemma-4-26B-A4B-it-NVFP4-F8.basalt");
+        let kv: Vec<String> = combos(&cfg).iter().map(|m| m["kv"].clone()).collect();
+        assert_eq!(kv, ["fp16", "fp8"]);
+        assert!(combos(&cfg).iter().all(|m| !m.contains_key("drafter")));
+        let rows = vec![row("", "fp16", Some(98.0)), row("", "fp8", Some(100.0))];
+        assert_eq!(pick_best(&cfg, &rows), Some(0));
     }
 
     #[test]

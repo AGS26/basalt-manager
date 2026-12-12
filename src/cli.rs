@@ -24,6 +24,12 @@ fn out(s: &str) {
 }
 
 pub fn run(args: &[String]) -> i32 {
+    // the updater asks the new version this before installing it: the settings must not be touched yet (finding their path
+    // copies those of the old name)
+    if args.first().is_some_and(|a| a == "--version") {
+        out(&format!("Magma {}", env!("CARGO_PKG_VERSION")));
+        return 0;
+    }
     let path = config::config_path();
     let cfg = match config::load(&path) {
         Ok(c) => c,
@@ -120,7 +126,7 @@ pub fn run(args: &[String]) -> i32 {
             1
         }
         Some("stop") => {
-            let r = launcher::stop(&cfg, None, lang, &|m: &str| out(m));
+            let r = launcher::stop(&cfg, None, &|stage| out(t(lang, stage.key())));
             let (err, text) = launcher::stop_summary(&r, lang);
             out(&text);
             if err {
@@ -240,10 +246,6 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
         }
-        Some("--version") => {
-            out(&format!("Magma {}", env!("CARGO_PKG_VERSION")));
-            0
-        }
         _ => {
             out("Magma - usage:");
             out("  Magma.exe                     opens the window");
@@ -254,8 +256,28 @@ pub fn run(args: &[String]) -> i32 {
             out("  Magma.exe test                runs the performance test and saves Auto's recommendation");
             out("  Magma.exe --settings [tab]    opens the window on Settings (advanced | install | about)");
             out("  Magma.exe --results           opens the window with the results of the last test");
+            out("  Magma.exe --models            opens the window with the models to download");
             out(&format!("  config: {}", path.display()));
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Asking for the version leaves the settings of the old name where they are; what was changed until the update is
+    /// installed would be lost otherwise.
+    #[test]
+    fn version_does_not_touch_the_settings() {
+        let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let (old, new) = (dir.join(config::OLD_CONFIG_FILE), dir.join(config::CONFIG_FILE));
+        let _ = std::fs::remove_file(&new);
+        std::fs::write(&old, "{}").unwrap();
+        assert_eq!(run(&["--version".to_string()]), 0);
+        let copied = new.exists();
+        let _ = std::fs::remove_file(&old);
+        assert!(!copied);
     }
 }

@@ -138,14 +138,14 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
             Esta app la lee de ahí para hablar con Basalt; no la guarda en su configuración.",
         ("api_key_file", false) => "Text file whose first line is the key clients must send. Empty: no key.\n\
             This app reads it from there to talk to Basalt; it does not store it in its settings.",
-        ("idle_unload", true) => "Descarga el modelo cuando pasa ese tiempo sin peticiones y libera la VRAM y la RAM. El servidor sigue en marcha.\n\
+        ("idle_unload", true) => "Saca el modelo de la memoria cuando pasa ese tiempo sin peticiones y libera la VRAM y la RAM. El servidor sigue en marcha.\n\
             La siguiente petición lo vuelve a cargar, lo que puede tardar medio minuto o más. Útil si dejas Basalt abierto y usas el equipo para otras cosas.",
         ("idle_unload", false) => "Unloads the model after that long without requests, releasing the VRAM and the RAM. The server stays up.\n\
             The next request loads it again, which can take half a minute or more. Useful if you leave Basalt open and use the computer for other things.",
         ("close_action", true) => "Qué hace la X de la ventana mientras Basalt está en marcha. Con Basalt parado, siempre cierra la app.\n\
             \n\
             • Minimizar a la bandeja: la app sigue junto al reloj; clic en su icono para volver. Basalt sigue en marcha.\n\
-            • Salir y detener Basalt: descarga el modelo, guarda el perfil de expertos, para Basalt y cierra la app.\n\
+            • Salir y detener Basalt: libera el modelo, guarda el perfil de expertos, para Basalt y cierra la app.\n\
             • Salir sin detener Basalt: cierra la app y deja Basalt sirviendo, para liberar la memoria de la app. Para pararlo, vuelve a abrirla.",
         ("close_action", false) => "What the window's X does while Basalt runs. With Basalt stopped, it always closes the app.\n\
             \n\
@@ -191,7 +191,7 @@ pub fn standard_label(key: &str) -> Option<(&'static str, &'static str)> {
         "alias" => ("Alias", "Alias"),
         "listen" => ("Acceso", "Access"),
         "api_key_file" => ("Clave API", "API key"),
-        "idle_unload" => ("Descarga auto", "Auto-unload"),
+        "idle_unload" => ("Liberar modelo", "Auto-unload"),
         "close_action" => ("Al cerrar con Basalt en marcha", "On close, with Basalt running"),
         "gpu" => ("GPU", "GPU"),
         "gpu_mode" => ("Modo GPU", "GPU mode"),
@@ -246,7 +246,28 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "stopped" => s!("Parado", "Stopped"),
         "starting" => s!("Cargando", "Loading"),
         "running" => s!("En marcha", "Running"),
-        "idle" => s!("Servidor arriba, modelo descargado", "Server up, model unloaded"),
+        "idle" => s!("Servidor en línea, sin modelo cargado", "Server online, no model loaded"),
+        // steps of the load and of the stop, for the button (launcher.rs): 40 characters at most
+        "load_settings" => s!("Leyendo los ajustes", "Reading the settings"),
+        "load_avx2" => s!("Usando AVX-2 en la CPU", "Using AVX-2 on the CPU"),
+        "load_plan" => s!("Planificando el reparto de pesos", "Planning weight allocation"),
+        "load_experts" => s!("Repartiendo los expertos", "Sharing out the experts"),
+        "load_ram_free" => s!("Comprobando la RAM libre", "Checking the free RAM"),
+        "load_ssd" => s!("Algunos expertos se quedan en el SSD", "Some experts stay on the SSD"),
+        "load_gpu" => s!("Cargando pesos en la GPU", "Loading weights into the GPU"),
+        "load_ram" => s!("Cargando pesos en la RAM", "Loading weights into the RAM"),
+        "load_weights" => s!("Cargando los pesos del modelo", "Loading model weights"),
+        "load_done" => s!("Pesos cargados", "Weights loaded"),
+        "load_kv" => s!("Preparando la caché KV", "Preparing the KV cache"),
+        "load_slots" => s!("Preparando las conversaciones", "Preparing the conversations"),
+        "load_video" => s!("Vídeo desactivado", "Video off"),
+        "unload_busy" => s!("Esperando a que acabe la respuesta", "Waiting for the reply to finish"),
+        "unload_ram" => s!("Liberando la RAM", "Freeing the RAM"),
+        "unload_vram" => s!("Liberando la VRAM", "Freeing the VRAM"),
+        "unload_close" => s!("Cerrando Basalt", "Closing Basalt"),
+        "almost" => s!("Últimos preparativos…", "Almost ready…"),
+        "pick_model" => s!("Elige un modelo", "Choose a model"),
+        "model_short" => s!("Modelo", "Model"),
         "stopping" => s!("Parando…", "Stopping…"),
         "error" => s!("Error", "Error"),
         // buttons
@@ -307,11 +328,11 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "port_foreign" => s!("El puerto lo usa otro programa que no es Basalt; no toco nada", "Another program (not Basalt) uses the port; leaving it alone"),
         "skipped" => s!("Omitido (esta versión de Basalt no lo admite)", "Skipped (not supported by this Basalt version)"),
         "unknown_extra" => s!("Flags extra que esta versión no anuncia", "Extra flags this version does not list"),
-        "busy_wait" => s!("Basalt está ocupado (generando o cargando); espero…", "Basalt is busy (generating or loading); waiting…"),
-        "unloading" => s!("Descargando el modelo…", "Unloading the model…"),
+        "busy_wait" => s!("Basalt está generando una respuesta; espero a que acabe…", "Basalt is generating a reply; waiting for it to finish…"),
+        "unloading" => s!("Liberando el modelo…", "Unloading the model…"),
         "closing" => s!("Cerrando los procesos de Basalt…", "Closing Basalt's processes…"),
         "stopped_ok" => s!("Basalt parado. VRAM y RAM liberadas.", "Basalt stopped. VRAM and RAM released."),
-        "no_unload" => s!("No se pudo descargar limpio: el perfil de expertos puede no haberse guardado", "Could not unload cleanly: the expert profile may not have been saved"),
+        "no_unload" => s!("No se pudo liberar el modelo limpiamente: el perfil de expertos puede no haberse guardado", "Could not unload cleanly: the expert profile may not have been saved"),
         "still_listening" => s!("Algo sigue escuchando en el puerto", "Something still listens on the port"),
         "exited" => s!("Basalt terminó durante la carga", "Basalt exited while loading"),
         "not_running" => s!("Basalt no está en marcha", "Basalt is not running"),
@@ -335,10 +356,10 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "results_mean" => s!("media", "mean"),
         "results_code" => s!("código", "code"),
         "results_prose" => s!("texto", "prose"),
-        "results_load" => s!("carga", "load"),
+        "results_load" => s!("carga", "load time"),
         "results_units" => s!(
             "Tokens por segundo al generar código y texto: cuanto más larga la barra, más rápido. Carga: segundos hasta tener el modelo listo.",
-            "Tokens per second writing code and prose: the longer the bar, the faster. Load: seconds until the model is ready."
+            "Tokens per second writing code and prose: the longer the bar, the faster. Load time: seconds until the model is ready."
         ),
         "results_failed" => s!("falló", "failed"),
         "results_best" => s!("Recomendada", "Recommended"),
@@ -363,8 +384,8 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "tab_install" => s!("Instalación", "Installation"),
         "tab_about" => s!("Acerca de", "About"),
         "limit_note" => s!(
-            "Máximo que ofrece el deslizador. El techo real depende del modelo cargado y de la memoria disponible.",
-            "Highest value the slider offers. The real ceiling depends on the loaded model and the available memory."
+            "Máximo que ofrece el deslizador. Auto: lo que admite el modelo elegido y cabe en la VRAM con los demás ajustes.",
+            "Highest value the slider offers. Auto: what the selected model admits and fits in the VRAM with the other settings."
         ),
         "sec_data" => s!("Datos del servidor", "Server data"),
         "sec_state" => s!("Estado", "Status"),
@@ -403,8 +424,8 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "menu_show_memory" => s!("Mostrar el uso de memoria", "Show memory use"),
         "mem_loading" => s!("calculando…", "calculating…"),
         "mem_no_model" => s!(
-            "Elige un modelo en Ajustes → Instalación para ver cuánto ocupará.",
-            "Choose a model in Settings → Installation to see how much it will take."
+            "Elige un modelo para ver cuánto ocupará.",
+            "Choose a model to see how much it will take."
         ),
         "mem_no_gpu" => s!("No se ha podido leer la memoria de la GPU.", "The GPU memory could not be read."),
         "mem_several_gpus" => s!("Con varias GPU no se calcula.", "Not calculated with several GPUs."),
@@ -448,6 +469,86 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Basalt no documenta cuánto ocupa la conversación en este modelo. La app lo sabrá tras el primer inicio y ajustará las barras.",
             "Basalt does not document how much the conversation takes on this model. The app will know after the first start and will adjust the bars."
         ),
+        // models to download
+        "models_open" => s!("Descargar modelos…", "Download models…"),
+        "models_title" => s!("Modelos", "Models"),
+        "models_help" => s!(
+            "Modelos de Basalt publicados en Hugging Face. Pulsa en el nombre para ver su página, con la descripción y la licencia.\n\
+            \n\
+            • Encaja: todo el modelo va a la GPU y a la RAM.\n\
+            • Justo: funciona, pero lee una parte del SSD, que es más lento, o necesita un contexto más corto.\n\
+            • No cabe: falta VRAM para lo que tiene que estar en la GPU, o más de la mitad se leería del SSD.\n\
+            • MoE: en cada token solo trabaja una parte del modelo, los parámetros activos (en miles de millones, B): cuantos menos, más rápido. Lo que no cabe en la GPU puede ir a la RAM.\n\
+            • Denso: trabaja el modelo entero y tiene que caber en la GPU.\n\
+            • Comunidad: no lo publica el autor de Basalt, pero su documentación lo enlaza.\n\
+            \n\
+            Es una estimación con la memoria libre de ahora y tus ajustes. Cada fichero se comprueba al terminar, y puedes pausar y seguir otro día.",
+            "Basalt models published on Hugging Face. Click a name to see its page, with the description and the license.\n\
+            \n\
+            • Fits: the whole model goes to the GPU and the RAM.\n\
+            • Tight: it works, but part of it is read from the SSD, which is slower, or it needs a shorter context.\n\
+            • Too big: there is not enough VRAM for what must be in the GPU, or more than half would be read from the SSD.\n\
+            • MoE: only part of the model works on each token, the active parameters (in billions, B): the fewer, the faster. What does not fit in the GPU can go to the RAM.\n\
+            • Dense: all of the model works, and it has to fit in the GPU.\n\
+            • Community: not published by Basalt's author, but its documentation links to it.\n\
+            \n\
+            It is an estimate with the memory free now and your settings. Every file is verified at the end, and you can pause and go on another day."
+        ),
+        "models_community" => s!("comunidad", "community"),
+        "models_loading" => s!("Buscando modelos en Hugging Face…", "Looking for models on Hugging Face…"),
+        "models_error" => s!("No se pudo leer la lista de modelos", "Could not read the list of models"),
+        "models_none" => s!("Ningún modelo cabe en este equipo.", "No model fits in this computer."),
+        "models_retry" => s!("Reintentar", "Try again"),
+        "models_unknown_pc" => s!("No se ha podido leer la memoria del equipo", "The memory of the computer could not be read"),
+        "models_free" => s!("libres", "free"),
+        "models_fits" => s!("Encaja", "Fits"),
+        "models_tight" => s!("Justo", "Tight"),
+        "models_no" => s!("No cabe", "Too big"),
+        "models_why_gpu" => s!("Entero en la GPU", "All of it in the GPU"),
+        "models_why_ram" => s!("Entre la GPU y la RAM", "Between the GPU and the RAM"),
+        "models_why_tight" => s!("Entre la GPU y la RAM, muy justo", "Between the GPU and the RAM, barely"),
+        "models_why_ssd" => s!("Unos {} GB se leerían del SSD", "About {} GB would be read from the SSD"),
+        "models_why_context" => s!("Con un contexto de hasta {}K", "With a context of up to {}K"),
+        "models_why_vram" => s!("Faltan {} GB de VRAM", "{} GB of VRAM short"),
+        "models_page" => s!("Ver su página en Hugging Face", "See its page on Hugging Face"),
+        "models_folder" => s!("Carpeta…", "Folder…"),
+        "models_show_all" => s!("Ver también los que no caben", "Also show the ones that are too big"),
+        "models_download" => s!("Descargar", "Download"),
+        "models_resume" => s!("Reanudar", "Resume"),
+        "models_pause" => s!("Pausar", "Pause"),
+        "models_delete" => s!("Borrar", "Delete"),
+        "models_delete_hint" => s!("Borrar del disco", "Delete from the disk"),
+        "models_delete_stop" => s!("Basalt lo está usando: páralo antes de borrarlo", "Basalt is using it: stop it before deleting it"),
+        "models_delete_ask_selected" => s!("¿Borrar el modelo elegido? Se liberan {}.", "Delete the selected model? It frees {}."),
+        "models_delete_next" => s!("Quedará elegido {}.", "{} will be selected."),
+        "models_delete_last" => s!("No quedará ninguno.", "There will be none left."),
+        "models_none_selected" => s!("No hay ningún modelo elegido: usa uno de la lista o descárgalo para poder iniciar Basalt.", "No model is selected: use one from the list or download it to be able to start Basalt."),
+        "models_delete_ask" => s!("¿Borrar del disco? Se liberan {}", "Delete from the disk? It frees {}"),
+        "models_delete_failed" => s!("No se pudo borrar", "Could not delete"),
+        "models_keep" => s!("Conservar", "Keep"),
+        "models_use" => s!("Usar", "Use"),
+        "models_use_hint" => s!(
+            "Pasa a ser el modelo de Basalt. Los ajustes que no valgan para él vuelven a su valor por defecto; los del modelo actual se guardan para cuando vuelvas a usarlo.",
+            "It becomes Basalt's model. Settings that do not suit it go back to their default; those of the current model are kept for when you use it again."
+        ),
+        "models_use_wait" => s!("Espera a que Basalt termine de arrancar, de parar o el test", "Wait for Basalt to finish starting, stopping or testing"),
+        "models_switch" => s!("Cambiar", "Change"),
+        "models_switch_ask" => s!("Basalt se reiniciará con él y se perderá la conversación en curso.", "Basalt will restart with it, and the current conversation will be lost."),
+        "switch_title" => s!("¿Cambiar de modelo?", "Change the model?"),
+        "switch_text" => s!("Basalt se reiniciará con {} y se perderá la conversación en curso.", "Basalt will restart with {}, and the current conversation will be lost."),
+        "models_in_use" => s!("En uso", "In use"),
+        "models_selected" => s!("Elegido", "Selected"),
+        "models_moe" => s!("MoE", "MoE"),
+        "models_dense" => s!("Denso", "Dense"),
+        "models_active" => s!("{a} activos de {b}", "{a} active of {b}"),
+        "models_total" => s!("{b} parámetros", "{b} parameters"),
+        "models_one" => s!("Se descarga uno cada vez", "One download at a time"),
+        "models_checking" => s!("Comprobando lo descargado…", "Checking what was downloaded…"),
+        "models_of" => s!("{a} de {b}", "{a} of {b}"),
+        "models_paused" => s!("en pausa", "paused"),
+        "models_different" => s!("En la carpeta hay otra versión de este fichero; se sustituirá", "The folder has another version of this file; it will be replaced"),
+        "models_no_space" => s!("Faltan {} libres en el disco", "{} more are needed on the disk"),
+        "models_failed" => s!("No se pudo descargar", "Could not download"),
         // updates of the app
         "sec_updates" => s!("Actualizaciones", "Updates"),
         "upd_check" => s!("Buscar actualizaciones", "Check for updates"),

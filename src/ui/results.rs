@@ -6,7 +6,6 @@ use crate::config::{AutoRec, LaunchOption, TestRow};
 use std::collections::BTreeMap;
 
 const WIDTH: f32 = 700.0;
-const MARGIN: f32 = 20.0;
 const ROW_H: f32 = 30.0;
 /// Right edges of the figures, from the right: load time, prose, code, mean.
 const COLUMNS: [f32; 4] = [8.0, 74.0, 139.0, 209.0];
@@ -29,69 +28,19 @@ fn same(o: &LaunchOption, a: &str, b: &str) -> bool {
 
 impl BasaltApp {
     pub(super) fn open_results(&mut self) {
-        self.results = Some(ResultsView { height: 420.0, position: None, frames: 0 });
+        self.results = Some(OwnWindow::new(WIDTH, 420.0));
     }
 
     /// Own window, beside the main one. Drawn while `self.results` is set.
     pub(super) fn results_window(&mut self, ctx: &egui::Context, snap: &Snapshot) {
-        let Some(mut view) = self.results.take() else { return };
+        let Some(mut window) = self.results.take() else { return };
         let Some(rec) = self.cfg.auto.clone().filter(|r| !r.results.is_empty()) else { return };
-        let title = t(self.lang, "results_title");
-        let size = Vec2::new(WIDTH, view.height);
-        if view.position.is_none() {
-            let main = ctx.input(|i| i.viewport().outer_rect);
-            view.position = main.map(|r| r.center() - Vec2::new(WIDTH, 440.0) / 2.0);
-        }
-        let mut builder = egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_inner_size(size)
-            .with_resizable(false)
-            .with_decorations(false);
-        if let Some(p) = view.position {
-            builder = builder.with_position(p);
-        }
-        if let Some((rgba, width, height)) = decode_png(ICON_32) {
-            builder = builder.with_icon(std::sync::Arc::new(egui::IconData { rgba, width, height }));
-        }
         let mut choice = None;
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("test-results"), builder, |ctx, class| {
-            if class == egui::ViewportClass::Embedded {
-                // a system without several windows
-                egui::Window::new(title).title_bar(false).resizable(false).show(ctx, |ui| {
-                    ui.set_width(WIDTH - 2.0 * MARGIN);
-                    choice = self.results_content(ui, &rec, snap);
-                });
-                return;
-            }
-            let frame = egui::Frame::default().fill(BG).inner_margin(MARGIN).stroke(Stroke::new(1.0f32, LINE));
-            egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                let drag = ui.interact(
-                    egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(WIDTH, 56.0)),
-                    egui::Id::new("results-drag"),
-                    Sense::click_and_drag(),
-                );
-                if drag.drag_started_by(egui::PointerButton::Primary) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                choice = self.results_content(ui, &rec, snap);
-                // the window is as tall as what it shows
-                let height = ui.min_rect().height() + 2.0 * MARGIN + 2.0;
-                if (height - view.height).abs() > 1.0 {
-                    view.height = height;
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                }
-            });
-            if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
-                choice = Some(false);
-            }
-        });
-        #[cfg(windows)]
-        if view.frames < 3 {
-            view.frames += 1;
-            platform::round_own_window(title);
+        if window.show(ctx, "test-results", t(self.lang, "results_title"), |ui| choice = self.results_content(ui, &rec, snap)) {
+            choice = Some(false);
         }
         match choice {
-            None => self.results = Some(view),
+            None => self.results = Some(window),
             Some(apply) => {
                 if apply {
                     let values = self.auto_values(snap).0;
@@ -105,7 +54,7 @@ impl BasaltApp {
     /// `--results --snapshot`: the same content in the main window, as egui cannot capture a secondary one.
     pub(super) fn results_in_main(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         let rec = self.cfg.auto.clone().unwrap_or_default();
-        let frame = egui::Frame::default().fill(BG).inner_margin(MARGIN);
+        let frame = egui::Frame::default().fill(BG).inner_margin(WINDOW_MARGIN);
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.results_content(ui, &rec, snap));
     }
 

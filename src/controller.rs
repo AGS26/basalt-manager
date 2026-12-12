@@ -13,7 +13,7 @@ use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Phase {
@@ -51,6 +51,8 @@ pub struct Snapshot {
     pub probing: bool,
     pub problems: Vec<String>,
     pub log_path: Option<PathBuf>,
+    /// The stop under way.
+    pub stopping: Option<launcher::Stopping>,
     /// Counter of completed stops (for "Quit and stop").
     pub stops: u32,
     /// Hardware detected at startup (for Auto's recommendation).
@@ -107,6 +109,7 @@ impl Controller {
             child: None,
             cancel: cancel.clone(),
             measure_tries: 0,
+            started: None,
         };
         std::thread::Builder::new()
             .name("basalt-controller".into())
@@ -167,6 +170,12 @@ pub fn machine(hw: &crate::recommend::Hw, ram: Option<(f64, f64)>) -> Option<Mac
     })
 }
 
+/// Basalt opens its server some seconds before it says that it is loading the model: until then "not loaded" does not mean
+/// that it was unloaded.
+fn just_started(at: Option<Instant>) -> bool {
+    at.is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+}
+
 struct Worker {
     shared: Arc<Mutex<Snapshot>>,
     cfg: Arc<Mutex<Config>>,
@@ -175,6 +184,8 @@ struct Worker {
     child: Option<Child>,
     cancel: Arc<AtomicBool>,
     measure_tries: u32,
+    /// When this app started Basalt, if it did.
+    started: Option<Instant>,
 }
 
 impl Worker {
@@ -211,10 +222,10 @@ impl Worker {
         self.probe();
         self.poll();
         loop {
-            let interval = if self.phase().active() {
-                Duration::from_secs(2)
-            } else {
-                Duration::from_secs(4)
+            let interval = match self.phase() {
+                Phase::Starting => Duration::from_millis(500), // the progress bar
+                p if p.active() => Duration::from_secs(2),
+                _ => Duration::from_secs(4),
             };
             match rx.recv_timeout(interval) {
                 Ok(Cmd::Start) => self.start(),
@@ -277,6 +288,7 @@ impl Worker {
                 (Some(true), _) => Phase::Running,
                 (_, Some(true)) => Phase::Starting,
                 _ if h.starting => Phase::Starting,
+                (Some(false), _) if prev == Phase::Starting && just_started(self.started) => Phase::Starting,
                 (Some(false), _) => Phase::Idle,
                 _ => Phase::Running, // unknown shape but it answers: up
             }
@@ -426,6 +438,7 @@ impl Worker {
                     ));
                 }
                 self.child = Some(started.child);
+                self.started = Some(Instant::now());
                 self.update(|s| {
                     s.phase = Phase::Starting;
                     s.message = (!notes.is_empty()).then(|| (false, notes.join("\n")));
@@ -451,9 +464,13 @@ impl Worker {
         let known = self.child.as_ref().map(|c| c.id());
         let shared = self.shared.clone();
         let notify = self.notify.clone();
-        let report = launcher::stop(&cfg, known, self.lang, &|msg: &str| {
+        // what was free before Basalt started; if it was not seen, what it has taken
+        let ram_from = ram_gib().map_or(0.0, |r| r.1);
+        let snap = self.shared.lock().map(|s| s.clone()).unwrap_or_default();
+        let ram_to = memory::idle_machine(&snap).map(|m| m.ram_free);
+        let report = launcher::stop(&cfg, known, &|stage| {
             if let Ok(mut s) = shared.lock() {
-                s.message = Some((false, msg.to_string()));
+                s.stopping = Some(launcher::Stopping { stage, ram_from, ram_to });
             }
             notify();
         });
@@ -468,6 +485,7 @@ impl Worker {
                 Phase::Stopped
             };
             s.message = Some((err, text));
+            s.stopping = None;
             s.status = None;
             s.stops += 1;
         });

@@ -169,6 +169,15 @@ pub fn ram_mib() -> Option<(u64, u64)> {
     (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| (m.ullTotalPhys / MIB, m.ullAvailPhys / MIB))
 }
 
+/// Bytes the user can still write on the disk of an existing folder.
+pub fn disk_free(dir: &std::path::Path) -> Option<u64> {
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    let (total, all) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(path.as_ptr(), &mut free, total, all) };
+    (ok != 0).then_some(free)
+}
+
 pub fn system_is_spanish() -> bool {
     let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
     (id & 0x3ff) == 0x0a

@@ -1,14 +1,18 @@
 //! The window: header, status, main button, /v1/status data, launch settings, footer with Auto/Test and the
 //! gear that switches to the settings view (Advanced, Installation and About tabs).
 
+#[path = "models.rs"]
+mod models;
 #[path = "results.rs"]
 mod results;
 
 use super::*;
 use crate::api;
+use crate::catalog::Catalog;
 use crate::config::{self, Config};
 use crate::controller::{Cmd, Controller, Phase, Snapshot};
 use crate::i18n::{t, Lang};
+use crate::launcher;
 use crate::platform;
 use crate::updater::{self, Updater};
 use eframe::egui::{self, Align, Color32, CursorIcon, Layout, RichText, Sense, Stroke, Vec2};
@@ -22,13 +26,78 @@ enum SettingsTab {
     About,
 }
 
-/// Window with the test results.
-struct ResultsView {
+/// A window of its own beside the main one: no frame, as tall as what it shows.
+struct OwnWindow {
+    width: f32,
     height: f32,
     position: Option<egui::Pos2>,
     /// Frames drawn, to round the window once the system has created it.
     #[cfg_attr(not(windows), allow(dead_code))]
     frames: u32,
+}
+
+const WINDOW_MARGIN: f32 = 20.0;
+
+impl OwnWindow {
+    /// `height`: a guess, for the first frame.
+    fn new(width: f32, height: f32) -> Self {
+        OwnWindow { width, height, position: None, frames: 0 }
+    }
+
+    /// Draws it. Returns whether the system or the Escape key asked to close it.
+    fn show(&mut self, ctx: &egui::Context, id: &str, title: &str, mut content: impl FnMut(&mut egui::Ui)) -> bool {
+        let size = Vec2::new(self.width, self.height);
+        if self.position.is_none() {
+            let main = ctx.input(|i| i.viewport().outer_rect);
+            self.position = main.map(|r| r.center() - size / 2.0);
+        }
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size(size)
+            .with_resizable(false)
+            .with_decorations(false);
+        if let Some(p) = self.position {
+            builder = builder.with_position(p);
+        }
+        if let Some((rgba, width, height)) = decode_png(ICON_32) {
+            builder = builder.with_icon(std::sync::Arc::new(egui::IconData { rgba, width, height }));
+        }
+        let mut close = false;
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id), builder, |ctx, class| {
+            if class == egui::ViewportClass::Embedded {
+                // a system without several windows
+                egui::Window::new(title).title_bar(false).resizable(false).show(ctx, |ui| {
+                    ui.set_width(self.width - 2.0 * WINDOW_MARGIN);
+                    content(ui);
+                });
+                return;
+            }
+            let frame = egui::Frame::default().fill(BG).inner_margin(WINDOW_MARGIN).stroke(Stroke::new(1.0f32, LINE));
+            egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+                let drag = ui.interact(
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(self.width, 56.0)),
+                    egui::Id::new((id, "drag")),
+                    Sense::click_and_drag(),
+                );
+                if drag.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                // measured apart: the panel itself always takes the whole window, so it would never get smaller
+                let height = ui.scope(|ui| content(ui)).response.rect.height() + 2.0 * WINDOW_MARGIN + 2.0;
+                if (height - self.height).abs() > 1.0 {
+                    self.height = height;
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            });
+            close = ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape));
+        });
+        #[cfg(windows)]
+        if self.frames < 3 {
+            self.frames += 1;
+            platform::round_own_window(title);
+        }
+        close
+    }
 }
 
 struct EditPaths {
@@ -64,6 +133,14 @@ pub struct BasaltApp {
     /// Height of the language block (Settings → Installation).
     language_h: f32,
     last_learned: u32,
+    /// Model files in the models folder, and when they were looked for.
+    installed: Option<(Instant, Vec<PathBuf>)>,
+    /// File being downloaded (to select it at the end if there is none).
+    downloading: Option<PathBuf>,
+    /// Model chosen while Basalt runs, waiting for a yes to start again with it.
+    switching: Option<String>,
+    /// What the context limit was last calculated for.
+    limit_for: String,
     show_notice: bool,
     /// Settings view (footer gear) instead of the normal content.
     view_settings: bool,
@@ -75,7 +152,11 @@ pub struct BasaltApp {
     save_error: Option<String>,
     /// Last test_done seen (to save the test result only once).
     last_test_done: u32,
-    results: Option<ResultsView>,
+    results: Option<OwnWindow>,
+    catalog: Catalog,
+    models: Option<models::ModelsView>,
+    /// `--models` with `--snapshot`: in the main window.
+    models_snapshot: bool,
     /// `--results`: opens that window with the saved results (with `--snapshot`, in the main window).
     results_snapshot: bool,
     snapshot: Option<PathBuf>,
@@ -140,6 +221,9 @@ impl BasaltApp {
             upd.check();
         }
 
+        let ctx = cc.egui_ctx.clone();
+        let catalog = Catalog::new(std::sync::Arc::new(move || ctx.request_repaint()));
+
         #[cfg(windows)]
         if snapshot.is_none() {
             if let Some(h) = hwnd {
@@ -149,6 +233,7 @@ impl BasaltApp {
 
         let snapshot_mode = snapshot.is_some();
         let show_results = std::env::args().any(|a| a == "--results");
+        let show_models = std::env::args().any(|a| a == "--models");
         let mut app = BasaltApp {
             ctrl,
             upd,
@@ -167,6 +252,10 @@ impl BasaltApp {
             marks: vec![],
             language_h: 0.0,
             last_learned: 0,
+            installed: None,
+            downloading: None,
+            switching: None,
+            limit_for: String::new(),
             show_notice: false,
             // `--settings [advanced|install|about]`: open straight into the settings view
             view_settings: std::env::args().any(|a| a == "--settings"),
@@ -190,11 +279,43 @@ impl BasaltApp {
             last_test_done: 0,
             results: None,
             results_snapshot: show_results && snapshot_mode,
+            catalog,
+            models: None,
+            models_snapshot: show_models && snapshot_mode,
         };
+        if show_models {
+            app.open_models();
+        }
         if show_results && !snapshot_mode {
             app.open_results();
         }
         app
+    }
+
+    /// Keeps the limit of the context slider in line with the model and the settings, unless the user fixed one.
+    fn follow_model(&mut self, snap: &Snapshot) {
+        let name = config::file_name(&self.cfg.model);
+        let pack = snap.pack.as_ref().filter(|p| p.name == name);
+        let machine = crate::memory::idle_machine(snap);
+        if !snap.memory_ready || (pack.is_none() && snap.pack.is_some()) || (pack.is_some() && machine.is_none() && snap.phase.active()) {
+            return; // still finding out
+        }
+        // the context itself does not change it, nor what other programs use
+        let args = self.cfg.build_args(None).0;
+        let context = self.cfg.option("context").map(|o| o.flag.clone()).unwrap_or_default();
+        let at = args.iter().position(|a| *a == context).map_or(args.len(), |i| i + 1);
+        let others: Vec<&str> = args.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, a)| a.as_str()).collect();
+        let key = format!("{} {} {:?}", others.join(" "), pack.is_some(), machine.map(|m| m.vram_total as u32));
+        if key == self.limit_for {
+            return;
+        }
+        self.limit_for = key;
+        let Some(limit) = crate::recommend::context_limit(&self.cfg, pack, machine.as_ref()) else { return };
+        let option = self.cfg.options.iter_mut().find(|o| o.key == "context" && !o.fixed_limit && o.limit != limit.to_string());
+        if let Some(o) = option {
+            o.limit = limit.to_string();
+            self.save();
+        }
     }
 
     fn t(&self, key: &str) -> &'static str {
@@ -222,6 +343,11 @@ impl BasaltApp {
 
 fn pick(lang: Lang, (es, en): (&'static str, &'static str)) -> String {
     (if lang == Lang::Es { es } else { en }).to_string()
+}
+
+/// A message that is not an error and fits beside the status, so that the rest of the window does not move down.
+fn short_notice(snap: &Snapshot) -> Option<&str> {
+    snap.message.as_ref().filter(|(err, text)| !err && text.chars().count() <= 60 && !text.contains('\n')).map(|m| m.1.as_str())
 }
 
 /// Label of an option: the built-in one in the current language for known options whose JSON label is one of the
@@ -436,10 +562,21 @@ fn debug_log_pointer(ctx: &egui::Context) {
 
 /// Progress bar the size of the main button: fills with orange from left to right. Clickable (cancel).
 fn progress_button(ui: &mut egui::Ui, text: &str, fraction: f32, height: f32) -> egui::Response {
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    let resp = progress_bar(ui, text, fraction, height, false);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// `emptying`: the same with the colours swapped, for what is going away: it starts all orange, and it is not a button.
+fn progress_bar(ui: &mut egui::Ui, text: &str, fraction: f32, height: f32, emptying: bool) -> egui::Response {
+    /// The empty part, over the window.
+    const EMPTY: Color32 = Color32::from_rgb(0x22, 0x2a, 0x31);
+    let sense = if emptying { Sense::hover() } else { Sense::click() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), sense);
     let p = ui.painter();
-    p.rect_filled(rect, 7.0, alpha(RAISED, 150));
+    let orange = if !emptying && resp.hovered() { Color32::from_rgb(0xff, 0x8d, 0x5a) } else { ACCENT };
+    let (done, rest) = if emptying { (EMPTY, orange) } else { (orange, EMPTY) };
+    let (on_done, on_rest) = if emptying { (FG, ON_ACCENT) } else { (ON_ACCENT, FG) };
+    p.rect_filled(rect, 7.0, rest);
     let fill = egui::Rect::from_min_max(
         rect.min,
         egui::pos2(
@@ -448,15 +585,7 @@ fn progress_button(ui: &mut egui::Ui, text: &str, fraction: f32, height: f32) ->
         ),
     );
     if fill.width() > 1.0 {
-        p.rect_filled(
-            fill,
-            7.0,
-            if resp.hovered() {
-                Color32::from_rgb(0xff, 0x8d, 0x5a)
-            } else {
-                ACCENT
-            },
-        );
+        p.rect_filled(fill, 7.0, done);
     }
     p.rect_stroke(
         rect,
@@ -466,18 +595,19 @@ fn progress_button(ui: &mut egui::Ui, text: &str, fraction: f32, height: f32) ->
     );
     // two-colour text: dark over the filled part, light over the empty part
     let galley = |c: Color32| {
-        ui.painter()
-            .layout_no_wrap(text.to_string(), semibold(15.0), c)
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), semibold(15.0), c);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 28.0);
+        ui.painter().layout_job(job)
     };
     let pos = rect.center() - galley(FG).size() / 2.0;
     ui.painter()
         .with_clip_rect(fill)
-        .galley(pos, galley(ON_ACCENT), ON_ACCENT);
+        .galley(pos, galley(on_done), on_done);
     let rest = egui::Rect::from_min_max(egui::pos2(fill.right(), rect.top()), rect.max);
     ui.painter()
         .with_clip_rect(rest)
-        .galley(pos, galley(FG), FG);
-    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .galley(pos, galley(on_rest), on_rest);
+    resp
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -755,7 +885,7 @@ fn question_mark(ui: &egui::Ui, rect: egui::Rect, active: bool) {
 
 /// "?" button that opens an explanation of the setting. Lines starting with "• " are shown as bullets, with the part
 /// before ":" highlighted (the value) and the rest as the explanation.
-fn help_button(ui: &mut egui::Ui, key: &str, title: &str, text: &str) {
+fn help_button(ui: &mut egui::Ui, key: &str, title: &str, text: &str, width: f32) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
     let hover = resp.hovered();
     let id = ui.make_persistent_id(("help", key));
@@ -771,7 +901,7 @@ fn help_button(ui: &mut egui::Ui, key: &str, title: &str, text: &str) {
         &resp,
         egui::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
-            ui.set_width(290.0);
+            ui.set_width(width);
             // left-aligned: the justified popup layout stretches the spaces between words
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 help_body(ui, title, text)
@@ -1089,7 +1219,8 @@ const WIDE: f32 = 700.0;
 const LABEL_GAP: f32 = 12.0;
 
 /// Label, control and side column of one option (see `option_rows`). Returns whether it changed.
-fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption, label_w: f32, locked: bool, limits: &config::Limits) -> bool {
+/// `choices`: the ones of the option that can be used with the current model.
+fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption, choices: &[config::Choice], label_w: f32, locked: bool, limits: &config::Limits) -> bool {
     const SIDE: f32 = 44.0;
     const BOX: f32 = 84.0;
     const ROW_H: f32 = 28.0;
@@ -1174,8 +1305,7 @@ fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption
                         // while nothing is set, Basalt's default shows as chosen
                         let default = o.value.trim().is_empty() && !o.default_hint.is_empty();
                         let chosen = if default { &o.default_hint } else { &o.value };
-                        let current = o
-                            .choices
+                        let current = choices
                             .iter()
                             .find(|c| c.value == *chosen)
                             .map(|c| choice_label(lang, &o.key, c))
@@ -1185,7 +1315,7 @@ fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption
                             .truncate()
                             .width(w)
                             .show_ui(ui, |ui| {
-                                for c in &o.choices {
+                                for c in choices {
                                     let label = choice_label(lang, &o.key, c);
                                     let selected = c.value == o.value || (default && c.value == o.default_hint);
                                     if ui.selectable_label(selected, label).clicked() && !selected {
@@ -1211,7 +1341,7 @@ fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption
                 let mut c = ui.new_child(
                     egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(side_center, Vec2::splat(20.0))),
                 );
-                help_button(&mut c, &o.key, &option_label(lang, o), &help);
+                help_button(&mut c, &o.key, &option_label(lang, o), &help, 290.0);
             }
         });
     changed
@@ -1251,6 +1381,9 @@ impl eframe::App for BasaltApp {
             }
         }
 
+        self.select_downloaded(&snap);
+        self.follow_model(&snap);
+
         #[cfg(windows)]
         {
             super::tray::refresh(&self.ctrl);
@@ -1261,6 +1394,10 @@ impl eframe::App for BasaltApp {
         self.handle_snapshot(ctx);
         if self.results_snapshot {
             self.results_in_main(ctx, &snap);
+            return;
+        }
+        if self.models_snapshot {
+            self.models_in_main(ctx, &snap);
             return;
         }
         self.handle_quit(ctx, &snap);
@@ -1328,8 +1465,9 @@ impl eframe::App for BasaltApp {
                 self.footer(ui, &snap);
             });
 
-        self.windows(ctx);
+        self.windows(ctx, &snap);
         self.results_window(ctx, &snap);
+        self.models_window(ctx, &snap);
         resize_edges(ctx);
 
         let fast = matches!(
@@ -1367,7 +1505,9 @@ impl BasaltApp {
         let Some(path) = self.snapshot.clone() else {
             return;
         };
-        if !self.shot_sent && self.started.elapsed() > Duration::from_millis(2500) {
+        // the list of models comes from the Internet
+        let waiting = self.models_snapshot && self.catalog.state().loading && self.started.elapsed() < Duration::from_secs(30);
+        if !self.shot_sent && !waiting && self.started.elapsed() > Duration::from_millis(2500) {
             self.shot_sent = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
@@ -1431,9 +1571,10 @@ impl BasaltApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose); // waits for the stop to finish
             return;
         }
-        // with Basalt stopped the X always closes the app
+        // with Basalt stopped the X always closes the app, unless it is downloading a model
         let action = if !snap.phase.active() {
-            "leave"
+            let downloading = self.catalog.active().is_some();
+            if downloading && cfg!(windows) && self.cfg.ui.close_action == "tray" { "tray" } else { "leave" }
         } else {
             match self.cfg.ui.close_action.as_str() {
                 "stop" => "stop",
@@ -1704,7 +1845,8 @@ impl BasaltApp {
             .layout_no_wrap(option_label(lang, &o), egui::FontId::proportional(13.0), FG2)
             .size()
             .x;
-        if option_row(ui, lang, &mut o, label_w, false, &Default::default()) {
+        let choices = o.choices.clone();
+        if option_row(ui, lang, &mut o, &choices, label_w, false, &Default::default()) {
             self.cfg.ui.close_action = o.value;
             changed = true;
         }
@@ -1746,8 +1888,9 @@ impl BasaltApp {
         self.line_up(ui, 1);
 
         // limit of each slider (context: 128K…1M; the real ceiling depends on the model and the memory)
+        let max = self.cfg.family().map_or(u64::MAX, |f| f.max_context);
         for o in self.cfg.options.iter_mut().filter(|o| o.widget == "slider") {
-            let limits = o.limit_choices();
+            let limits: Vec<u64> = o.limit_choices().into_iter().filter(|l| o.key != "context" || *l <= max).collect();
             if limits.is_empty() {
                 continue;
             }
@@ -1756,12 +1899,21 @@ impl BasaltApp {
                 &format!("{} {}", t(lang, "menu_limit"), option_label(lang, o).to_lowercase()),
             );
             let current: u64 = o.limit.trim().parse().unwrap_or(*limits.last().unwrap());
+            let auto = o.key == "context" && !o.fixed_limit;
             ui.horizontal_wrapped(|ui| {
+                if o.key == "context" {
+                    let text = if auto { format!("Auto ({})", short_tokens(&o.limit)) } else { "Auto".into() };
+                    if chip(ui, &text, auto).clicked() && !auto {
+                        o.fixed_limit = false;
+                        self.limit_for.clear(); // calculated again
+                        changed = true;
+                    }
+                }
                 for l in limits {
-                    if chip(ui, &short_tokens(&l.to_string()), current == l).clicked()
-                        && current != l
-                    {
+                    let chosen = current == l && !auto;
+                    if chip(ui, &short_tokens(&l.to_string()), chosen).clicked() && !chosen {
                         o.limit = l.to_string();
+                        o.fixed_limit = true;
                         if o.value.trim().parse::<u64>().map_or(false, |v| v > l) {
                             o.value = l.to_string();
                         }
@@ -1793,11 +1945,20 @@ impl BasaltApp {
     }
 
     fn tab_install(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        self.halves(ui, Guide::Left, |app, ui| app.install_paths(ui), |app, ui| app.install_state(ui, snap));
+        let mut models = false;
+        self.halves(ui, Guide::Left, |app, ui| models = app.install_paths(ui), |app, ui| app.install_state(ui, snap));
+        if models {
+            self.open_models();
+        }
     }
 
-    fn install_paths(&mut self, ui: &mut egui::Ui) {
+    /// Returns whether the button to download models was clicked.
+    fn install_paths(&mut self, ui: &mut egui::Ui) -> bool {
         let lang = self.lang;
+        let models = match self.catalog.active() {
+            Some(a) => format!("{} {:.0} %", t(lang, "upd_downloading"), a.fraction() * 100.0),
+            None => t(lang, "models_open").to_string(),
+        };
         if self.edit.is_none() {
             self.edit = Some(EditPaths {
                 basalt_dir: self.cfg.basalt_dir.clone(),
@@ -1809,7 +1970,9 @@ impl BasaltApp {
         let e = self.edit.as_mut().unwrap();
         // returns the bottom of the text box
         let field = |ui: &mut egui::Ui, label: &str, value: &mut String, folder: bool| -> f32 {
-            ui.label(RichText::new(label).size(12.5).color(FG2));
+            if !label.is_empty() {
+                ui.label(RichText::new(label).size(12.5).color(FG2));
+            }
             let row = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
             ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                 if small_button(ui, t(lang, "choose"), true).clicked() {
@@ -1830,7 +1993,13 @@ impl BasaltApp {
         };
         section(ui, t(lang, "basalt_title"));
         field(ui, t(lang, "basalt_dir"), &mut e.basalt_dir, true);
-        field(ui, t(lang, "model"), &mut e.model, false);
+        let clicked = ui
+            .horizontal(|ui| {
+                ui.label(RichText::new(t(lang, "model")).size(12.5).color(FG2));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| small_button(ui, &models, true).clicked()).inner
+            })
+            .inner;
+        field(ui, "", &mut e.model, false);
         ui.label(RichText::new(t(lang, "dll_dirs")).size(12.5).color(FG2));
         ui.add(
             egui::TextEdit::multiline(&mut e.dll_dirs)
@@ -1839,6 +2008,7 @@ impl BasaltApp {
         );
         let bottom = field(ui, t(lang, "log_dir"), &mut e.log_dir, true);
         self.marks.push(bottom + 2.0); // the outline of the box is drawn outside its rectangle
+        clicked
     }
 
     /// What was found in those folders, the language and, ending at the same height as the paths, saving them.
@@ -1908,7 +2078,6 @@ impl BasaltApp {
                 self.cfg.executable.clear();
             }
             self.cfg.basalt_dir = e.basalt_dir.trim().to_string();
-            self.cfg.model = e.model.trim().to_string();
             self.cfg.env_path_prepend = e
                 .dll_dirs
                 .lines()
@@ -1917,8 +2086,14 @@ impl BasaltApp {
                 .map(String::from)
                 .collect();
             self.cfg.log_dir = e.log_dir.trim().to_string();
-            self.save();
-            self.ctrl.send(Cmd::Probe);
+            let path = e.model.trim();
+            if path != self.cfg.model {
+                let pack = crate::memory::read_pack(std::path::Path::new(path));
+                self.switch_model(path, pack.as_ref(), snap);
+            } else {
+                self.save();
+                self.ctrl.send(Cmd::Probe);
+            }
         }
     }
 
@@ -2112,6 +2287,8 @@ impl BasaltApp {
                 status_dot(ui, snap.phase, time);
                 let word = match snap.phase {
                     Phase::Starting => match snap.health.percent {
+                        // everything is read; preparing the GPU takes some seconds more
+                        Some(p) if p >= 99.0 => self.t("almost").into(),
                         Some(p) => format!("{} {p:.0} %", self.t("starting")),
                         None => format!("{}…", self.t("starting")),
                     },
@@ -2133,8 +2310,26 @@ impl BasaltApp {
                         FG
                     },
                 ));
+                // what it is doing now, on the same line: the card does not grow and everything keeps fitting in the window
+                let doing = match (&snap.test, snap.phase) {
+                    (Some((_, label)), _) if !label.is_empty() => Some(label),
+                    // (while it loads, the button says it)
+                    (_, Phase::Error) => snap.log_line.as_ref(),
+                    _ => None,
+                };
+                let doing = doing.map(|l| launcher::plain_log(l));
+                let notice = short_notice(snap).map(String::from);
+                let mono = notice.is_none();
+                if let Some(line) = notice.or(doing) {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let text = RichText::new(&line).size(if mono { 11.0 } else { 12.0 }).color(if mono { FG3 } else { FG2 });
+                        let text = if mono { text.monospace() } else { text };
+                        ui.add(egui::Label::new(text).truncate()).on_hover_text(line);
+                    });
+                }
             });
             ui.add_space(4.0);
+            self.model_selector(ui, snap);
             let base = self.cfg.base_url();
             let up = matches!(snap.phase, Phase::Running | Phase::Idle | Phase::Starting);
             ui.add_enabled_ui(true, |ui| {
@@ -2144,26 +2339,91 @@ impl BasaltApp {
                 self.copy_row(ui, self.t("address"), format!("{base}/"));
                 self.copy_row(ui, self.t("api"), format!("{base}/v1"));
             });
-            if let Some((_, label)) = snap.test.as_ref().filter(|x| !x.1.is_empty()) {
-                ui.add_space(2.0);
-                ui.add(
-                    egui::Label::new(RichText::new(label).monospace().size(11.5).color(FG3))
-                        .truncate(),
-                );
-            } else if let (true, Some(line)) = (
-                matches!(snap.phase, Phase::Starting | Phase::Error),
-                &snap.log_line,
-            ) {
-                ui.add_space(2.0);
-                ui.add(
-                    egui::Label::new(RichText::new(line).monospace().size(11.5).color(FG3))
-                        .truncate(),
-                );
-            }
         });
     }
 
+    /// The models on the disk, to choose the one Basalt will load.
+    fn model_selector(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let lang = self.lang;
+        if self.installed.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(2)) {
+            let mut files = crate::catalog::installed(&self.cfg.models_dir());
+            let current = PathBuf::from(self.cfg.model.trim());
+            if !self.cfg.model.trim().is_empty() && !files.contains(&current) {
+                files.insert(0, current); // it may be in another folder
+            }
+            self.installed = Some((Instant::now(), files));
+        }
+        let files = self.installed.as_ref().map(|x| x.1.clone()).unwrap_or_default();
+        let name = |path: &str| config::file_name(path).trim_end_matches(".basalt").to_string();
+        let mut chosen = None;
+        let mut download = false;
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(70.0, 26.0), Sense::hover());
+            let font = egui::FontId::proportional(12.5);
+            ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, t(lang, "model_short"), font, FG2);
+            let locked = snap.phase.active() && !matches!(snap.phase, Phase::Running | Phase::Idle);
+            let current = name(&self.cfg.model);
+            let shown = if current.is_empty() { t(lang, "pick_model").to_string() } else { current.clone() };
+            let combo = ui.add_enabled_ui(!locked, |ui| {
+                egui::ComboBox::from_id_salt("model").selected_text(&shown).truncate().width(ui.available_width()).show_ui(ui, |ui| {
+                    for path in &files {
+                        let path = path.to_string_lossy().to_string();
+                        let is_current = path == self.cfg.model.trim();
+                        if ui.selectable_label(is_current, name(&path)).clicked() && !is_current {
+                            chosen = Some(path);
+                        }
+                    }
+                    ui.separator();
+                    download = ui.selectable_label(false, t(lang, "models_open")).clicked();
+                })
+            });
+            let tip = if locked { format!("{shown}\n{}", t(lang, "models_use_wait")) } else { shown.clone() };
+            combo.response.on_hover_text(tip);
+        });
+        if let Some(path) = chosen {
+            if snap.phase.active() {
+                self.switching = Some(path); // asks first
+            } else {
+                let pack = crate::memory::read_pack(std::path::Path::new(&path));
+                self.change_model(&path, pack.as_ref(), snap);
+            }
+        }
+        if download {
+            self.open_models();
+        }
+    }
+
     fn main_button(&mut self, ui: &mut egui::Ui, snap: &Snapshot, height: f32) {
+        // loading: the same bar as the test, filled with what Basalt reports
+        let id = egui::Id::new("loading-bar");
+        if snap.phase == Phase::Starting && !self.quitting {
+            let f = snap.health.percent.unwrap_or(0.0) as f32 / 100.0;
+            let shown = ui.ctx().animate_value_with_time(id, f, 0.5);
+            let line = snap.log_line.as_deref();
+            let step = line.and_then(|l| launcher::loading_step(l, snap.health.percent, self.lang));
+            // the whole line of the log and what a click does
+            let tip = match line.filter(|_| step.is_some()) {
+                Some(l) => format!("{}\n{}", launcher::plain_log(l), self.t("test_stop")),
+                None => self.t("test_stop").to_string(),
+            };
+            let text = step.unwrap_or_else(|| format!("{}…", self.t("starting")));
+            let resp = progress_button(ui, &text, shown, height).on_hover_text(tip);
+            if resp.clicked() {
+                self.ctrl.send(Cmd::Stop);
+            }
+            return;
+        }
+        ui.ctx().animate_value_with_time(id, 0.0, 0.0); // the next load starts empty
+        // stopping: the bar of the load the other way round, as the memory is given back
+        let id = egui::Id::new("unloading-bar");
+        if snap.phase == Phase::Stopping {
+            let ram = crate::controller::ram_gib().map_or(0.0, |r| r.1);
+            let (f, key) = snap.stopping.map_or((0.0, "unloading"), |s| (s.fraction(ram), s.step(ram)));
+            let shown = ui.ctx().animate_value_with_time(id, f as f32, 0.3);
+            progress_bar(ui, self.t(key), shown, height, true);
+            return;
+        }
+        ui.ctx().animate_value_with_time(id, 0.0, 0.0);
         if snap.phase == Phase::Testing {
             let f = snap.test.as_ref().map_or(0.0, |x| x.0);
             // the status and % are already in the card above: the bar only says what clicking it does
@@ -2175,17 +2435,20 @@ impl BasaltApp {
         }
         let (text, primary, enabled) = match snap.phase {
             Phase::Stopped | Phase::Error => (self.t("start"), true, !snap.probing),
-            Phase::Starting => (self.t("stop"), false, true),
-            Phase::Running | Phase::Idle => (self.t("stop"), false, true),
+            Phase::Starting | Phase::Running | Phase::Idle => (self.t("stop"), false, true),
             Phase::Stopping | Phase::Testing => (self.t("stopping_btn"), false, false),
         };
         if tall_button(ui, text, primary, enabled && !self.quitting, height).clicked() {
+            if primary && self.cfg.model.trim().is_empty() {
+                self.open_models(); // there is nothing to start: choose or download one
+                return;
+            }
             self.ctrl.send(if primary { Cmd::Start } else { Cmd::Stop });
         }
     }
 
     fn messages(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        if let Some((err, text)) = &snap.message {
+        if let Some((err, text)) = snap.message.as_ref().filter(|_| short_notice(snap).is_none()) {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(text)
@@ -2193,9 +2456,11 @@ impl BasaltApp {
                     .color(if *err { ERROR } else { FG2 }),
             );
         }
-        if !snap.phase.active() && !snap.problems.is_empty() && !snap.probing {
+        // that there is no model is already said above, where it is chosen
+        let problems: Vec<&String> = snap.problems.iter().filter(|p| *p != self.t("pf_no_model")).collect();
+        if !snap.phase.active() && !problems.is_empty() && !snap.probing {
             ui.add_space(6.0);
-            for p in &snap.problems {
+            for p in problems {
                 ui.label(RichText::new(format!("• {p}")).size(12.5).color(ACCENT));
             }
         }
@@ -2492,7 +2757,10 @@ impl BasaltApp {
             } else {
                 (!o.note.is_empty()).then(|| (o.note.clone(), FG3))
             };
-            changed |= option_row(ui, lang, &mut self.cfg.options[*i], label_w, locked, &limits);
+            let choices = self.cfg.choices_for(o);
+            // nothing to choose with this model
+            let locked = locked || self.cfg.family().is_some_and(|f| f.ignores(&o.key));
+            changed |= option_row(ui, lang, &mut self.cfg.options[*i], &choices, label_w, locked, &limits);
             // notices under the control, aligned with it
             if let Some((text, col)) = note {
                 ui.horizontal(|ui| {
@@ -2655,7 +2923,36 @@ impl BasaltApp {
         }
     }
 
-    fn windows(&mut self, ctx: &egui::Context) {
+    fn windows(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        // another model was chosen with Basalt running
+        if let Some(path) = self.switching.clone() {
+            let name = config::file_name(&path).trim_end_matches(".basalt").to_string();
+            let mut answer = None;
+            let modal = egui::Modal::new(egui::Id::new("switch-model")).frame(card(false).inner_margin(20.0)).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label(RichText::new(self.t("switch_title")).font(semibold(16.0)).color(FG));
+                ui.add_space(6.0);
+                let text = self.t("switch_text").replace("{}", &name);
+                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(FG2)).wrap());
+                ui.add_space(12.0);
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.columns(2, |c| {
+                    if big_button(&mut c[0], self.t("cancel"), false, true).clicked() {
+                        answer = Some(false);
+                    }
+                    if big_button(&mut c[1], self.t("models_switch"), true, true).clicked() {
+                        answer = Some(true);
+                    }
+                });
+            });
+            if answer.is_some() || modal.should_close() {
+                self.switching = None;
+            }
+            if answer == Some(true) {
+                let pack = crate::memory::read_pack(std::path::Path::new(&path));
+                self.change_model(&path, pack.as_ref(), snap);
+            }
+        }
         // tray notice (shown once)
         if self.show_notice {
             egui::Window::new("Magma")
@@ -2716,7 +3013,8 @@ mod tests {
             let (option, saves) = (&mut self.option, &mut self.saves);
             let _ = self.ctx.run(input, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    *saves += option_row(ui, Lang::En, option, 60.0, false, &limits) as u32;
+                    let choices = option.choices.clone();
+                    *saves += option_row(ui, Lang::En, option, &choices, 60.0, false, &limits) as u32;
                 });
             });
         }

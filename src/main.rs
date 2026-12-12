@@ -3,10 +3,12 @@
 
 mod api;
 mod autotest;
+mod catalog;
 mod cli;
 mod config;
 mod controller;
 mod download;
+mod family;
 mod i18n;
 mod launcher;
 mod memory;

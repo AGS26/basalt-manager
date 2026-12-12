@@ -48,8 +48,11 @@ pub fn detect() -> Hw {
 pub fn estimate(cfg: &Config, hw: &Hw) -> BTreeMap<String, String> {
     let vram = hw.vram_mib.unwrap_or(0);
     let small = vram == 0 || vram <= 12 * 1024;
+    let kv = if small { "nvfp4" } else { "int8" };
+    // the models without those formats have one of 8 bits
+    let kv = if cfg.accepts("kv", kv) { kv } else { "fp8" };
     let mut want: Vec<(&str, String)> = vec![
-        ("kv", if small { "nvfp4" } else { "int8" }.into()),
+        ("kv", kv.into()),
         ("drafter", if small { "mtp" } else { "dflash2" }.into()),
         ("vision", "dynamic".into()),
     ];
@@ -59,11 +62,12 @@ pub fn estimate(cfg: &Config, hw: &Hw) -> BTreeMap<String, String> {
         17_001..=25_000 => 524_288,
         _ => 1_048_576,
     };
+    let ctx_target = cfg.family().map_or(ctx_target, |f| ctx_target.min(f.max_context));
     want.push(("context", ctx_target.to_string()));
 
     let mut out = BTreeMap::new();
     for (key, value) in want {
-        let Some(opt) = cfg.option(key) else { continue };
+        let Some(opt) = cfg.option(key).filter(|_| cfg.accepts(key, &value)) else { continue };
         if key == "context" {
             // the largest slider value that does not exceed the target (nor the limit)
             let stops = opt.slider_stops();
@@ -92,7 +96,7 @@ pub fn memory_options(cfg: &Config, values: &BTreeMap<String, String>, pack: Opt
         .filter(|k| cfg.option(k).is_some())
         .map(|k| (k.to_string(), String::new()))
         .collect();
-    if cfg.option("ple_io").is_some() {
+    if cfg.option("ple_io").is_some() && cfg.accepts("ple_io", "direct") {
         out.insert("ple_io".into(), "direct".into());
     }
     let (Some(pack), Some(machine)) = (pack, machine) else { return out };
@@ -106,7 +110,8 @@ pub fn memory_options(cfg: &Config, values: &BTreeMap<String, String>, pack: Opt
         memory::estimate(pack, &c.build_args(None).0, machine, cfg.memory.get(&pack.name))
     };
     // only a context that does not fit in the VRAM is worth keeping partly in RAM
-    if estimate(&out).context_fits.is_some() && out.contains_key("kv_resident") {
+    let can_stream = out.contains_key("kv_resident") && cfg.accepts("kv_resident", "x");
+    if can_stream && estimate(&out).context_fits.is_some() {
         out.insert("kv_resident".into(), KV_IN_VRAM.to_string());
     }
     // the table in RAM only if every expert still fits, with room to spare
@@ -120,6 +125,37 @@ pub fn memory_options(cfg: &Config, values: &BTreeMap<String, String>, pack: Opt
     }
     out
 }
+
+/// The largest value of the slider that fits, if the context that is set does not: Basalt would not start with it.
+pub fn context_that_fits(cfg: &Config, pack: &Pack, machine: &Machine) -> Option<String> {
+    let tokens = memory::estimate(pack, &cfg.build_args(None).0, machine, cfg.memory.get(&pack.name)).context_fits?;
+    let fits = cfg.option("context")?.slider_stops().into_iter().filter(|s| *s <= tokens).max()?;
+    Some(fits.to_string())
+}
+
+/// Highest context worth offering: the largest value of the slider that the model admits and, with the other settings,
+/// fits in the VRAM of the computer when nothing else uses it.
+pub fn context_limit(cfg: &Config, pack: Option<&Pack>, machine: Option<&Machine>) -> Option<u64> {
+    /// Error of the estimate: one that is this close counts as fitting.
+    const CLOSE: f64 = 1.1;
+    let option = cfg.option("context")?;
+    let max = cfg.family().map_or(u64::MAX, |f| f.max_context);
+    let stops: Vec<u64> = option.all_stops().into_iter().filter(|s| *s <= max).collect();
+    let fits = |tokens: u64| {
+        let Some((pack, machine)) = pack.zip(machine) else { return true };
+        let free = Machine { vram_free: machine.vram_free.max(machine.vram_total - VRAM_OTHERS), ..*machine };
+        let mut c = cfg.clone();
+        c.options.iter_mut().filter(|o| o.key == "context").for_each(|o| o.value = tokens.to_string());
+        let u = memory::estimate(pack, &c.build_args(None).0, &free, cfg.memory.get(&pack.name));
+        u.context_fits.is_none_or(|n| n as f64 * CLOSE >= tokens as f64)
+    };
+    // a slider needs some room, even if what fits is less
+    let floor = stops.get(1).or(stops.first()).copied()?;
+    Some(stops.into_iter().filter(|s| *s <= floor || fits(*s)).max().unwrap_or(floor))
+}
+
+/// GiB of VRAM the system usually has taken.
+const VRAM_OTHERS: f64 = 0.3;
 
 /// Tokens of the conversation kept in VRAM when all of it does not fit.
 const KV_IN_VRAM: u64 = 32_768;
@@ -181,6 +217,56 @@ mod tests {
         assert!(!args.iter().any(|a| a.is_empty() || a == "auto" || a == "all"), "{args:?}");
         // nothing known about the model or the machine
         assert_eq!(memory_options(&c, &values("131072"), None, None)["kv_resident"], "");
+    }
+
+    /// Auto never proposes what the model refuses.
+    #[test]
+    fn only_what_the_model_accepts() {
+        let small = Hw { vram_mib: Some(8151), ..Default::default() };
+        let mut c = cfg();
+        c.use_model("Gemma-4-26B-A4B-it-NVFP4-F8.basalt");
+        let r = estimate(&c, &small);
+        assert_eq!((r["kv"].as_str(), r.get("drafter"), r["vision"].as_str()), ("fp8", None, "dynamic"));
+        let memory = memory_options(&c, &r, None, None);
+        assert!(!memory.contains_key("ple_io") && memory["kv_resident"].is_empty());
+        let big = Hw { vram_mib: Some(32_607), ..Default::default() };
+        assert_eq!(estimate(&c, &big)["context"], "262144");
+        c.use_model("ERNIE-5.5-Flash-Preview-MXFP4.basalt");
+        assert!(!estimate(&c, &small).contains_key("vision"));
+    }
+
+    #[test]
+    fn the_limit_follows_the_model() {
+        use crate::memory::tests::{machine, qwen4};
+        let mut c = cfg();
+        c.model = "Qwen4-35B-A3B-NVFP4.basalt".into();
+        let set = |c: &mut Config, key: &str, v: &str| c.options.iter_mut().find(|o| o.key == key).unwrap().value = v.into();
+        set(&mut c, "drafter", "mtp");
+        let (pack, here) = (qwen4(), machine(19.0));
+        let limit = |c: &Config| context_limit(c, Some(&pack), Some(&here));
+        set(&mut c, "kv", "fp16");
+        let fp16 = limit(&c).unwrap();
+        set(&mut c, "kv", "nvfp4");
+        assert!(fp16 < limit(&c).unwrap(), "a smaller cache allows a longer context");
+        // part of it in RAM: whatever the model admits
+        set(&mut c, "kv_resident", "32768");
+        assert_eq!(limit(&c), Some(1_048_576));
+        // nothing known about the computer or the file: what the model admits
+        c.use_model("Gemma-4-26B-A4B-it-NVFP4-F8.basalt");
+        assert_eq!(context_limit(&c, None, None), Some(262_144));
+        c.use_model("unknown.basalt");
+        assert_eq!(context_limit(&c, None, None), Some(1_048_576));
+    }
+
+    #[test]
+    fn a_context_that_fits() {
+        use crate::memory::tests::{machine, qwen4};
+        let mut c = cfg();
+        c.model = "Qwen4-35B-A3B-NVFP4.basalt".into();
+        c.options.iter_mut().find(|o| o.key == "context").unwrap().value = "524288".into();
+        assert_eq!(context_that_fits(&c, &qwen4(), &machine(19.0)).as_deref(), Some("131072"));
+        c.options.iter_mut().find(|o| o.key == "context").unwrap().value = "131072".into();
+        assert_eq!(context_that_fits(&c, &qwen4(), &machine(19.0)), None);
     }
 
     #[test]

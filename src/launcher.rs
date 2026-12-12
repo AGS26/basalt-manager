@@ -102,11 +102,72 @@ fn owned_top(pid: u32, cfg: &Config, procs: &[platform::ProcInfo]) -> Option<u32
         .find_map(|d| platform::top_owned_ancestor(pid, d, procs))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StopStage {
+    /// Generating a reply: Basalt does not unload until it ends.
+    Busy,
+    Unloading,
+    Closing,
+}
+
+impl StopStage {
+    /// Its text for the console.
+    pub fn key(self) -> &'static str {
+        match self {
+            StopStage::Busy => "busy_wait",
+            StopStage::Unloading => "unloading",
+            StopStage::Closing => "closing",
+        }
+    }
+}
+
+/// A stop under way, to show how far it is. Basalt does not say it, but the memory does: the RAM is given back steadily
+/// (measured: 16 GiB in 3 s) and the VRAM, at the end of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Stopping {
+    pub stage: StopStage,
+    /// Free RAM when it began and the one there was without Basalt, in GiB.
+    pub ram_from: f64,
+    pub ram_to: Option<f64>,
+}
+
+impl Stopping {
+    /// Part of the bar for unloading; the rest is closing the processes.
+    const UNLOAD: f64 = 0.9;
+
+    fn freed(&self, ram_free: f64) -> f64 {
+        let all = self.ram_to.map_or(0.0, |to| to - self.ram_from);
+        if all < 0.5 { 0.0 } else { ((ram_free - self.ram_from) / all).clamp(0.0, 1.0) }
+    }
+
+    /// From 0 to 1.
+    pub fn fraction(&self, ram_free: f64) -> f64 {
+        match self.stage {
+            StopStage::Busy => 0.0,
+            StopStage::Unloading => self.freed(ram_free) * Self::UNLOAD,
+            StopStage::Closing => 0.97,
+        }
+    }
+
+    /// Its text, in a few words.
+    pub fn step(&self, ram_free: f64) -> &'static str {
+        match self.stage {
+            StopStage::Busy => "unload_busy",
+            StopStage::Unloading if self.ram_to.is_none() => "unloading",
+            StopStage::Unloading if self.freed(ram_free) < 0.7 => "unload_ram",
+            StopStage::Unloading => "unload_vram",
+            StopStage::Closing => "unload_close",
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct StopReport {
     pub foreign: bool,
     pub was_running: bool,
     pub unloaded: bool,
+    /// It was still loading: there was nothing to unload, nor a profile to save.
+    pub loading: bool,
     pub killed: usize,
     pub still_listening: bool,
 }
@@ -116,8 +177,7 @@ pub struct StopReport {
 pub fn stop(
     cfg: &Config,
     known_pid: Option<u32>,
-    lang: Lang,
-    progress: &dyn Fn(&str),
+    progress: &dyn Fn(StopStage),
 ) -> StopReport {
     let mut r = StopReport::default();
     let port = cfg.port();
@@ -138,17 +198,23 @@ pub fn stop(
     r.was_running = true;
 
     if listener.is_some() {
-        progress(t(lang, "unloading"));
+        progress(StopStage::Unloading);
         let model = api::health(cfg).model;
         let start = Instant::now();
         loop {
+            // while it loads, Basalt does not unload until it ends; nothing has been used yet, so it is just closed
+            let h = api::health(cfg);
+            if h.reachable && (h.loading == Some(true) || h.starting) {
+                r.loading = true;
+                break;
+            }
             match api::unload(cfg, model.as_deref()) {
                 Unload::Done => {
                     r.unloaded = true;
                     break;
                 }
                 Unload::Busy if start.elapsed() < Duration::from_secs(120) => {
-                    progress(t(lang, "busy_wait"));
+                    progress(StopStage::Busy);
                     std::thread::sleep(Duration::from_secs(3));
                 }
                 _ => break,
@@ -164,15 +230,23 @@ pub fn stop(
         }
     }
 
-    progress(t(lang, "closing"));
+    if !r.loading {
+        progress(StopStage::Closing);
+    }
     let procs = platform::processes();
     let mut ids = platform::tree(top, &procs);
     ids.reverse(); // children first
-    for id in ids {
-        if platform::kill(id) {
+    for id in &ids {
+        if platform::kill(*id) {
             r.killed += 1;
         }
     }
+    // closed with the model in memory, the system takes some time to take it back
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(15) && platform::processes().iter().any(|p| ids.contains(&p.pid)) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    progress(StopStage::Closing);
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(5) && platform::listener_pid(port).is_some() {
         std::thread::sleep(Duration::from_millis(250));
@@ -191,7 +265,7 @@ pub fn stop_summary(r: &StopReport, lang: Lang) -> (bool, String) {
     if r.still_listening {
         return (true, t(lang, "still_listening").to_string());
     }
-    if !r.unloaded {
+    if !r.unloaded && !r.loading {
         return (
             true,
             format!("{}. {}", t(lang, "stopped_ok"), t(lang, "no_unload")),
@@ -237,15 +311,138 @@ pub fn last_line(path: &Path) -> Option<String> {
     Some(out)
 }
 
+/// A line of Basalt's log without its prefix or the spaces that line up its columns.
+pub fn plain_log(line: &str) -> String {
+    line.trim_start().trim_start_matches("[server]").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What the lines Basalt writes while it loads mean, by how they start (seen in 0.7.3; they come from its server, so they
+/// are the same for every model): a text of i18n, or "" for what comes before the load and says nothing.
+const LOADING: &[(&str, &str)] = &[
+    ("[magma]", ""),
+    ("legend ", ""),
+    ("ready ", ""),
+    ("engine log:", ""),
+    ("planning weight allocation", "load_plan"),
+    ("auto ram-experts", "load_experts"),
+    ("ram floor", "load_ram_free"),
+    ("loading model weights", "load_weights"),
+    // each line is written when its step ends, and the next one is what takes the time: first the part of the GPU, then
+    // the part of the RAM (its own log says so)
+    ("placed cuda", "load_ram"),
+    ("placed ram", "load_weights"),
+    ("loaded ", "load_done"),
+    ("weights loaded", "load_done"),
+    ("kv ", "load_kv"),
+    ("slots ", "load_slots"),
+    ("video off", "load_video"),
+    ("warning: this CPU has no AVX-512", "load_avx2"),
+    ("warning: the whole complement does not fit", "load_ssd"),
+    ("warning: model ", "load_ssd"),
+];
+
+/// Steps before the weights: once there is a percentage they are over, though no other line says so yet.
+const BEFORE_WEIGHTS: &[&str] = &["load_settings", "load_avx2", "load_plan", "load_experts", "load_ram_free", "load_ssd"];
+
+/// Characters that fit in the button.
+const STEP_MAX: usize = 40;
+
+/// What Basalt is doing while it loads, in a few words, from the last line of its log. A line that is not known is shown
+/// as it is, cut where its details start. `percent`: how much of the weights it has read.
+pub fn loading_step(line: &str, percent: Option<f64>, lang: Lang) -> Option<String> {
+    let text = plain_log(line);
+    let key = LOADING.iter().find(|(start, _)| text.starts_with(start)).map(|(_, key)| *key).or_else(|| {
+        // "qwen4 ctx=131072 kv=int8 …": the settings of the model
+        if text.contains(" ctx=") && text.contains(" kv=") {
+            Some("load_settings")
+        } else {
+            text.contains("experts on SSD").then_some("load_ssd")
+        }
+    });
+    let reading = percent.is_some_and(|p| p > 0.0 && p < 99.0);
+    match key {
+        Some("") => None,
+        Some(key) if reading && BEFORE_WEIGHTS.contains(&key) => Some(t(lang, "load_gpu").to_string()),
+        Some(key) => Some(t(lang, key).to_string()),
+        None => cut_details(&text),
+    }
+}
+
+/// "warning: compiling kernels (the first start only…)" -> "Compiling kernels"
+fn cut_details(text: &str) -> Option<String> {
+    let mut cut = text.strip_prefix("warning: ").unwrap_or(text);
+    for mark in [" [", " (", " · ", ": ", "; ", ", "] {
+        if cut.chars().count() > STEP_MAX {
+            cut = cut.split(mark).next().unwrap_or(cut);
+        }
+    }
+    let mut chars = cut.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The lines of real starts (Qwen4 and Gemma 4 on 0.7.3), and one nobody has seen.
     #[test]
-    fn last_line_strips_escapes() {
-        let p = std::env::temp_dir().join("magma-test.log");
-        std::fs::write(&p, "a\n\u{1b}[32m[server] placed ram 9.3GiB\u{1b}[0m\n\n").unwrap();
-        assert_eq!(last_line(&p).unwrap(), "[server] placed ram 9.3GiB");
-        let _ = std::fs::remove_file(p);
+    fn steps_of_the_load() {
+        for (line, want) in [
+            ("", None),
+            ("[magma] 2026-12-12 19:49:19  C:\\basalt.exe serve --max-context 1", None),
+            ("[server] legend   pp=prompt read  tg=generation  c=cached", None),
+            ("[server] ready    http://127.0.0.1:8090/v1  openai+anthropic", None),
+            ("[server] engine log: C:\\x\\engine.log", None),
+            ("[server] qwen4  ctx=131072 kv=int8 drafter=mtp ple-io=direct spec=8", Some("Reading the settings")),
+            ("[server] Gemma 4  ctx=131072 kv=fp8 checkpoint-pool=1024MiB", Some("Reading the settings")),
+            ("[server] planning weight allocation", Some("Planning weight allocation")),
+            ("[server] auto     ram-experts=12.0GB pool-affinity=auto pool=5", Some("Sharing out the experts")),
+            ("[server] ram      floor 5.1 GiB (0.7 file cache) of 17.1 GiB free", Some("Checking the free RAM")),
+            ("[server] warning: the whole complement does not fit in RAM (FileExpertSource: …)", Some("Some experts stay on the SSD")),
+            ("[server] warning: 172 experts on SSD (0.3 GiB) · free 0.3 GiB RAM, or a smaller quant", Some("Some experts stay on the SSD")),
+            ("[server] placed   cuda0 5.9GiB 3.7s", Some("Loading weights into the RAM")),
+            ("[server] placed   ram 12.3GiB 11.1s", Some("Loading model weights")),
+            ("[server] loading model weights [=======>      ]  18.0/18.2 GiB  1547 MB/s", Some("Loading model weights")),
+            ("[server] loaded   18.2GiB 19.1s  cuda0=5.9GiB ram=12.3GiB", Some("Weights loaded")),
+            ("[server] kv       0.3/1.8GiB cuda0 elastic slots=1 ceiling=131072", Some("Preparing the KV cache")),
+            ("[server] weights  loaded, ctx=131072 images=on", Some("Weights loaded")),
+            ("[server] warning: compiling kernels for this card (the first start only, about a minute)", Some("Compiling kernels for this card")),
+        ] {
+            assert_eq!(loading_step(line, None, Lang::En).as_deref(), want, "{line}");
+        }
+        // with the weights on their way, the last line still talks about the step before
+        let now = |line: &str, percent: f64| loading_step(line, Some(percent), Lang::Es).unwrap();
+        assert_eq!(now("[server] warning: the whole complement does not fit in RAM", 20.0), "Cargando pesos en la GPU");
+        assert_eq!(now("[server] placed   cuda0 5.9GiB 3.7s", 60.0), "Cargando pesos en la RAM");
+        assert_eq!(now("[server] warning: 172 experts on SSD (0.3 GiB)", 99.0), "Algunos expertos se quedan en el SSD");
+        // every step has its text, short enough for the button, in both languages
+        for key in LOADING.iter().map(|x| x.1).chain(BEFORE_WEIGHTS.iter().copied()).chain(["load_gpu"]).filter(|k| !k.is_empty()) {
+            for lang in [Lang::Es, Lang::En] {
+                assert!((5..=STEP_MAX).contains(&t(lang, key).chars().count()), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn summary_of_a_stop() {
+        let r = |unloaded, loading| StopReport { was_running: true, unloaded, loading, ..Default::default() };
+        assert!(!stop_summary(&r(true, false), Lang::En).0);
+        assert!(!stop_summary(&r(false, true), Lang::En).0, "stopped while loading: nothing was lost");
+        assert!(stop_summary(&r(false, false), Lang::En).0);
+    }
+
+    #[test]
+    fn progress_of_a_stop() {
+        let stop = |stage, to| Stopping { stage, ram_from: 4.0, ram_to: to };
+        let s = stop(StopStage::Unloading, Some(20.0));
+        assert_eq!((s.fraction(4.0), s.fraction(3.0)), (0.0, 0.0));
+        assert!((s.fraction(12.0) - 0.45).abs() < 0.01 && s.fraction(30.0) < 1.0);
+        assert_eq!((s.step(8.0), s.step(18.0)), ("unload_ram", "unload_vram"));
+        // waiting for a reply to finish, nothing is freed yet
+        assert_eq!((stop(StopStage::Busy, Some(20.0)).fraction(9.0), stop(StopStage::Busy, None).step(9.0)), (0.0, "unload_busy"));
+        // with the model already unloaded, or without knowing what was free before, only the last step counts
+        assert_eq!(stop(StopStage::Unloading, Some(3.0)).fraction(4.0), 0.0);
+        assert_eq!(stop(StopStage::Unloading, None).fraction(9.0), 0.0);
+        assert!(stop(StopStage::Closing, None).fraction(4.0) > 0.9);
     }
 }

@@ -213,7 +213,11 @@ fn fetch(r: &Release, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<(),
     download::fetch(
         &Job { url: &r.url, dest: &new, size: r.size, sha256: &r.sha256 },
         cancel,
-        progress,
+        &|step| {
+            if let download::Step::Downloading(done) = step {
+                progress(done)
+            }
+        },
     )?;
     // it must run on this machine and be the version it claims before it replaces anything
     let mut cmd = Command::new(&new);
