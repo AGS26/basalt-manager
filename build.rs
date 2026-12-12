@@ -6,6 +6,7 @@ fn main() {
         res.set_icon("assets/basalt.ico");
         res.set("FileDescription", "Basalt Manager");
         res.set("ProductName", "Basalt Manager");
+        res.set("LegalCopyright", "Copyright (c) 2026 Alejandro Gil Segura, MIT license");
         if let Err(e) = res.compile() {
             println!("cargo:warning=could not embed the icon: {e}");
         }

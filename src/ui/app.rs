@@ -7,6 +7,7 @@ use crate::config::{self, Config};
 use crate::controller::{Cmd, Controller, Phase, Snapshot};
 use crate::i18n::{t, Lang};
 use crate::platform;
+use crate::updater::{self, Updater};
 use eframe::egui::{self, Align, Color32, CursorIcon, Layout, RichText, Sense, Stroke, Vec2};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -27,6 +28,7 @@ struct EditPaths {
 
 pub struct BasaltApp {
     ctrl: Controller,
+    upd: Updater,
     cfg_path: PathBuf,
     cfg: Config,
     lang: Lang,
@@ -96,6 +98,15 @@ impl BasaltApp {
             std::sync::Arc::new(move || ctx.request_repaint()),
         );
 
+        let ctx = cc.egui_ctx.clone();
+        let upd = Updater::new(std::sync::Arc::new(move || ctx.request_repaint()));
+        if snapshot.is_some() {
+            #[cfg(debug_assertions)]
+            updater::demo(&upd);
+        } else if updater::SUPPORTED && cfg.ui.check_updates {
+            upd.check();
+        }
+
         #[cfg(windows)]
         if snapshot.is_none() {
             if let Some(h) = hwnd {
@@ -105,6 +116,7 @@ impl BasaltApp {
 
         BasaltApp {
             ctrl,
+            upd,
             cfg_path,
             cfg,
             lang,
@@ -453,6 +465,58 @@ fn window_button(ui: &mut egui::Ui, kind: WinButton) -> egui::Response {
         }
     }
     resp
+}
+
+/// Update indicator, left of the window buttons: an arrow (a new version can be downloaded), a thin progress line in the
+/// same place and, once downloaded, a word that restarts into the new version. Returns whether it was clicked.
+fn update_indicator(ui: &mut egui::Ui, lang: Lang, state: &updater::State, can_restart: bool) -> bool {
+    use updater::State;
+    let hover_fill = |ui: &egui::Ui, resp: &egui::Response| {
+        if resp.hovered() {
+            ui.painter().rect_filled(resp.rect, 0.0, alpha(RAISED, 170));
+        }
+    };
+    match state {
+        State::Available(r, error) => {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 30.0), Sense::click());
+            hover_fill(ui, &resp);
+            let (c, s) = (rect.center(), Stroke::new(1.6f32, ACCENT));
+            let p = ui.painter();
+            p.line_segment([c + Vec2::new(0.0, -6.0), c + Vec2::new(0.0, 2.5)], s);
+            p.line_segment([c + Vec2::new(-3.8, -1.2), c + Vec2::new(0.0, 2.6)], s);
+            p.line_segment([c + Vec2::new(3.8, -1.2), c + Vec2::new(0.0, 2.6)], s);
+            p.line_segment([c + Vec2::new(-5.5, 6.0), c + Vec2::new(5.5, 6.0)], s);
+            let mut tip = format!("{} {}. {}", t(lang, "upd_available"), r.version, t(lang, "upd_click_download"));
+            if let Some(e) = error {
+                tip = format!("{}: {e}\n{tip}", t(lang, "upd_failed"));
+            }
+            resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip).clicked()
+        }
+        State::Downloading(r, f) => {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 30.0), Sense::hover());
+            let line = egui::Rect::from_center_size(rect.center(), Vec2::new(30.0, 2.0));
+            ui.painter().rect_filled(line, 1.0, RAISED);
+            let done = egui::Rect::from_min_size(line.min, Vec2::new(line.width() * f.clamp(0.0, 1.0), line.height()));
+            ui.painter().rect_filled(done, 1.0, ACCENT);
+            resp.on_hover_text(format!("{} {}: {:.0} %", t(lang, "upd_downloading"), r.version, f * 100.0));
+            false
+        }
+        State::Ready(r) => {
+            let text = t(lang, "upd_restart_short");
+            let col = if can_restart { ACCENT } else { FG3 };
+            let galley = ui.painter().layout_no_wrap(text.to_string(), semibold(12.5), col);
+            let size = Vec2::new(galley.size().x + 20.0, 30.0);
+            let (rect, resp) = ui.allocate_exact_size(size, if can_restart { Sense::click() } else { Sense::hover() });
+            if can_restart {
+                hover_fill(ui, &resp);
+            }
+            ui.painter().galley(rect.center() - galley.size() / 2.0, galley, col);
+            let tip = if can_restart { "upd_restart_hint" } else { "upd_wait" };
+            let resp = resp.on_hover_text(format!("{} {}. {}", t(lang, "upd_ready"), r.version, t(lang, tip)));
+            can_restart && resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+        }
+        _ => false,
+    }
 }
 
 /// Resize edges (the window has no Windows frame): resize cursor near the edge and, on press, the system's native
@@ -925,7 +989,8 @@ impl eframe::App for BasaltApp {
         let fast = matches!(
             snap.phase,
             Phase::Starting | Phase::Stopping | Phase::Testing
-        ) || self.copied.is_some();
+        ) || self.copied.is_some()
+            || matches!(self.upd.state(), updater::State::Downloading(..));
         ctx.request_repaint_after(if fast {
             Duration::from_millis(50)
         } else {
@@ -1039,6 +1104,28 @@ impl BasaltApp {
         }
     }
 
+    /// Not in the middle of a start, a stop or a test: those belong to this process. A running Basalt does not, so it
+    /// goes on serving while the app restarts.
+    fn can_restart(&self, snap: &Snapshot) -> bool {
+        !self.quitting && !matches!(snap.phase, Phase::Starting | Phase::Stopping | Phase::Testing)
+    }
+
+    /// Next step of an update: download it or, once downloaded, restart into it.
+    fn advance_update(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        match self.upd.state() {
+            updater::State::Available(..) => self.upd.download(),
+            updater::State::Ready(_) if self.can_restart(snap) => {
+                if self.upd.install().is_ok() {
+                    self.allow_close = true;
+                    #[cfg(windows)]
+                    super::tray::remove();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Header = title bar: drag to move the window, double click to maximize, and it holds the window buttons
     /// at the top right (the window has no Windows frame).
     fn header(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
@@ -1067,6 +1154,11 @@ impl BasaltApp {
         }
         if window_button(&mut b, WinButton::Minimize).clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        let left = egui::Rect::from_min_max(rect.min, egui::pos2(buttons.left(), buttons.bottom()));
+        let mut u = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(Layout::right_to_left(Align::Min)));
+        if update_indicator(&mut u, self.lang, &self.upd.state(), self.can_restart(snap)) {
+            self.advance_update(&ctx, snap);
         }
 
         let content = egui::Rect::from_min_max(rect.min + Vec2::new(0.0, 8.0), egui::pos2(buttons.left(), rect.bottom()));
@@ -1148,7 +1240,7 @@ impl BasaltApp {
                         match tab {
                             SettingsTab::Advanced => self.tab_advanced(ui),
                             SettingsTab::Install => self.tab_install(ui, snap),
-                            SettingsTab::About => self.tab_about(ui),
+                            SettingsTab::About => self.tab_about(ui, snap),
                         }
                     });
                 });
@@ -1372,7 +1464,7 @@ impl BasaltApp {
         }
     }
 
-    fn tab_about(&mut self, ui: &mut egui::Ui) {
+    fn tab_about(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let lang = self.lang;
         ui.horizontal(|ui| {
             if let Some(icon) = &self.icon {
@@ -1385,8 +1477,17 @@ impl BasaltApp {
             );
         });
         ui.add_space(4.0);
-        ui.label(RichText::new(t(lang, "about_text")).size(12.5).color(FG2));
-        ui.hyperlink("https://basalt.jgulfo.com");
+        ui.label(RichText::new(t(lang, "about_app")).size(12.5).color(FG2));
+        ui.hyperlink("https://github.com/AGS26");
+        if updater::SUPPORTED {
+            ui.add_space(10.0);
+            section(ui, t(lang, "sec_updates"));
+            self.updates(ui, snap);
+        }
+        ui.add_space(10.0);
+        section(ui, "Basalt");
+        ui.label(RichText::new(t(lang, "about_basalt")).size(12.5).color(FG2));
+        ui.hyperlink("https://basaltllm.com");
         ui.add_space(10.0);
         section(ui, t(lang, "sec_files"));
         ui.horizontal_wrapped(|ui| {
@@ -1411,6 +1512,71 @@ impl BasaltApp {
             )
             .truncate(),
         );
+    }
+
+    /// Updates of the app: state, the next step and the check at startup.
+    fn updates(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        use updater::State;
+        let lang = self.lang;
+        let state = self.upd.state();
+        let can_restart = self.can_restart(snap);
+        let line = |ui: &mut egui::Ui, text: String, col: Color32| {
+            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(col)).wrap());
+        };
+        let mut advance = false;
+        match &state {
+            State::Idle => {}
+            State::Checking => line(ui, t(lang, "checking").into(), FG2),
+            State::UpToDate => line(ui, t(lang, "upd_latest").into(), FG2),
+            State::CheckFailed(e) => line(ui, format!("{}: {e}", t(lang, "upd_check_failed")), ERROR),
+            State::Available(r, error) => {
+                line(ui, format!("{} {}", t(lang, "upd_available"), r.version), ACCENT);
+                if let Some(e) = error {
+                    line(ui, format!("{}: {e}", t(lang, "upd_failed")), ERROR);
+                }
+            }
+            State::Downloading(r, f) => {
+                line(ui, format!("{} {}: {:.0} %", t(lang, "upd_downloading"), r.version, f * 100.0), FG2)
+            }
+            State::Ready(r) => {
+                line(ui, format!("{} {}", t(lang, "upd_ready"), r.version), ACCENT);
+                if !can_restart {
+                    line(ui, t(lang, "upd_wait").into(), FG3);
+                }
+            }
+        }
+        ui.horizontal_wrapped(|ui| match &state {
+            State::Available(r, _) => {
+                advance = small_button(ui, t(lang, "upd_download"), true).clicked();
+                if small_button(ui, t(lang, "upd_notes"), true).clicked() {
+                    platform::open(&r.page);
+                }
+            }
+            State::Downloading(..) => {
+                if small_button(ui, t(lang, "cancel"), true).clicked() {
+                    self.upd.cancel();
+                }
+            }
+            State::Ready(r) => {
+                advance = small_button(ui, t(lang, "upd_restart"), can_restart).clicked();
+                if small_button(ui, t(lang, "upd_notes"), true).clicked() {
+                    platform::open(&r.page);
+                }
+            }
+            _ => {
+                if small_button(ui, t(lang, "upd_check"), state != State::Checking).clicked() {
+                    self.upd.check();
+                }
+            }
+        });
+        let label = RichText::new(t(lang, "upd_at_start")).size(13.0).color(FG);
+        if ui.checkbox(&mut self.cfg.ui.check_updates, label).changed() {
+            self.save();
+        }
+        if advance {
+            let ctx = ui.ctx().clone();
+            self.advance_update(&ctx, snap);
+        }
     }
 
     fn copy_row(&mut self, ui: &mut egui::Ui, label: &str, value: String) {

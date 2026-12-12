@@ -6,12 +6,14 @@ mod autotest;
 mod cli;
 mod config;
 mod controller;
+mod download;
 mod i18n;
 mod launcher;
 mod platform;
 mod probe;
 mod recommend;
 mod ui;
+mod updater;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,6 +21,7 @@ fn main() {
         platform::attach_console();
         std::process::exit(cli::run(&args));
     }
+    updater::wait_for_old(&args);
     // --snapshot FILE.png: saves a screenshot of the window and exits (to review the look)
     let snapshot = args
         .iter()
@@ -36,5 +39,8 @@ fn main() {
     } else {
         None
     };
+    if snapshot.is_none() {
+        updater::clean_up();
+    }
     ui::run(snapshot);
 }

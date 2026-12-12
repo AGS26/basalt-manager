@@ -6,6 +6,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE: &str = "basalt-manager.json";
+/// An empty file with this name next to the executable turns on portable mode (the release zip brings it). It is not the
+/// JSON itself so that unzipping a new version over an old one never overwrites the settings.
+pub const PORTABLE_MARKER: &str = "portable.txt";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -180,6 +183,8 @@ pub struct UiPrefs {
     /// What the X does while Basalt runs: "tray" (minimize to the tray), "stop" (quit and stop Basalt) or
     /// "leave" (quit without stopping Basalt, to free the app's memory).
     pub close_action: String,
+    /// Look for a new version of the app at startup (asks GitHub; nothing is downloaded until the user clicks).
+    pub check_updates: bool,
 }
 
 impl Default for UiPrefs {
@@ -191,6 +196,7 @@ impl Default for UiPrefs {
             settings_open: true,
             show_status: false,
             close_action: "tray".into(),
+            check_updates: true,
         }
     }
 }
@@ -486,12 +492,12 @@ pub fn flag_name(arg: &str) -> &str {
     arg.split('=').next().unwrap_or(arg)
 }
 
-/// Where the JSON lives: next to the executable (portable mode) or in the user's config folder.
+/// Where the JSON lives: next to the executable (portable mode: the JSON or the marker is there) or in the user's config folder.
 pub fn config_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let p = dir.join(CONFIG_FILE);
-            if p.is_file() {
+            if p.is_file() || dir.join(PORTABLE_MARKER).is_file() {
                 return p;
             }
         }
@@ -600,5 +606,6 @@ mod tests {
         .unwrap();
         assert_eq!(c.port(), 9000);
         assert_eq!(c.serve_args, vec!["serve"]);
+        assert!(c.ui.check_updates, "on for settings saved by older versions");
     }
 }

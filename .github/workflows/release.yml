@@ -1,0 +1,44 @@
+# Pushing a tag vX.Y.Z builds the Windows release and leaves it as a DRAFT on GitHub. Installed apps only see it once
+# the draft is published by hand.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The tag must match the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$TAG" = "v$version" ] || { echo "::error::tag $TAG, but Cargo.toml says $version"; exit 1; }
+
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+
+      # the .exe is what the updater downloads (src/updater.rs looks for *-windows-x64.exe); the .zip is the portable
+      # version: portable.txt makes the app keep its settings next to the executable
+      - name: Package
+        run: |
+          name="basalt-manager-$TAG-windows-x64"
+          mkdir -p "dist/$name"
+          cp target/release/Basalt.exe "dist/$name.exe"
+          cp target/release/Basalt.exe README.md LICENSE THIRD_PARTY_NOTICES.md "dist/$name/"
+          echo "Portable mode: Basalt Manager keeps its settings in this folder. Delete this file to keep them in %APPDATA%." > "dist/$name/portable.txt"
+          cd dist && 7z a "$name.zip" "$name"
+
+      - name: Draft release
+        run: gh release create "$TAG" dist/*.exe dist/*.zip --draft --verify-tag --generate-notes --title "Basalt Manager ${TAG#v}"

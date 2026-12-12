@@ -1,13 +1,13 @@
 # Basalt Manager
 
-An unofficial, lightweight desktop manager for the [Basalt](https://basalt.jgulfo.com) local inference server.
+An unofficial, lightweight desktop manager for the [Basalt](https://basaltllm.com) local inference server.
 Start and stop Basalt, see whether it is up and where, pick the launch settings, and let it measure the best ones for
 your machine — without a terminal.
 
 Basalt's own web console (served by Basalt while it runs) stays the place for deep monitoring; Basalt Manager handles
 the process around it: launching, stopping, configuration and status at a glance.
 
-> Status: v0.1, Windows 10/11 x64. Linux (Fedora, Arch-based) is planned: the core is portable and
+> Status: v0.2, Windows 10/11 x64. Linux (Fedora, Arch-based) is planned: the core is portable and
 > `cargo check --target x86_64-unknown-linux-gnu` passes, but the tray and single-instance parts are still stubs there.
 
 ## Features
@@ -26,8 +26,11 @@ the process around it: launching, stopping, configuration and status at a glance
   Basalt running (Settings → Advanced).
 - **Settings view** (gear): visible settings, context limit (128K…1M), close behaviour, installation paths, language,
   about. Tabs and card stay in place; only the card's content scrolls.
+- **Updates itself**: looks for a new version at startup (can be turned off in Settings → About). An arrow next to the
+  window buttons downloads it, a thin line shows the progress and "Update" restarts the app into it. Basalt keeps running
+  meanwhile.
 - **Command line** in the same executable: `Basalt.exe start | stop | status | args | test`.
-- Dark, frameless window in the style of basalt.jgulfo.com, with Windows 11 acrylic and rounded corners.
+- Dark, frameless window in the style of Basalt's website, with Windows 11 acrylic and rounded corners.
 - English and Spanish UI: automatic (Spanish systems get Spanish, everything else English) or chosen in
   Settings → Installation, applied at once.
 
@@ -50,13 +53,15 @@ The app hard-codes nothing about Basalt beyond its most stable surface:
 
 1. Install a [Basalt release](https://github.com/jesdga95/basalt/releases) and a `.basalt` model pack, following
    Basalt's instructions (CUDA 13 runtime, Python environment).
-2. Build Basalt Manager (below) or take a release build, and put `Basalt.exe` wherever you like.
+2. Download the portable zip of the [latest release](https://github.com/AGS26/basalt-manager/releases/latest) and unzip it
+   wherever you like (a folder you can write to, so that it can update itself), or build it (below). The executable is not
+   signed, so Windows SmartScreen may warn the first time: "More info" → "Run anyway".
 3. Run it, open Settings (gear) → **Installation**, and set the Basalt folder, the model file and, if the CUDA runtime is
    not on your `PATH`, the folder that holds its DLLs. Save.
 4. Press **Auto** (or run **Test**) and **Start Basalt**.
 
-The configuration is saved as `basalt-manager.json` next to the executable if that file exists there (portable mode),
-otherwise in the user configuration folder (`%APPDATA%\basalt-manager\`). See
+The configuration is saved as `basalt-manager.json` next to the executable if that file or `portable.txt` exists there
+(portable mode; the zip includes `portable.txt`), otherwise in the user configuration folder (`%APPDATA%\basalt-manager\`). See
 [`basalt-manager.example.json`](basalt-manager.example.json) for a complete example.
 
 ### Main configuration keys
@@ -72,7 +77,7 @@ otherwise in the user configuration folder (`%APPDATA%\basalt-manager\`). See
 | `status_fields` | Data shown from `/v1/status`: `label`, dotted `path`, optional `total_path`, `format` |
 | `autotest` | What the test combines (`vary`) and the tie margin (`tie_percent`) |
 | `auto` | The current recommendation (written by the app) |
-| `ui` | `language` (`auto`/`es`/`en`), `backdrop` (`acrylic`/`mica`/`none`), `close_action` (`tray`/`stop`/`leave`), … |
+| `ui` | `language` (`auto`/`es`/`en`), `backdrop` (`acrylic`/`mica`/`none`), `close_action` (`tray`/`stop`/`leave`), `check_updates`, … |
 
 ## Command line
 
@@ -88,6 +93,13 @@ Basalt.exe --settings [tab]    opens the window on Settings (advanced | install 
 
 Diagnostics: set the environment variable `BASALT_MANAGER_DEBUG` to log every mouse click the window receives to
 `%TEMP%\basalt-manager-debug.log`.
+
+## Updates and network use
+
+The app talks to the local Basalt server and, to look for updates, to GitHub: it reads the latest release of this
+repository at startup (unless turned off) and downloads nothing until you click. The new executable is accepted only if
+its SHA-256 matches the one GitHub publishes and it starts; then it takes the place of the old one, which is deleted on
+the next start.
 
 ## Building
 
@@ -108,6 +120,8 @@ src/
   cli.rs          start | stop | status | args | test
   config.rs       basalt-manager.json: paths, options as data, status fields
   probe.rs        version, accepted flags (--help), pre-start check, newer installs
+  download.rs     HTTPS downloads: resumable, verified with SHA-256
+  updater.rs      updates of the app from its GitHub releases
   api.rs          tolerant HTTP client (/health, /v1/models, /v1/status, unload, chat speed)
   launcher.rs     build the command line, start, stop safely, logs
   controller.rs   background thread: polling, start/stop/test commands, state snapshot
@@ -119,7 +133,13 @@ src/
 tests/fixtures/   real Basalt help output and /v1/status samples used by the unit tests
 ```
 
+### Publishing a release
+
+Set the version in `Cargo.toml`, commit, and push a tag with the same version (`v0.2.0`). The
+[release workflow](.github/workflows/release.yml) tests, builds and uploads the executable and the portable zip to a draft
+release; the apps already installed see it once the draft is published.
+
 ## License
 
-MIT — see [LICENSE](LICENSE). Basalt's name and honeycomb icon belong to the Basalt project (MIT, © 2026 Jesús Gulfo);
+MIT, © 2026 [Alejandro Gil Segura](https://github.com/AGS26) — see [LICENSE](LICENSE). Basalt's name and honeycomb icon belong to the Basalt project (MIT, © 2026 Jesús Gulfo);
 see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This project is not affiliated with Basalt.

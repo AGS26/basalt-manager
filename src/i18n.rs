@@ -256,10 +256,37 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         ),
         "sec_files" => s!("Ficheros", "Files"),
         "install_locked" => s!("Para Basalt para cambiar la instalación.", "Stop Basalt to change the installation."),
-        "about_text" => s!(
-            "Herramienta no oficial para gestionar el servidor Basalt.\nBasalt, su nombre e icono: © 2026 Jesús Gulfo, licencia MIT.",
-            "Unofficial tool to manage the Basalt server.\nBasalt, its name and icon: © 2026 Jesús Gulfo, MIT license."
+        "about_app" => s!(
+            "© 2026 Alejandro Gil Segura, licencia MIT.",
+            "© 2026 Alejandro Gil Segura, MIT license."
         ),
+        "about_basalt" => s!(
+            "Esta app es una herramienta no oficial para gestionar el servidor Basalt y no está afiliada al proyecto.\nBasalt, su nombre e icono: © 2026 Jesús Gulfo, licencia MIT.",
+            "This app is an unofficial tool to manage the Basalt server, not affiliated with the project.\nBasalt, its name and icon: © 2026 Jesús Gulfo, MIT license."
+        ),
+        // updates of the app
+        "sec_updates" => s!("Actualizaciones", "Updates"),
+        "upd_check" => s!("Buscar actualizaciones", "Check for updates"),
+        "upd_at_start" => s!("Buscar actualizaciones al iniciar", "Check for updates at startup"),
+        "upd_latest" => s!("Tienes la última versión.", "You have the latest version."),
+        "upd_check_failed" => s!("No se pudo comprobar", "Could not check"),
+        "upd_available" => s!("Nueva versión:", "New version:"),
+        "upd_click_download" => s!("Pulsa para descargarla", "Click to download it"),
+        "upd_downloading" => s!("Descargando", "Downloading"),
+        "upd_failed" => s!("No se pudo actualizar", "Could not update"),
+        "upd_ready" => s!("Descargada la versión", "Downloaded version"),
+        "upd_restart_short" => s!("Actualizar", "Update"),
+        "upd_restart" => s!("Actualizar y reiniciar", "Update and restart"),
+        "upd_restart_hint" => s!(
+            "Pulsa para reiniciar la app con ella; si Basalt está en marcha, sigue en marcha",
+            "Click to restart the app with it; Basalt keeps running if it is running"
+        ),
+        "upd_wait" => s!(
+            "Se puede instalar cuando Basalt termine de arrancar, de parar o el test",
+            "It can be installed once Basalt finishes starting, stopping or testing"
+        ),
+        "upd_download" => s!("Descargar", "Download"),
+        "upd_notes" => s!("Ver novedades", "Release notes"),
         _ => "?",
     }
 }

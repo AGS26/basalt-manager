@@ -44,7 +44,7 @@ pub fn basalt_command(cfg: &Config, exe: &Path) -> Command {
 }
 
 /// Runs it and returns stdout+stderr, with a timeout.
-fn run_capture(mut cmd: Command, timeout: Duration) -> Option<String> {
+pub fn run_capture(mut cmd: Command, timeout: Duration) -> Option<String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
