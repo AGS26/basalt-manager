@@ -144,12 +144,12 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
             The next request loads it again, which can take half a minute or more. Useful if you leave Basalt open and use the computer for other things.",
         ("close_action", true) => "Qué hace la X de la ventana mientras Basalt está en marcha. Con Basalt parado, siempre cierra la app.\n\
             \n\
-            • Minimizar a la bandeja: la app sigue junto al reloj; clic en el panal para volver. Basalt sigue en marcha.\n\
+            • Minimizar a la bandeja: la app sigue junto al reloj; clic en su icono para volver. Basalt sigue en marcha.\n\
             • Salir y detener Basalt: descarga el modelo, guarda el perfil de expertos, para Basalt y cierra la app.\n\
             • Salir sin detener Basalt: cierra la app y deja Basalt sirviendo, para liberar la memoria de la app. Para pararlo, vuelve a abrirla.",
         ("close_action", false) => "What the window's X does while Basalt runs. With Basalt stopped, it always closes the app.\n\
             \n\
-            • Minimize to the tray: the app stays by the clock; click the honeycomb to come back. Basalt keeps running.\n\
+            • Minimize to the tray: the app stays by the clock; click its icon to come back. Basalt keeps running.\n\
             • Quit and stop Basalt: unloads the model, saves the expert profile, stops Basalt and quits the app.\n\
             • Quit, leave Basalt on: quits the app and leaves Basalt serving, to free the app's memory. To stop it, open the app again.",
         ("gpu", true) => "Tarjetas que se usan, con los números de nvidia-smi: 0, 0,1 o all. La primera es la principal. Con dos o más hay que elegir también el modo.",
@@ -288,16 +288,16 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "tested_with" => s!("Probado con", "Tested with"),
         "newer_found" => s!("Hay otra versión de Basalt", "Another Basalt version found"),
         // tray
-        "tray_open" => s!("Abrir Basalt", "Open Basalt"),
+        "tray_open" => s!("Abrir Magma", "Open Magma"),
         "tray_copy_api" => s!("Copiar URL de la API", "Copy API URL"),
         "tray_quit_stop" => s!("Cerrar y apagar Basalt", "Quit and stop Basalt"),
         "tray_quit" => s!("Cerrar", "Quit"),
         "tray_notice" => s!(
-            "Basalt sigue en marcha. La app queda en la bandeja del sistema (el panal junto al reloj): clic para volver, clic derecho para pararlo y cerrar.",
-            "Basalt keeps running. The app stays in the system tray (the honeycomb by the clock): click to come back, right-click to stop it and quit."
+            "Basalt sigue en marcha. Magma queda en la bandeja del sistema, junto al reloj: clic para volver, clic derecho para pararlo y cerrar.",
+            "Basalt keeps running. Magma stays in the system tray, by the clock: click to come back, right-click to stop it and quit."
         ),
         // pre-start check and messages
-        "pf_no_dir" => s!("No hay carpeta de Basalt configurada (menú ⋯ → Basalt…)", "No Basalt folder set (menu ⋯ → Basalt…)"),
+        "pf_no_dir" => s!("No hay carpeta de Basalt configurada (Ajustes → Instalación)", "No Basalt folder set (Settings → Installation)"),
         "pf_dir_missing" => s!("No existe la carpeta de Basalt", "Basalt folder not found"),
         "pf_no_exe" => s!("No encuentro bin/basalt dentro de la carpeta de Basalt", "bin/basalt not found in the Basalt folder"),
         "pf_exe_fails" => s!("El ejecutable de Basalt no responde a --version (¿faltan DLL de CUDA en el PATH?)", "Basalt does not answer --version (CUDA DLLs missing from PATH?)"),
@@ -325,12 +325,32 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "test_nothing" => s!("No hay nada que probar (revisa \"autotest.vary\" en el JSON)", "Nothing to test (check \"autotest.vary\" in the JSON)"),
         "test_cancelled" => s!("Test cancelado", "Test cancelled"),
         "test_all_failed" => s!("Ninguna combinación funcionó", "No combination worked"),
-        "test_done" => s!("Test terminado. Mejor combinación", "Test finished. Best combination"),
-        "test_apply" => s!("Pulsa Auto para aplicarla.", "Press Auto to apply it."),
         "test_hint" => s!(
-            "Arranca Basalt con varias combinaciones de drafter y caché KV, mide la velocidad de cada una y guarda la mejor como recomendación de Auto (la primera se repite al final, porque se mide con la caché del sistema aún fría). Tarda unos 4–5 min. Basalt tiene que estar parado.",
-            "Starts Basalt with several drafter and KV cache combinations, measures each one's speed and saves the best as Auto's recommendation (the first is repeated at the end, since it runs with a cold system cache). Takes about 4–5 min. Basalt must be stopped."
+            "Arranca Basalt con varias combinaciones de drafter y caché KV, mide la velocidad de cada una y guarda la mejor como recomendación de Auto (la primera se repite, porque se mide con la caché del sistema aún fría). Si te sobra RAM, prueba también la tabla n-gram en ella. Las demás opciones de memoria no se miden: Auto las calcula. Tarda unos 4–5 min. Basalt tiene que estar parado.",
+            "Starts Basalt with several drafter and KV cache combinations, measures each one's speed and saves the best as Auto's recommendation (the first is repeated, since it runs with a cold system cache). With RAM to spare, it also tries the n-gram table there. The other memory options are not measured: Auto calculates them. Takes about 4–5 min. Basalt must be stopped."
         ),
+        // window with the results
+        "results_title" => s!("Resultados del test", "Test results"),
+        "results_context" => s!("contexto", "context"),
+        "results_mean" => s!("media", "mean"),
+        "results_code" => s!("código", "code"),
+        "results_prose" => s!("texto", "prose"),
+        "results_load" => s!("carga", "load"),
+        "results_units" => s!(
+            "Tokens por segundo al generar código y texto: cuanto más larga la barra, más rápido. Carga: segundos hasta tener el modelo listo.",
+            "Tokens per second writing code and prose: the longer the bar, the faster. Load: seconds until the model is ready."
+        ),
+        "results_failed" => s!("falló", "failed"),
+        "results_best" => s!("Recomendada", "Recommended"),
+        "results_fastest" => s!("Es la más rápida.", "It is the fastest."),
+        "results_tie" => s!(
+            "Hay otra algo más rápida, pero por menos del {} %, que es el margen de error del test; en ese caso se prefiere la de más precisión y el drafter de serie.",
+            "Another one is slightly faster, but by less than {} %, the test's margin of error; then the more precise one and the default drafter are preferred."
+        ),
+        "results_changes" => s!("Cambios en tus ajustes", "Changes to your settings"),
+        "results_no_changes" => s!("Ninguno: ya tienes los valores recomendados.", "None: you already have the recommended values."),
+        "results_close" => s!("Cerrar sin aplicar", "Close without applying"),
+        "results_apply" => s!("Aplicar recomendados", "Apply recommended"),
         "test_needs_stop" => s!("Para Basalt antes de lanzar el test", "Stop Basalt before running the test"),
         "auto_hint_hw" => s!("Recomendación estimada por hardware", "Recommendation estimated from hardware"),
         "auto_hint_test" => s!("Recomendación medida por el test", "Recommendation measured by the test"),
@@ -357,8 +377,8 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "© 2026 Alejandro Gil Segura, MIT license."
         ),
         "about_basalt" => s!(
-            "Esta app es una herramienta no oficial para gestionar el servidor Basalt y no está afiliada al proyecto.\nBasalt, su nombre e icono: © 2026 Jesús Gulfo, licencia MIT.",
-            "This app is an unofficial tool to manage the Basalt server, not affiliated with the project.\nBasalt, its name and icon: © 2026 Jesús Gulfo, MIT license."
+            "Magma es una herramienta no oficial para gestionar el servidor Basalt y no está afiliada al proyecto.\nBasalt, su nombre e icono: © 2026 Jesús Gulfo, licencia MIT.",
+            "Magma is an unofficial tool to manage the Basalt server, not affiliated with the project.\nBasalt, its name and icon: © 2026 Jesús Gulfo, MIT license."
         ),
         // groups of options and extra arguments
         "group_memory" => s!("Memoria y expertos", "Memory and experts"),
@@ -408,11 +428,25 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Fijo: lo que Basalt ocupa siempre. Expertos: las partes del modelo que se reparten entre la GPU (lo más rápido), la RAM y el SSD (lo más lento). Conversación: con el contexto lleno; en la GPU, mientras no se llena, ese sitio lo usan los expertos.",
             "Fixed: what Basalt always takes. Experts: the parts of the model shared out among the GPU (fastest), the RAM and the SSD (slowest). Conversation: with the context full; on the GPU, until it fills up, the experts use that room."
         ),
-        "mem_ctx" => s!("El contexto elegido no cabe entero en la VRAM: caben unos {}K tokens.", "The chosen context does not fit in the VRAM: about {}K tokens do."),
-        "mem_missing" => s!("El modelo no cabe en la VRAM: faltan unos {} GB.", "The model does not fit in the VRAM: it needs about {} GB more."),
-        "mem_kv_unknown" => s!(
-            "De este modelo aún no se sabe cuánto ocupa la conversación; se sabrá tras el primer inicio.",
-            "How much the conversation takes on this model is not known yet; it will be after the first start."
+        "mem_ctx" => s!("En la VRAM solo caben unos {}K tokens", "Only about {}K tokens fit in the VRAM"),
+        "mem_ctx_help" => s!(
+            "El contexto elegido no cabe entero en la GPU: al llegar a esa cantidad, Basalt no podrá seguir. Reduce el contexto, usa una caché KV más pequeña (nvfp4) o baja «KV en VRAM» a 32K para guardar el resto en la RAM, que es más lento.",
+            "The chosen context does not fit in the GPU: at that size Basalt cannot go on. Reduce the context, use a smaller KV cache (nvfp4), or lower \"KV in VRAM\" to 32K to keep the rest in RAM, which is slower."
+        ),
+        "mem_missing" => s!("El modelo no cabe en la VRAM: faltan {} GB", "The model does not fit in the VRAM: {} GB short"),
+        "mem_missing_help" => s!(
+            "La parte del modelo que tiene que estar siempre en la GPU ya es mayor que la memoria libre. Cierra programas que usen la GPU, baja la reserva de VRAM o elige un modelo más pequeño.",
+            "The part of the model that must always be in the GPU is already bigger than the free memory. Close programs that use the GPU, lower the VRAM reserve or choose a smaller model."
+        ),
+        "mem_kv_needless" => s!("La conversación cabe entera en la VRAM", "The whole conversation fits in the VRAM"),
+        "mem_kv_needless_help" => s!(
+            "Ahora parte de ella va a la RAM y eso la hace más lenta: en las pruebas, entre un 20 y un 35 %. Pon «KV en VRAM» en «todo» (doble clic en la barra) o pulsa Auto.",
+            "Part of it now goes to RAM, which is slower: 20 to 35 % in our measurements. Set \"KV in VRAM\" to \"all\" (double-click the bar) or press Auto."
+        ),
+        "mem_kv_unknown" => s!("Falta saber cuánto ocupa la conversación", "Size of the conversation not known yet"),
+        "mem_kv_unknown_help" => s!(
+            "Basalt no documenta cuánto ocupa la conversación en este modelo. La app lo sabrá tras el primer inicio y ajustará las barras.",
+            "Basalt does not document how much the conversation takes on this model. The app will know after the first start and will adjust the bars."
         ),
         // updates of the app
         "sec_updates" => s!("Actualizaciones", "Updates"),

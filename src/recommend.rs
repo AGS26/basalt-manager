@@ -2,6 +2,7 @@
 //! replaces it with measured values. It only proposes values that exist in the JSON options.
 
 use crate::config::Config;
+use crate::memory::{self, Machine, Pack};
 use std::collections::BTreeMap;
 use std::process::Command;
 
@@ -82,6 +83,47 @@ pub fn estimate(cfg: &Config, hw: &Hw) -> BTreeMap<String, String> {
     out
 }
 
+/// Memory options to go with `values` (context, KV format…), calculated rather than measured; "" = Basalt's default.
+/// Measured on an 8 GB card with 32 GB of RAM: streaming a conversation that fits costs 20-35 % of the speed, the
+/// n-gram table in RAM 80 % if it pushes experts to the SSD, and the VRAM reserve makes no difference.
+pub fn memory_options(cfg: &Config, values: &BTreeMap<String, String>, pack: Option<&Pack>, machine: Option<&Machine>) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = ["kv_resident", "vram_reserve", "ram_reserve", "resident_budget"]
+        .iter()
+        .filter(|k| cfg.option(k).is_some())
+        .map(|k| (k.to_string(), String::new()))
+        .collect();
+    if cfg.option("ple_io").is_some() {
+        out.insert("ple_io".into(), "direct".into());
+    }
+    let (Some(pack), Some(machine)) = (pack, machine) else { return out };
+    let estimate = |changes: &BTreeMap<String, String>| {
+        let mut c = cfg.clone();
+        for o in c.options.iter_mut() {
+            if let Some(v) = changes.get(&o.key).or_else(|| values.get(&o.key)) {
+                o.value = v.clone();
+            }
+        }
+        memory::estimate(pack, &c.build_args(None).0, machine, cfg.memory.get(&pack.name))
+    };
+    // only a context that does not fit in the VRAM is worth keeping partly in RAM
+    if estimate(&out).context_fits.is_some() && out.contains_key("kv_resident") {
+        out.insert("kv_resident".into(), KV_IN_VRAM.to_string());
+    }
+    // the table in RAM only if every expert still fits, with room to spare
+    if pack.table > 0.0 && out.contains_key("ple_io") {
+        let mut with_table = out.clone();
+        with_table.insert("ple_io".into(), "ram".into());
+        let u = estimate(&with_table);
+        if u.experts_ssd <= 0.0 && !u.tight && u.ram.free() > 6.0 {
+            out = with_table;
+        }
+    }
+    out
+}
+
+/// Tokens of the conversation kept in VRAM when all of it does not fit.
+const KV_IN_VRAM: u64 = 32_768;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +152,35 @@ mod tests {
         assert_eq!(r["drafter"], "mtp");
         assert_eq!(r["context"], "131072");
         assert_eq!(r["vision"], "dynamic");
+    }
+
+    #[test]
+    fn memory_options_follow_the_machine() {
+        use crate::memory::tests::{machine, qwen4};
+        let values = |context: &str| -> BTreeMap<String, String> {
+            [("context", context), ("kv", "int8"), ("drafter", "mtp")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let mut c = cfg();
+        c.options.iter_mut().find(|o| o.key == "kv_resident").unwrap().value = "20480".into();
+        // what the user had is replaced: the conversation fits, so all of it goes to the VRAM
+        let r = memory_options(&c, &values("131072"), Some(&qwen4()), Some(&machine(19.0)));
+        assert_eq!((r["kv_resident"].as_str(), r["ple_io"].as_str(), r["vram_reserve"].as_str()), ("", "direct", ""));
+        let r = memory_options(&c, &values("524288"), Some(&qwen4()), Some(&machine(19.0)));
+        assert_eq!(r["kv_resident"], "32768");
+        // plenty of RAM
+        let pc = Machine { ram_total: 128.0, ram_free: 100.0, ..machine(19.0) };
+        assert_eq!(memory_options(&c, &values("131072"), Some(&qwen4()), Some(&pc))["ple_io"], "ram");
+        // applied, they leave a command line without empty or made-up values
+        let mut applied = c.clone();
+        for o in applied.options.iter_mut() {
+            if let Some(v) = memory_options(&c, &values("524288"), Some(&qwen4()), Some(&machine(19.0))).get(&o.key) {
+                o.value = v.clone();
+            }
+        }
+        let args = applied.build_args(None).0;
+        assert!(!args.iter().any(|a| a.is_empty() || a == "auto" || a == "all"), "{args:?}");
+        // nothing known about the model or the machine
+        assert_eq!(memory_options(&c, &values("131072"), None, None)["kv_resident"], "");
     }
 
     #[test]

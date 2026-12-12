@@ -1,6 +1,9 @@
 //! The window: header, status, main button, /v1/status data, launch settings, footer with Auto/Test and the
 //! gear that switches to the settings view (Advanced, Installation and About tabs).
 
+#[path = "results.rs"]
+mod results;
+
 use super::*;
 use crate::api;
 use crate::config::{self, Config};
@@ -17,6 +20,15 @@ enum SettingsTab {
     Advanced,
     Install,
     About,
+}
+
+/// Window with the test results.
+struct ResultsView {
+    height: f32,
+    position: Option<egui::Pos2>,
+    /// Frames drawn, to round the window once the system has created it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    frames: u32,
 }
 
 struct EditPaths {
@@ -36,11 +48,14 @@ pub struct BasaltApp {
     hwnd: Option<isize>,
     translucent: bool,
     icon: Option<egui::TextureHandle>,
+    basalt_icon: Option<egui::TextureHandle>,
     edit: Option<EditPaths>,
     /// Extra arguments being typed (Settings → Advanced).
     extra_edit: Option<String>,
     /// Height the launch settings need, for the column beside them.
     settings_h: f32,
+    /// Extra space between its rows.
+    row_gap: f32,
     /// Height the memory card needs, without the space shared out between its rows.
     memory_h: f32,
     /// Settings view with two columns: where the column drawn first puts its titles, and its end, for the other one to
@@ -60,6 +75,9 @@ pub struct BasaltApp {
     save_error: Option<String>,
     /// Last test_done seen (to save the test result only once).
     last_test_done: u32,
+    results: Option<ResultsView>,
+    /// `--results`: opens that window with the saved results (with `--snapshot`, in the main window).
+    results_snapshot: bool,
     snapshot: Option<PathBuf>,
     started: Instant,
     shot_sent: bool,
@@ -97,11 +115,14 @@ impl BasaltApp {
         }
         super::theme(&cc.egui_ctx, translucent);
 
-        let icon = decode_png(ICON_256).map(|(rgba, w, h)| {
-            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-            cc.egui_ctx
-                .load_texture("basalt-icon", img, egui::TextureOptions::LINEAR)
-        });
+        let texture = |name: &str, png: &[u8]| {
+            decode_png(png).map(|(rgba, w, h)| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                cc.egui_ctx.load_texture(name, img, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)))
+            })
+        };
+        let icon = texture("magma-icon", ICON_256);
+        let basalt_icon = texture("basalt-icon", BASALT_ICON);
 
         let ctx = cc.egui_ctx.clone();
         let ctrl = Controller::new(
@@ -126,7 +147,9 @@ impl BasaltApp {
             }
         }
 
-        BasaltApp {
+        let snapshot_mode = snapshot.is_some();
+        let show_results = std::env::args().any(|a| a == "--results");
+        let mut app = BasaltApp {
             ctrl,
             upd,
             cfg_path,
@@ -135,9 +158,11 @@ impl BasaltApp {
             hwnd,
             translucent,
             icon,
+            basalt_icon,
             edit: None,
             extra_edit: None,
             settings_h: 0.0,
+            row_gap: 0.0,
             memory_h: 0.0,
             marks: vec![],
             language_h: 0.0,
@@ -163,7 +188,13 @@ impl BasaltApp {
             started: Instant::now(),
             shot_sent: false,
             last_test_done: 0,
+            results: None,
+            results_snapshot: show_results && snapshot_mode,
+        };
+        if show_results && !snapshot_mode {
+            app.open_results();
         }
+        app
     }
 
     fn t(&self, key: &str) -> &'static str {
@@ -357,11 +388,11 @@ fn tall_button(ui: &mut egui::Ui, text: &str, primary: bool, enabled: bool, heig
     }
 }
 
-/// Diagnostics: with the BASALT_MANAGER_DEBUG variable set, every mouse button event that reaches egui is logged to
-/// %TEMP%\basalt-manager-debug.log with its position and the layer under the pointer. If a click is missing here, it
+/// Diagnostics: with the MAGMA_DEBUG variable set, every mouse button event that reaches egui is logged to
+/// %TEMP%\magma-debug.log with its position and the layer under the pointer. If a click is missing here, it
 /// never reached the window (e.g. another window was on top).
 fn debug_log_pointer(ctx: &egui::Context) {
-    if std::env::var_os("BASALT_MANAGER_DEBUG").is_none() {
+    if std::env::var_os("MAGMA_DEBUG").is_none() {
         return;
     }
     let lines: Vec<String> = ctx.input(|i| {
@@ -386,7 +417,7 @@ fn debug_log_pointer(ctx: &egui::Context) {
     let layer = ctx
         .input(|i| i.pointer.interact_pos())
         .and_then(|p| ctx.layer_id_at(p));
-    let path = std::env::temp_dir().join("basalt-manager-debug.log");
+    let path = std::env::temp_dir().join("magma-debug.log");
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -716,6 +747,12 @@ fn small_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response 
     }
 }
 
+fn question_mark(ui: &egui::Ui, rect: egui::Rect, active: bool) {
+    let col = if active { ACCENT } else { FG3 };
+    ui.painter().circle_stroke(rect.center(), 8.0, Stroke::new(1.2f32, col));
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "?", semibold(11.5), col);
+}
+
 /// "?" button that opens an explanation of the setting. Lines starting with "• " are shown as bullets, with the part
 /// before ":" highlighted (the value) and the rest as the explanation.
 fn help_button(ui: &mut egui::Ui, key: &str, title: &str, text: &str) {
@@ -723,16 +760,7 @@ fn help_button(ui: &mut egui::Ui, key: &str, title: &str, text: &str) {
     let hover = resp.hovered();
     let id = ui.make_persistent_id(("help", key));
     let open = ui.memory(|m| m.is_popup_open(id));
-    let col = if hover || open { ACCENT } else { FG3 };
-    ui.painter()
-        .circle_stroke(rect.center(), 8.0, Stroke::new(1.2f32, col));
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "?",
-        semibold(11.5),
-        col,
-    );
+    question_mark(ui, rect, hover || open);
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if resp.clicked() {
         ui.memory_mut(|m| m.toggle_popup(id));
@@ -1210,6 +1238,7 @@ impl eframe::App for BasaltApp {
             if let Some(rec) = snap.test_result.clone() {
                 self.cfg.auto = Some(rec);
                 self.save();
+                self.open_results();
             }
         }
 
@@ -1230,6 +1259,10 @@ impl eframe::App for BasaltApp {
             }
         }
         self.handle_snapshot(ctx);
+        if self.results_snapshot {
+            self.results_in_main(ctx, &snap);
+            return;
+        }
         self.handle_quit(ctx, &snap);
         self.handle_close(ctx, &snap);
 
@@ -1296,6 +1329,7 @@ impl eframe::App for BasaltApp {
             });
 
         self.windows(ctx);
+        self.results_window(ctx, &snap);
         resize_edges(ctx);
 
         let fast = matches!(
@@ -1504,7 +1538,7 @@ impl BasaltApp {
         }
         ui.vertical(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new("Basalt").font(semibold(22.0)).color(FG));
+            ui.label(RichText::new("Magma").font(semibold(22.0)).color(FG));
             let (ver, warn) = match snap.probe.as_ref().and_then(|p| p.version.clone()) {
                 Some(v) => {
                     let differs = crate::probe::parse_version(&v)
@@ -1512,11 +1546,11 @@ impl BasaltApp {
                         && !self.cfg.tested_version.is_empty();
                     (v, differs)
                 }
-                None if snap.probing => (self.t("checking").to_string(), false),
+                None if snap.probing => ("…".to_string(), false),
                 None => ("—".to_string(), false),
             };
             let mut line =
-                RichText::new(format!("{ver}  ·  {}:{}", self.cfg.host(), self.cfg.port()))
+                RichText::new(format!("Basalt {ver}  ·  {}:{}", self.cfg.host(), self.cfg.port()))
                     .monospace()
                     .size(12.0)
                     .color(FG2);
@@ -1652,7 +1686,7 @@ impl BasaltApp {
                     let font = egui::FontId::proportional(11.5);
                     ui.painter().text(right, egui::Align2::RIGHT_CENTER, t(lang, "next_start"), font, FG3);
                 }
-                changed |= self.option_rows(ui, snap, &rows);
+                changed |= self.option_rows(ui, snap, &rows, 0.0);
                 ui.add_space(4.0);
             }
         }
@@ -1916,7 +1950,7 @@ impl BasaltApp {
 
     fn about_app(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let lang = self.lang;
-        self.about_title(ui, &format!("Basalt Manager {}", env!("CARGO_PKG_VERSION")), false);
+        self.about_title(ui, &format!("Magma {}", env!("CARGO_PKG_VERSION")), self.icon.as_ref());
         ui.label(RichText::new(t(lang, "about_app")).size(12.5).color(FG2));
         ui.hyperlink("https://github.com/AGS26");
         if updater::SUPPORTED {
@@ -1927,11 +1961,11 @@ impl BasaltApp {
         }
     }
 
-    /// Name and version, the same on both columns; the icon is Basalt's.
-    fn about_title(&self, ui: &mut egui::Ui, text: &str, icon: bool) {
+    /// Icon, name and version, the same on both columns.
+    fn about_title(&self, ui: &mut egui::Ui, text: &str, icon: Option<&egui::TextureHandle>) {
         ui.horizontal(|ui| {
             ui.set_min_height(28.0);
-            if let Some(icon) = self.icon.as_ref().filter(|_| icon) {
+            if let Some(icon) = icon {
                 ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(28.0)));
             }
             ui.label(RichText::new(text).font(semibold(16.0)).color(FG));
@@ -1942,7 +1976,7 @@ impl BasaltApp {
     fn about_basalt(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let lang = self.lang;
         let version = snap.probe.as_ref().and_then(|p| p.version.as_deref()).unwrap_or("");
-        self.about_title(ui, format!("Basalt {}", version.trim_start_matches('v')).trim_end(), true);
+        self.about_title(ui, format!("Basalt {}", version.trim_start_matches('v')).trim_end(), self.basalt_icon.as_ref());
         ui.label(RichText::new(t(lang, "about_basalt")).size(12.5).color(FG2));
         ui.hyperlink("https://basaltllm.com");
         ui.add_space(10.0);
@@ -2276,21 +2310,22 @@ impl BasaltApp {
                 return;
             }
 
-            let mut notes = vec![];
-            if let Some(u) = &usage {
+            // one line at most, the most important: (text, details for the "?", colour)
+            let note = usage.as_ref().and_then(|u| {
+                let fill = |key: &str, x: &str| t(lang, key).replace("{}", x);
                 if let Some(x) = u.missing {
-                    notes.push((t(lang, "mem_missing").replace("{}", &gb(x)), ACCENT));
+                    Some((fill("mem_missing", &gb(x)), t(lang, "mem_missing_help"), ACCENT))
+                } else if let Some(n) = u.context_fits {
+                    Some((fill("mem_ctx", &(n / 1024).to_string()), t(lang, "mem_ctx_help"), ACCENT))
+                } else if u.kv_needless {
+                    Some((fill("mem_kv_needless", ""), t(lang, "mem_kv_needless_help"), ACCENT))
+                } else {
+                    u.kv_unknown.then(|| (fill("mem_kv_unknown", ""), t(lang, "mem_kv_unknown_help"), FG2))
                 }
-                if let Some(n) = u.context_fits {
-                    notes.push((t(lang, "mem_ctx").replace("{}", &(n / 1024).to_string()), ACCENT));
-                }
-                if u.kv_unknown {
-                    notes.push((t(lang, "mem_kv_unknown").to_string(), FG3));
-                }
-            }
+            });
             // what is left to reach the height of the other column is shared out between the rows
             let ssd = usage.as_ref().is_none_or(|u| u.experts_total > 0.0);
-            let gaps = 3.0 + ssd as u32 as f32 + !notes.is_empty() as u32 as f32;
+            let gaps = 3.0 + ssd as u32 as f32 + note.is_some() as u32 as f32;
             let gap = ((missing - self.memory_h) / gaps).clamp(0.0, 18.0);
 
             for name in ["VRAM", "RAM"] {
@@ -2347,11 +2382,18 @@ impl BasaltApp {
                     ui.add_space(4.0);
                 }
             });
-            if !notes.is_empty() {
+            if let Some((text, help, col)) = note {
                 ui.add_space(gap);
-            }
-            for (text, col) in notes {
-                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(col)).wrap());
+                let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
+                let font = egui::FontId::proportional(12.0);
+                ui.painter().text(row.left_center(), egui::Align2::LEFT_CENTER, text, font, col);
+                let mark = egui::Rect::from_center_size(row.right_center() - Vec2::new(10.0, 0.0), Vec2::splat(20.0));
+                let resp = ui.interact(mark, ui.id().with("memory-note"), Sense::hover());
+                question_mark(ui, mark, resp.hovered());
+                resp.on_hover_ui(|ui| {
+                    ui.set_max_width(290.0);
+                    ui.label(RichText::new(help).size(12.5).color(FG2));
+                });
             }
             let natural = ui.min_rect().height() + CARD_FRAME - gap * gaps;
             if (natural - self.memory_h).abs() > 0.5 {
@@ -2391,28 +2433,28 @@ impl BasaltApp {
             right.extend(shown.iter().filter(|i| {
                 self.cfg.options[**i].in_main() && !top.contains(i) && !left.contains(i) && !of(config::MAIN_RIGHT).contains(i)
             }));
-            changed |= self.option_rows(ui, snap, &top);
-            if ui.available_width() >= 480.0 {
+            let two = ui.available_width() >= 480.0;
+            let rows = (top.len() + if two { left.len().max(right.len()) } else { left.len() + right.len() }) as f32;
+            changed |= self.option_rows(ui, snap, &top, self.row_gap);
+            if two {
                 let spacing = ui.spacing().item_spacing.x;
                 ui.spacing_mut().item_spacing.x = 24.0;
                 ui.columns(2, |c| {
                     for (ui, rows) in c.iter_mut().zip([&left, &right]) {
                         ui.spacing_mut().item_spacing.x = spacing;
-                        changed |= self.option_rows(ui, snap, rows);
+                        changed |= self.option_rows(ui, snap, rows, self.row_gap);
                     }
                 });
             } else {
-                changed |= self.option_rows(ui, snap, &[left, right].concat());
+                changed |= self.option_rows(ui, snap, &[left, right].concat(), self.row_gap);
             }
-            let natural = ui.min_rect().height() + CARD_FRAME;
-            if (natural - self.settings_h).abs() > 0.5 {
+            let natural = ui.min_rect().height() + CARD_FRAME - self.row_gap * rows;
+            // when the other column is taller, the rows spread out to end at the same height
+            let gap = ((min_height - natural) / rows).clamp(0.0, 16.0);
+            if (natural - self.settings_h).abs() > 0.5 || (gap - self.row_gap).abs() > 0.1 {
                 self.settings_h = natural;
+                self.row_gap = gap;
                 ui.ctx().request_repaint();
-            }
-            // (a new item starts after the usual spacing)
-            let extra = min_height - natural - ui.spacing().item_spacing.y;
-            if extra > 0.0 {
-                ui.add_space(extra);
             }
         });
         if changed {
@@ -2421,8 +2463,8 @@ impl BasaltApp {
     }
 
     /// One row per option: label (width of the longest one) · control (all the remaining width) · fixed column on the
-    /// right with the "?". Returns whether something changed.
-    fn option_rows(&mut self, ui: &mut egui::Ui, snap: &Snapshot, rows: &[usize]) -> bool {
+    /// right with the "?". `gap`: extra space after each row. Returns whether something changed.
+    fn option_rows(&mut self, ui: &mut egui::Ui, snap: &Snapshot, rows: &[usize], gap: f32) -> bool {
         let lang = self.lang;
         let locked = snap.phase.active();
         let flags = snap.probe.as_ref().and_then(|p| p.flags.as_ref());
@@ -2458,7 +2500,7 @@ impl BasaltApp {
                     ui.add(egui::Label::new(RichText::new(text).size(11.5).color(col)).wrap());
                 });
             }
-            ui.add_space(4.0);
+            ui.add_space(4.0 + gap);
         }
         changed
     }
@@ -2490,8 +2532,8 @@ impl BasaltApp {
                             .iter()
                             .filter_map(|o| rec.get(&o.key).map(|v| (o, v)))
                             .map(|(o, v)| {
-                                let shown = o.choices.iter().find(|c| &c.value == v).map(|c| choice_label(self.lang, &o.key, c));
-                                format!("{}: {}", option_label(self.lang, o), shown.unwrap_or_else(|| short_tokens(v)))
+                                let shown = self.value_label(o, v);
+                                format!("{}: {shown}", option_label(self.lang, o))
                             })
                             .collect::<Vec<_>>()
                             .join("\n");
@@ -2502,12 +2544,7 @@ impl BasaltApp {
                         .on_disabled_hover_text(&tip)
                         .clicked()
                     {
-                        for o in self.cfg.options.iter_mut() {
-                            if let Some(v) = rec.get(&o.key) {
-                                o.value = v.clone();
-                            }
-                        }
-                        self.save();
+                        self.apply_values(&rec);
                     }
                 }
                 // Test
@@ -2543,8 +2580,43 @@ impl BasaltApp {
         });
     }
 
-    /// Values Auto would apply and where they come from (test or hardware estimate).
+    fn apply_values(&mut self, values: &std::collections::BTreeMap<String, String>) {
+        for o in self.cfg.options.iter_mut() {
+            if let Some(v) = values.get(&o.key) {
+                o.value = v.clone();
+            }
+        }
+        self.save();
+    }
+
+    /// A value as the settings show it: the label of the choice, the amount with its unit, or the default if empty.
+    fn value_label(&self, o: &config::LaunchOption, v: &str) -> String {
+        let v = if v.trim().is_empty() { o.default_hint.as_str() } else { v.trim() };
+        if let Some(c) = o.choices.iter().find(|c| c.value == v) {
+            let label = choice_label(self.lang, &o.key, c);
+            return if o.widget == "slider" { short_tokens(v) } else { label };
+        }
+        match o.widget.as_str() {
+            "range" if o.key == "kv_resident" && v == o.default_hint => t(self.lang, "amount_all").to_string(),
+            "range" => config::format_amount(v, &o.range.unit),
+            _ => short_tokens(v),
+        }
+    }
+
+    /// Values Auto would apply and where they come from (test or hardware estimate). The memory options are always
+    /// calculated for the machine as it is now, except those the test measured.
     fn auto_values(&self, snap: &Snapshot) -> (std::collections::BTreeMap<String, String>, String) {
+        let (mut values, source) = self.auto_base(snap);
+        if !values.is_empty() {
+            let memory = crate::recommend::memory_options(&self.cfg, &values, snap.pack.as_ref(), snap.machine.as_ref());
+            for (key, value) in memory {
+                values.entry(key).or_insert(value);
+            }
+        }
+        (values, source)
+    }
+
+    fn auto_base(&self, snap: &Snapshot) -> (std::collections::BTreeMap<String, String>, String) {
         if let Some(rec) = self
             .cfg
             .auto
@@ -2586,7 +2658,7 @@ impl BasaltApp {
     fn windows(&mut self, ctx: &egui::Context) {
         // tray notice (shown once)
         if self.show_notice {
-            egui::Window::new("Basalt")
+            egui::Window::new("Magma")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])

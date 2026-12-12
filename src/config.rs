@@ -1,11 +1,13 @@
-//! Configuration (basalt-manager.json). Everything that depends on the Basalt version lives here as data:
+//! Configuration (magma.json). Everything that depends on the Basalt version lives here as data:
 //! flags, values, paths of the status data. A Basalt update is then fixed by editing the JSON.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-pub const CONFIG_FILE: &str = "basalt-manager.json";
+pub const CONFIG_FILE: &str = "magma.json";
+/// Its name while the app was called Basalt Manager (up to 0.3.0).
+const OLD_CONFIG_FILE: &str = "basalt-manager.json";
 /// An empty file with this name next to the executable turns on portable mode (the release zip brings it). It is not the
 /// JSON itself so that unzipping a new version over an old one never overwrites the settings.
 pub const PORTABLE_MARKER: &str = "portable.txt";
@@ -50,6 +52,8 @@ pub struct Config {
 #[serde(default)]
 pub struct AutotestCfg {
     pub vary: Vec<Vary>,
+    /// Second phase: tried one by one on the winner of `vary`, and kept only if clearly faster.
+    pub then: Vec<Vary>,
     /// If two combinations are within this % of speed, the one listed earlier in `vary` is preferred
     /// (e.g. int8 before nvfp4: more precision at equal speed).
     pub tie_percent: f64,
@@ -74,6 +78,9 @@ impl Default for AutotestCfg {
                 v("drafter", &["dflash2", "mtp"]),
                 v("kv", &["int8", "nvfp4"]),
             ],
+            // the only newer option whose best value depends on the machine and shows in a short test (measured: the
+            // VRAM reserve makes no difference; keeping part of the conversation in RAM is decided by calculation)
+            then: vec![v("ple_io", &["direct", "ram"])],
             tie_percent: 5.0,
         }
     }
@@ -96,7 +103,12 @@ pub struct AutoRec {
 #[serde(default)]
 pub struct TestRow {
     pub values: std::collections::BTreeMap<String, String>,
+    /// Mean generation speed of the fixed prompts.
     pub tok_s: Option<f64>,
+    /// Speed of each prompt (code, prose).
+    pub speeds: Vec<f64>,
+    /// Seconds until the model was loaded.
+    pub load_s: Option<f64>,
     pub error: String,
 }
 
@@ -604,6 +616,7 @@ impl Config {
             }
         }
         for mut new in more_options() {
+            let new_key = new.key.clone();
             // how a known option is shown belongs to the app, not to the JSON an older version wrote
             if let Some(o) = self.options.iter_mut().find(|o| o.key == new.key) {
                 *o = LaunchOption {
@@ -615,6 +628,13 @@ impl Config {
                     help: std::mem::take(&mut o.help),
                     ..new
                 };
+                // a JSON without the option's value but with the flag among the extra arguments
+                if o.value.trim().is_empty() {
+                    let flag = o.flag.clone();
+                    if let Some(v) = self.take_extra(&flag) {
+                        self.options.iter_mut().filter(|o| o.key == new_key).for_each(|o| o.value = v.clone());
+                    }
+                }
                 continue;
             }
             let known = self.options.iter().any(|o| {
@@ -624,21 +644,23 @@ impl Config {
             if known {
                 continue;
             }
-            let found: Vec<usize> = (0..self.extra_args.len())
-                .filter(|i| flag_name(&self.extra_args[*i]) == new.flag)
-                .collect();
-            if let [i] = found[..] {
-                let inline = self.extra_args[i].split_once('=').map(|(_, v)| v.to_string());
-                let next = self.extra_args.get(i + 1).filter(|v| !v.starts_with("--")).cloned();
-                if let Some(v) = inline.clone().or(next).filter(|v| !v.trim().is_empty()) {
-                    self.extra_args.drain(i..i + if inline.is_some() { 1 } else { 2 });
-                    new.value = v;
-                }
-            }
+            new.value = self.take_extra(&new.flag).unwrap_or_default();
             self.options.push(new);
         }
         self.tidy();
         self
+    }
+
+    /// Takes a flag given once, with its value, out of `extra_args`.
+    fn take_extra(&mut self, flag: &str) -> Option<String> {
+        let found: Vec<usize> =
+            (0..self.extra_args.len()).filter(|i| flag_name(&self.extra_args[*i]) == flag).collect();
+        let [i] = found[..] else { return None };
+        let inline = self.extra_args[i].split_once('=').map(|(_, v)| v.to_string());
+        let next = self.extra_args.get(i + 1).filter(|v| !v.starts_with("--")).cloned();
+        let value = inline.clone().or(next).filter(|v| !v.trim().is_empty())?;
+        self.extra_args.drain(i..i + if inline.is_some() { 1 } else { 2 });
+        Some(value)
     }
 
     /// Values that depend on another one: with at least the whole context in VRAM, that is all of the conversation (no
@@ -808,18 +830,28 @@ pub fn flag_name(arg: &str) -> &str {
 
 /// Where the JSON lives: next to the executable (portable mode: the JSON or the marker is there) or in the user's config folder.
 pub fn config_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let p = dir.join(CONFIG_FILE);
-            if p.is_file() || dir.join(PORTABLE_MARKER).is_file() {
-                return p;
-            }
+    if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        let p = dir.join(CONFIG_FILE);
+        adopt(&dir.join(OLD_CONFIG_FILE), &p);
+        if p.is_file() || dir.join(PORTABLE_MARKER).is_file() {
+            return p;
         }
     }
-    dirs::config_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("basalt-manager")
-        .join(CONFIG_FILE)
+    let base = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
+    let p = base.join("magma").join(CONFIG_FILE);
+    adopt(&base.join("basalt-manager").join(OLD_CONFIG_FILE), &p);
+    p
+}
+
+/// First start with the new name: the settings of the old one are copied (the old file stays, as a backup).
+fn adopt(old: &Path, new: &Path) {
+    if new.exists() || !old.is_file() {
+        return;
+    }
+    if let Some(dir) = new.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::copy(old, new);
 }
 
 pub fn load(path: &Path) -> Result<Config, String> {
@@ -904,7 +936,7 @@ mod tests {
 
     #[test]
     fn example_config_parses() {
-        let c: Config = serde_json::from_str(include_str!("../basalt-manager.example.json")).unwrap();
+        let c: Config = serde_json::from_str(include_str!("../magma.example.json")).unwrap();
         assert_eq!(c.port(), 8080);
         assert_eq!(c.option("context").unwrap().slider_stops().last(), Some(&262144));
         assert_eq!(c.ui.close_action, "tray");
@@ -948,6 +980,17 @@ mod tests {
         for o in c.options.iter().filter(|o| !o.in_main()) {
             assert!(["memory", "conversation", "server", "gpu"].contains(&o.group.as_str()), "{}", o.key);
         }
+    }
+
+    /// A JSON written by hand, without the list of options: those of the app are used and take the values too.
+    #[test]
+    fn extra_args_move_also_without_a_list_of_options() {
+        let c: Config = serde_json::from_str(r#"{"extra_args":["--vram-reserve-mib","512","--debug"]}"#).unwrap();
+        let before = c.build_args(None).0;
+        let c = c.with_more_options();
+        assert_eq!(c.option("vram_reserve").unwrap().value, "512");
+        assert_eq!(c.extra_args, vec!["--debug"]);
+        assert_eq!(c.build_args(None).0.len(), before.len());
     }
 
     #[test]
@@ -1049,6 +1092,24 @@ mod tests {
         c.extra_args.extend(["--api-key".into(), "k".into()]);
         assert_eq!(c.api_key().as_deref(), Some("k"));
         assert!(!c.exposed_without_key());
+    }
+
+    #[test]
+    fn settings_of_the_old_name_are_adopted_once() {
+        let d = std::env::temp_dir().join(format!("magma-test-adopt-{}", std::process::id()));
+        let (old, new) = (d.join(OLD_CONFIG_FILE), d.join("sub").join(CONFIG_FILE));
+        std::fs::create_dir_all(&d).unwrap();
+        adopt(&old, &new);
+        assert!(!new.exists());
+        std::fs::write(&old, r#"{"model":"a"}"#).unwrap();
+        adopt(&old, &new);
+        assert_eq!(load(&new).unwrap().model, "a");
+        // what is saved later with the new name is not overwritten
+        std::fs::write(&new, r#"{"model":"b"}"#).unwrap();
+        adopt(&old, &new);
+        assert_eq!(load(&new).unwrap().model, "b");
+        assert!(old.is_file());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

@@ -147,6 +147,11 @@ impl Controller {
     }
 }
 
+/// Settings the test keeps as they are, for the memory calculation.
+pub fn test_values(cfg: &Config) -> std::collections::BTreeMap<String, String> {
+    cfg.option("context").map(|o| (o.key.clone(), o.value.clone())).into_iter().collect()
+}
+
 /// RAM in GiB: (total, available).
 pub fn ram_gib() -> Option<(f64, f64)> {
     crate::platform::ram_mib().map(|(t, f)| (t as f64 / 1024.0, f as f64 / 1024.0))
@@ -488,6 +493,8 @@ impl Worker {
             .and_then(|s| s.hw.clone())
             .unwrap_or_default();
         let base = crate::recommend::estimate(&cfg, &hw);
+        let (pack, machine) = self.shared.lock().map(|s| (s.pack.clone(), s.machine)).unwrap_or_default();
+        let memory = crate::recommend::memory_options(&cfg, &test_values(&cfg), pack.as_ref(), machine.as_ref());
         self.update(|s| {
             s.phase = Phase::Testing;
             s.message = None;
@@ -500,6 +507,7 @@ impl Worker {
             &p,
             lang,
             &base,
+            &memory,
             &self.cancel,
             &|f: f32, label: String| {
                 if let Ok(mut s) = shared.lock() {
@@ -513,27 +521,8 @@ impl Worker {
             s.test = None;
             s.stops += 1;
             match result {
+                // the UI opens the window with the results: no message needed
                 Ok(rec) => {
-                    let best = rec
-                        .results
-                        .iter()
-                        .filter_map(|r| r.tok_s.map(|x| (r, x)))
-                        .find(|(r, _)| r.values.iter().all(|(k, v)| rec.values.get(k) == Some(v)))
-                        .map(|(r, x)| {
-                            format!(
-                                "{} ({x:.1} tok/s)",
-                                r.values.values().cloned().collect::<Vec<_>>().join(" · ")
-                            )
-                        })
-                        .unwrap_or_default();
-                    s.message = Some((
-                        false,
-                        format!(
-                            "{}: {best}. {}",
-                            t(lang, "test_done"),
-                            t(lang, "test_apply")
-                        ),
-                    ));
                     s.test_result = Some(rec);
                     s.test_done += 1;
                 }

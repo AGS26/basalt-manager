@@ -6,7 +6,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-pub const WINDOW_TITLE: &str = "Basalt";
+pub const WINDOW_TITLE: &str = "Magma";
 
 pub fn no_window(_cmd: &mut Command) {}
 

@@ -37,7 +37,7 @@ pub fn agent() -> Result<ureq::Agent, String> {
     let b = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(30))
-        .user_agent(concat!("basalt-manager/", env!("CARGO_PKG_VERSION")));
+        .user_agent(concat!("magma/", env!("CARGO_PKG_VERSION")));
     #[cfg(windows)]
     let b = b.tls_connector(std::sync::Arc::new(
         native_tls::TlsConnector::new().map_err(|e| e.to_string())?,
@@ -256,7 +256,7 @@ mod tests {
     }
 
     fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("basalt-manager-test-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("magma-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

@@ -28,7 +28,7 @@ pub fn no_window(cmd: &mut Command) {
 
 /// Basalt started by the app: no window and in its own group (it does not get the Ctrl+C of a console that starts it).
 /// Also, this app's std handles stop being inheritable: otherwise Basalt would inherit the pipe of whoever
-/// ran `Basalt.exe start` (a .bat, PowerShell) and that console would wait until Basalt exits.
+/// ran `Magma.exe start` (a .bat, PowerShell) and that console would wait until Basalt exits.
 pub fn detach(cmd: &mut Command) {
     use windows_sys::Win32::System::Console::*;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -252,7 +252,7 @@ pub fn attach_console() {
 
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-pub const WINDOW_TITLE: &str = "Basalt";
+pub const WINDOW_TITLE: &str = "Magma";
 
 /// Named mutex. None if another instance already exists.
 pub struct InstanceGuard(HANDLE);
@@ -265,7 +265,7 @@ impl Drop for InstanceGuard {
 }
 
 pub fn single_instance() -> Option<InstanceGuard> {
-    let name = wide("Local\\BasaltManager.SingleInstance");
+    let name = wide("Local\\Magma.SingleInstance");
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if h.is_null() {
@@ -357,6 +357,22 @@ pub fn borderless_chrome(hwnd: isize) {
     unsafe {
         DwmSetWindowAttribute(hwnd as HWND, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &round as *const i32 as *const c_void, 4);
         DwmExtendFrameIntoClientArea(hwnd as HWND, &margins);
+    }
+}
+
+/// The same rounded look for another window of this process, found by its title.
+pub fn round_own_window(title: &str) {
+    let name = wide(title);
+    let mut pid = 0u32;
+    unsafe {
+        let h = FindWindowW(std::ptr::null(), name.as_ptr());
+        if !h.is_null() {
+            GetWindowThreadProcessId(h, &mut pid);
+            if pid == std::process::id() {
+                dark_title_bar(h as isize);
+                borderless_chrome(h as isize);
+            }
+        }
     }
 }
 

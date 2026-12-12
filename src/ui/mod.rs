@@ -19,9 +19,11 @@ pub const ACCENT: Color32 = Color32::from_rgb(0xff, 0x7a, 0x3d);
 pub const ON_ACCENT: Color32 = BG;
 pub const ERROR: Color32 = Color32::from_rgb(0xff, 0x5d, 0x5d);
 
-pub const ICON_256: &[u8] = include_bytes!("../../assets/basalt-256.png");
+pub const ICON_256: &[u8] = include_bytes!("../../assets/magma-256.png");
+/// Basalt's own icon, beside its name in the About tab.
+pub const BASALT_ICON: &[u8] = include_bytes!("../../assets/basalt-256.png");
 #[cfg_attr(not(windows), allow(dead_code))]
-pub const ICON_32: &[u8] = include_bytes!("../../assets/basalt-32.png");
+pub const ICON_32: &[u8] = include_bytes!("../../assets/magma-32.png");
 
 /// PNG -> (rgba, width, height)
 pub fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
@@ -163,7 +165,7 @@ pub fn run(snapshot: Option<std::path::PathBuf>) {
             let (w, h) = s.split_once('x')?;
             Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
         })
-        .unwrap_or([1000.0, 570.0]);
+        .unwrap_or([1000.0, 580.0]);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(crate::platform::WINDOW_TITLE)
         .with_inner_size(size)

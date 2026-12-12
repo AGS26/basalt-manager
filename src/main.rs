@@ -1,4 +1,4 @@
-// Basalt Manager: lightweight controller for the local Basalt server (start/stop, status, launch settings).
+// Magma: lightweight controller for the local Basalt server (start/stop, status, launch settings).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod api;

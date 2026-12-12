@@ -83,14 +83,20 @@ pub fn pick_best(cfg: &Config, rows: &[TestRow]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// `memory`: memory options calculated for this machine (recommend::memory_options). The test runs with them, so that a
+/// leftover setting does not spoil the measurements.
 pub fn run(
     cfg: &Config,
     probe: &ProbeResult,
     lang: Lang,
     base_rec: &BTreeMap<String, String>,
+    memory: &BTreeMap<String, String>,
     cancel: &AtomicBool,
     progress: &dyn Fn(f32, String),
 ) -> Result<AutoRec, String> {
+    let mut tuned = cfg.clone();
+    set_values(&mut tuned, memory);
+    let cfg = &tuned;
     let mut combos = combos(cfg);
     if combos.is_empty() {
         return Err(t(lang, "test_nothing").into());
@@ -101,60 +107,51 @@ pub fn run(
     if first_again {
         combos.push(combos[0].clone());
     }
-    let n = combos.len() as f32;
-    let mut rows = vec![];
-    for (i, combo) in combos.iter().enumerate() {
-        let base = i as f32 / n;
-        let label = combo.values().cloned().collect::<Vec<_>>().join(" · ");
-        let step = |f: f32, what: &str| {
-            progress(
-                base + f / n,
-                format!("{}/{} {label}  {what}", i + 1, combos.len()),
-            )
-        };
+    let later = second_phase(cfg, memory);
+    let n = (combos.len() + later.len()) as f32;
+    let mut done = 0;
+    // starts Basalt with some values changed, measures it and stops it
+    let mut attempt = |changes: &BTreeMap<String, String>| -> Result<TestRow, String> {
+        let (i, total) = (done, n as usize);
+        done += 1;
+        let label = changes.values().filter(|v| !v.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+        let step = |f: f32, what: &str| progress((i as f32 + f) / n, format!("{}/{total} {label}  {what}", i + 1));
         let mut c = cfg.clone();
-        for (k, v) in combo {
-            if let Some(o) = c.options.iter_mut().find(|o| &o.key == k) {
-                o.value = v.clone();
-            }
-        }
-        let mut row = TestRow {
-            values: combo.clone(),
-            ..Default::default()
-        };
+        set_values(&mut c, changes);
+        let mut row = TestRow { values: changes.clone(), ..Default::default() };
         step(0.0, t(lang, "starting"));
         match launcher::start(&c, probe, lang) {
             Err(e) => row.error = e,
             Ok(started) => {
                 let mut child = started.child;
                 let pid = child.id();
-                let outcome = measure(&c, &mut child, &started.log, lang, cancel, &|f, w| {
-                    step(f, w)
-                });
+                let outcome = measure(&c, &mut child, &started.log, lang, cancel, &|f, w| step(f, w));
                 step(0.93, t(lang, "stopping_btn"));
                 launcher::stop(&c, Some(pid), lang, &|_| {});
                 let _ = child.wait();
                 match outcome {
-                    Ok(tps) => row.tok_s = Some(tps),
+                    Ok((load_s, speeds)) => {
+                        row.tok_s = Some(speeds.iter().sum::<f64>() / speeds.len() as f64);
+                        row.speeds = speeds;
+                        row.load_s = Some(load_s);
+                    }
                     Err(e) => row.error = e,
                 }
             }
         }
-        rows.push(row);
         if cancel.load(Ordering::SeqCst) {
             return Err(t(lang, "test_cancelled").into());
         }
+        Ok(row)
+    };
+    let mut rows = vec![];
+    for combo in &combos {
+        rows.push(attempt(combo)?);
     }
-    progress(1.0, String::new());
     if first_again {
         if let Some(repeat) = rows.pop() {
-            let first = &mut rows[0];
-            first.tok_s = match (first.tok_s, repeat.tok_s) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            if first.tok_s.is_some() {
-                first.error.clear();
+            if repeat.tok_s > rows[0].tok_s {
+                rows[0] = repeat;
             }
         }
     }
@@ -169,8 +166,25 @@ pub fn run(
                 .unwrap_or_default()
         )
     })?;
+    // second phase: one change at a time on the winner
+    let mut winner = rows[best].values.clone();
+    let mut speed = rows[best].tok_s.unwrap_or(0.0);
+    for (key, value) in later {
+        let mut changed = winner.clone();
+        changed.insert(key.clone(), value);
+        let row = attempt(&changed)?;
+        if clearly_faster(row.tok_s, speed, cfg.autotest.tie_percent) {
+            winner = changed;
+            speed = row.tok_s.unwrap_or(speed);
+        } else {
+            // remembered as measured, so that the recommendation says which value won
+            winner.entry(key.clone()).or_insert_with(|| in_use(cfg, &key));
+        }
+        rows.push(row);
+    }
+    progress(1.0, String::new());
     let mut values = base_rec.clone();
-    values.extend(rows[best].values.clone());
+    values.extend(winner);
     Ok(AutoRec {
         source: "test".into(),
         at: platform::local_timestamp().1,
@@ -179,7 +193,44 @@ pub fn run(
     })
 }
 
-/// Waits for the load and measures. Returns the mean tok/s of the fixed prompts.
+fn set_values(cfg: &mut Config, values: &BTreeMap<String, String>) {
+    for o in cfg.options.iter_mut() {
+        if let Some(v) = values.get(&o.key) {
+            o.value = v.clone();
+        }
+    }
+}
+
+/// Value to store for an option: empty stays empty (Basalt's default), never the "auto" the UI shows for it.
+fn in_use(cfg: &Config, key: &str) -> String {
+    cfg.option(key).map(|o| o.value.trim().to_string()).unwrap_or_default()
+}
+
+fn current_value(o: &crate::config::LaunchOption) -> String {
+    if o.value.trim().is_empty() { o.default_hint.clone() } else { o.value.clone() }
+}
+
+/// Changes to try on the winner (`autotest.then`): the values that are not already in use. One that would leave this
+/// machine short of memory is not worth its minute: the n-gram table goes to RAM only if the calculation says it fits,
+/// and then it is compared with leaving it on the SSD.
+fn second_phase(cfg: &Config, memory: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    cfg.autotest
+        .then
+        .iter()
+        .filter(|v| v.key != "ple_io" || memory.get("ple_io").is_some_and(|x| x == "ram"))
+        .filter_map(|v| cfg.option(&v.key).map(|o| (v, o)))
+        .flat_map(|(v, o)| {
+            let other = |x: &&String| **x != o.value && **x != current_value(o);
+            v.values.iter().filter(other).map(|x| (v.key.clone(), x.clone())).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn clearly_faster(new: Option<f64>, old: f64, tie_percent: f64) -> bool {
+    new.is_some_and(|x| x > old * (1.0 + tie_percent / 100.0))
+}
+
+/// Waits for the load and measures. Returns the seconds it took to load and the tok/s of each fixed prompt.
 fn measure(
     cfg: &Config,
     child: &mut std::process::Child,
@@ -187,7 +238,7 @@ fn measure(
     lang: Lang,
     cancel: &AtomicBool,
     step: &dyn Fn(f32, &str),
-) -> Result<f64, String> {
+) -> Result<(f64, Vec<f64>), String> {
     let t0 = Instant::now();
     let model = loop {
         if cancel.load(Ordering::SeqCst) {
@@ -213,6 +264,7 @@ fn measure(
         );
         std::thread::sleep(Duration::from_millis(700));
     };
+    let load_s = t0.elapsed().as_secs_f64();
     step(0.62, t(lang, "test_measuring"));
     api::chat_speed(cfg, &model, WARMUP.0, WARMUP.1)?;
     let mut speeds = vec![];
@@ -226,7 +278,7 @@ fn measure(
         );
         speeds.push(api::chat_speed(cfg, &model, prompt, *max)?);
     }
-    Ok(speeds.iter().sum::<f64>() / speeds.len() as f64)
+    Ok((load_s, speeds))
 }
 
 #[cfg(test)]
@@ -240,7 +292,7 @@ mod tests {
         TestRow {
             values,
             tok_s: tps,
-            error: String::new(),
+            ..Default::default()
         }
     }
 
@@ -251,6 +303,19 @@ mod tests {
         assert!(c
             .iter()
             .all(|m| m.contains_key("drafter") && m.contains_key("kv")));
+    }
+
+    #[test]
+    fn second_phase_only_where_it_makes_sense() {
+        let memory = |ple: &str| BTreeMap::from([("ple_io".to_string(), ple.to_string())]);
+        let mut cfg = Config::default();
+        assert!(second_phase(&cfg, &memory("direct")).is_empty()); // it would not fit in RAM
+        set_values(&mut cfg, &memory("ram"));
+        assert_eq!(second_phase(&cfg, &memory("ram")), vec![("ple_io".to_string(), "direct".to_string())]);
+        assert_eq!(in_use(&cfg, "vram_reserve"), ""); // shown as "auto", but that is not a value for Basalt
+        assert_eq!(in_use(&cfg, "ple_io"), "ram");
+        assert!(clearly_faster(Some(106.0), 100.0, 5.0));
+        assert!(!clearly_faster(Some(104.0), 100.0, 5.0) && !clearly_faster(None, 0.0, 5.0));
     }
 
     #[test]

@@ -33,12 +33,12 @@ jobs:
       # version: portable.txt makes the app keep its settings next to the executable
       - name: Package
         run: |
-          name="basalt-manager-$TAG-windows-x64"
+          name="magma-$TAG-windows-x64"
           mkdir -p "dist/$name"
-          cp target/release/Basalt.exe "dist/$name.exe"
-          cp target/release/Basalt.exe README.md LICENSE THIRD_PARTY_NOTICES.md "dist/$name/"
-          echo "Portable mode: Basalt Manager keeps its settings in this folder. Delete this file to keep them in %APPDATA%." > "dist/$name/portable.txt"
+          cp target/release/Magma.exe "dist/$name.exe"
+          cp target/release/Magma.exe README.md LICENSE THIRD_PARTY_NOTICES.md "dist/$name/"
+          echo "Portable mode: Magma keeps its settings in this folder. Delete this file to keep them in %APPDATA%." > "dist/$name/portable.txt"
           cd dist && 7z a "$name.zip" "$name"
 
       - name: Draft release
-        run: gh release create "$TAG" dist/*.exe dist/*.zip --draft --verify-tag --generate-notes --title "Basalt Manager ${TAG#v}"
+        run: gh release create "$TAG" dist/*.exe dist/*.zip --draft --verify-tag --generate-notes --title "Magma ${TAG#v}"

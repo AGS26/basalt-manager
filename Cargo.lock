@@ -324,27 +324,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
-name = "basalt-manager"
-version = "0.3.0"
-dependencies = [
- "dirs",
- "eframe",
- "libc",
- "native-tls",
- "png 0.17.16",
- "raw-window-handle",
- "rfd",
- "serde",
- "serde_json",
- "sha2",
- "tray-icon",
- "ureq",
- "window-vibrancy",
- "windows-sys 0.59.0",
- "winresource",
-]
-
-[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2006,6 +1985,27 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "magma"
+version = "0.3.1"
+dependencies = [
+ "dirs",
+ "eframe",
+ "libc",
+ "native-tls",
+ "png 0.17.16",
+ "raw-window-handle",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tray-icon",
+ "ureq",
+ "window-vibrancy",
+ "windows-sys 0.59.0",
+ "winresource",
+]
 
 [[package]]
 name = "malloc_buf"

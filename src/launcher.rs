@@ -52,14 +52,14 @@ pub fn start(cfg: &Config, probe: &ProbeResult, lang: Lang) -> Result<Started, S
     let mut f = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let _ = writeln!(
         f,
-        "[basalt-manager] {iso}  {} {}",
+        "[magma] {iso}  {} {}",
         exe.display(),
         args.join(" ")
     );
     if !skipped.is_empty() {
         let _ = writeln!(
             f,
-            "[basalt-manager] {}: {}",
+            "[magma] {}: {}",
             t(Lang::En, "skipped"),
             skipped.join(", ")
         );
@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn last_line_strips_escapes() {
-        let p = std::env::temp_dir().join("basalt-manager-test.log");
+        let p = std::env::temp_dir().join("magma-test.log");
         std::fs::write(&p, "a\n\u{1b}[32m[server] placed ram 9.3GiB\u{1b}[0m\n\n").unwrap();
         assert_eq!(last_line(&p).unwrap(), "[server] placed ram 9.3GiB");
         let _ = std::fs::remove_file(p);

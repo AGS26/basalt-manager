@@ -1,4 +1,4 @@
-//! Console mode: `Basalt.exe start | stop | status | args | test`. Uses the same core as the window.
+//! Console mode: `Magma.exe start | stop | status | args | test`. Uses the same core as the window.
 
 use crate::api;
 use crate::config;
@@ -197,7 +197,12 @@ pub fn run(args: &[String]) -> i32 {
             let p = probe::run(&cfg);
             let hw = crate::recommend::detect();
             let base = crate::recommend::estimate(&cfg, &hw);
+            let pack = crate::memory::read_pack(std::path::Path::new(cfg.model.trim()));
+            let machine = crate::controller::machine(&hw, crate::controller::ram_gib());
+            let values = crate::controller::test_values(&cfg);
+            let memory = crate::recommend::memory_options(&cfg, &values, pack.as_ref(), machine.as_ref());
             out(&format!("hardware: {:?}  ->  estimate: {:?}", hw, base));
+            out(&format!("memory options: {memory:?}"));
             out(&format!(
                 "combinations: {}",
                 crate::autotest::combos(&cfg).len()
@@ -205,7 +210,7 @@ pub fn run(args: &[String]) -> i32 {
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let last = std::cell::RefCell::new(String::new());
             let r =
-                crate::autotest::run(&cfg, &p, lang, &base, &cancel, &|f: f32, label: String| {
+                crate::autotest::run(&cfg, &p, lang, &base, &memory, &cancel, &|f: f32, label: String| {
                     if *last.borrow() != label {
                         out(&format!("[{:>3.0} %] {label}", f * 100.0));
                         *last.borrow_mut() = label;
@@ -236,18 +241,19 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         Some("--version") => {
-            out(&format!("Basalt Manager {}", env!("CARGO_PKG_VERSION")));
+            out(&format!("Magma {}", env!("CARGO_PKG_VERSION")));
             0
         }
         _ => {
-            out("Basalt Manager - usage:");
-            out("  Basalt.exe                     opens the window");
-            out("  Basalt.exe start               starts Basalt and waits until the model is loaded");
-            out("  Basalt.exe stop                unloads the model and stops Basalt");
-            out("  Basalt.exe status              shows whether Basalt is up");
-            out("  Basalt.exe args                dry run: what is detected and the command line that would be used");
-            out("  Basalt.exe test                runs the performance test and saves Auto's recommendation");
-            out("  Basalt.exe --settings [tab]    opens the window on Settings (advanced | install | about)");
+            out("Magma - usage:");
+            out("  Magma.exe                     opens the window");
+            out("  Magma.exe start               starts Basalt and waits until the model is loaded");
+            out("  Magma.exe stop                unloads the model and stops Basalt");
+            out("  Magma.exe status              shows whether Basalt is up");
+            out("  Magma.exe args                dry run: what is detected and the command line that would be used");
+            out("  Magma.exe test                runs the performance test and saves Auto's recommendation");
+            out("  Magma.exe --settings [tab]    opens the window on Settings (advanced | install | about)");
+            out("  Magma.exe --results           opens the window with the results of the last test");
             out(&format!("  config: {}", path.display()));
             0
         }

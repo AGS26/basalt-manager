@@ -2,11 +2,11 @@
 
 ## Basalt
 
-Basalt Manager is an unofficial tool and is not affiliated with the Basalt project. It contains material derived from
+Magma is an unofficial tool and is not affiliated with the Basalt project. It contains material derived from
 [Basalt](https://github.com/jesdga95/basalt):
 
-- `assets/basalt.ico`, `assets/basalt-256.png`, `assets/basalt-32.png`: rendered from Basalt's honeycomb favicon
-  (`serve/web/favicon.svg`, dark-theme variant).
+- `assets/basalt-256.png`: rendered from Basalt's honeycomb favicon (`serve/web/favicon.svg`, dark-theme variant), shown
+  beside Basalt's name in the About tab. Magma's own icon uses the same colours.
 - `tests/fixtures/serve-help.txt`, `tests/fixtures/engine-help.txt`: the output of `basalt serve --help` and
   `basalt --help` (v0.7.3), used as test data for flag detection.
 

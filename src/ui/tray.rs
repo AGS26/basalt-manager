@@ -63,7 +63,7 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
     }
     let Ok(tray) = TrayIconBuilder::new()
         .with_icon(icon)
-        .with_tooltip("Basalt")
+        .with_tooltip("Magma")
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()

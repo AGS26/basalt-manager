@@ -1,11 +1,13 @@
-# Basalt Manager
+<p align="center"><img src="assets/magma-256.png" alt="" width="112"></p>
+
+# Magma
 
 An unofficial, lightweight desktop manager for the [Basalt](https://basaltllm.com) local inference server.
-Start and stop Basalt, see whether it is up and where, pick the launch settings, and let it measure the best ones for
-your machine — without a terminal.
+Start and stop Basalt, see whether it is up and where, pick the launch settings, see how much memory they will take, and
+let it measure the best ones for your machine — without a terminal.
 
-Basalt's own web console (served by Basalt while it runs) stays the place for deep monitoring; Basalt Manager handles
-the process around it: launching, stopping, configuration and status at a glance.
+Basalt's own web console (served by Basalt while it runs) stays the place for deep monitoring; Magma handles the process
+around it: launching, stopping, configuration and status at a glance. Up to 0.3.0 it was called *Basalt Manager*.
 
 > Status: v0.3, Windows 10/11 x64. Linux (Fedora, Arch-based) is planned: the core is portable and
 > `cargo check --target x86_64-unknown-linux-gnu` passes, but the tray and single-instance parts are still stubs there.
@@ -30,8 +32,11 @@ the process around it: launching, stopping, configuration and status at a glance
   the SSD, and a warning if the chosen context does not fit. It follows the settings as you change them, is corrected with
   each real start and, while Basalt runs, shows the split Basalt reports.
 - **Auto**: applies recommended settings — estimated instantly from the hardware (VRAM, RAM), or measured by the test.
+  The memory options are calculated for the free memory of the moment: all of the conversation in VRAM if it fits, part of
+  it in RAM only if it does not, and the n-gram table in RAM only with plenty to spare.
 - **Test**: starts Basalt with several drafter × KV-cache combinations, measures the generation speed of each with fixed
-  prompts and keeps the best as Auto's recommendation (~5 min). Click the progress bar to stop it.
+  prompts and keeps the best as Auto's recommendation (~5 min). With RAM to spare it also compares the n-gram table there
+  and on the SSD. A window then shows the figures and what would change, to apply it or not. [How it works](#the-performance-test). Click the progress bar to stop it.
 - **System tray**: closing the window while Basalt runs can minimize to the tray, quit and stop Basalt, or quit and leave
   Basalt running (Settings → Advanced).
 - **Settings view** (gear): the other launch settings, context limit (128K…1M), close behaviour, installation paths, language,
@@ -39,7 +44,7 @@ the process around it: launching, stopping, configuration and status at a glance
 - **Updates itself**: looks for a new version at startup (can be turned off in Settings → About). An arrow next to the
   window buttons downloads it, a thin line shows the progress and "Update" restarts the app into it. Basalt keeps running
   meanwhile.
-- **Command line** in the same executable: `Basalt.exe start | stop | status | args | test`.
+- **Command line** in the same executable: `Magma.exe start | stop | status | args | test`.
 - Dark, frameless window in the style of Basalt's website, with Windows 11 acrylic and rounded corners.
 - English and Spanish UI: automatic (Spanish systems get Spanish, everything else English) or chosen in
   Settings → Installation, applied at once.
@@ -48,7 +53,7 @@ the process around it: launching, stopping, configuration and status at a glance
 
 The app hard-codes nothing about Basalt beyond its most stable surface:
 
-- **Launch flags are data, not code**: every setting in `basalt-manager.json` names its flag and values. A renamed flag
+- **Launch flags are data, not code**: every setting in `magma.json` names its flag and values. A renamed flag
   is a JSON edit, not a new build.
 - At run time the app reads `basalt --help` and `basalt serve --help`. A setting whose flag the installed Basalt does not
   list is skipped and marked "not supported". If the help cannot be read, nothing is filtered.
@@ -57,7 +62,7 @@ The app hard-codes nothing about Basalt beyond its most stable surface:
 - Stopping tries `/unload`, then `/v1/unload`, then closes the processes (with a warning that the profile may not have
   been saved).
 - A newer `basalt-v*` folder next to the configured one is offered with one click.
-- `Basalt.exe args` prints what the app detects and the exact command line it would run, without starting anything.
+- `Magma.exe args` prints what the app detects and the exact command line it would run, without starting anything.
 
 ## Getting started (Windows)
 
@@ -70,9 +75,9 @@ The app hard-codes nothing about Basalt beyond its most stable surface:
    not on your `PATH`, the folder that holds its DLLs. Save.
 4. Press **Auto** (or run **Test**) and **Start Basalt**.
 
-The configuration is saved as `basalt-manager.json` next to the executable if that file or `portable.txt` exists there
-(portable mode; the zip includes `portable.txt`), otherwise in the user configuration folder (`%APPDATA%\basalt-manager\`). See
-[`basalt-manager.example.json`](basalt-manager.example.json) for a complete example.
+The configuration is saved as `magma.json` next to the executable if that file or `portable.txt` exists there
+(portable mode; the zip includes `portable.txt`; settings saved as `basalt-manager.json` by older versions are copied), otherwise in the user configuration folder (`%APPDATA%\magma\`). See
+[`magma.example.json`](magma.example.json) for a complete example.
 
 ### Main configuration keys
 
@@ -85,7 +90,7 @@ The configuration is saved as `basalt-manager.json` next to the executable if th
 | `options` | The launch settings shown in the UI: `key`, `label`, `flag`, `value` (empty = Basalt's default, nothing is passed), `choices` (each may carry its own `args`), `widget` (`slider`, `range`, `number`, `file`, `save`), `limit`, `help`, `group`, `default_hint`. An option of your own is shown in the main window |
 | `extra_args` | Fixed arguments appended to every launch |
 | `status_fields` | Data shown from `/v1/status`: `label`, dotted `path`, optional `total_path`, `format` |
-| `autotest` | What the test combines (`vary`) and the tie margin (`tie_percent`) |
+| `autotest` | What the test combines (`vary`), what it then tries one by one on the winner (`then`) and the tie margin (`tie_percent`) |
 | `auto` | The current recommendation (written by the app) |
 | `memory` | What real starts taught the memory estimate, per model (written by the app) |
 | `ui` | `language` (`auto`/`es`/`en`), `backdrop` (`acrylic`/`mica`/`none`), `close_action` (`tray`/`stop`/`leave`), `check_updates`, … |
@@ -93,17 +98,61 @@ The configuration is saved as `basalt-manager.json` next to the executable if th
 ## Command line
 
 ```
-Basalt.exe                     opens the window
-Basalt.exe start               starts Basalt and waits until the model is loaded
-Basalt.exe stop                unloads the model and stops Basalt
-Basalt.exe status              shows whether Basalt is up
-Basalt.exe args                dry run: what is detected and the command line that would be used
-Basalt.exe test                runs the performance test and saves Auto's recommendation
-Basalt.exe --settings [tab]    opens the window on Settings (advanced | install | about)
+Magma.exe                     opens the window
+Magma.exe start               starts Basalt and waits until the model is loaded
+Magma.exe stop                unloads the model and stops Basalt
+Magma.exe status              shows whether Basalt is up
+Magma.exe args                dry run: what is detected and the command line that would be used
+Magma.exe test                runs the performance test and saves Auto's recommendation
+Magma.exe --settings [tab]    opens the window on Settings (advanced | install | about)
+Magma.exe --results           opens the window with the results of the last test
 ```
 
-Diagnostics: set the environment variable `BASALT_MANAGER_DEBUG` to log every mouse click the window receives to
-`%TEMP%\basalt-manager-debug.log`.
+Diagnostics: set the environment variable `MAGMA_DEBUG` to log every mouse click the window receives to
+`%TEMP%\magma-debug.log`.
+
+## The performance test
+
+The fastest settings depend on the computer: a lighter drafter or a smaller KV cache leaves more experts on the GPU, which
+may or may not make up for what it gives up. The **Test** button (or `Magma.exe test`) measures it with your own model
+and hardware instead of guessing. Basalt must be stopped; it takes about 5 minutes and can be cancelled by clicking the
+progress bar.
+
+**What it compares.** Four combinations: drafter (DFlash 2 or MTP) × KV cache (`int8` or `nvfp4`). Everything else stays as
+in your settings, except the memory options, which are set to the calculated ones so that a leftover value does not spoil
+the measurements.
+
+**What it does with each one:**
+
+1. Starts Basalt and waits until the model is loaded (the *load* time in the results).
+2. Sends a one-word request that is not measured, so that the first-use work is out of the way.
+3. Sends two fixed prompts, at temperature 0 and without reasoning: a Python function to write (up to 400 tokens, *code*)
+   and an explanation of about 250 words (up to 350 tokens, *prose*). They behave differently: drafters guess code better.
+4. Reads the generation speed Basalt reports for each one (tokens per second, without the time to read the prompt) and
+   stops it cleanly. The result is the mean of both.
+
+The first combination runs twice and its better result counts, because it starts with the system's file cache still cold.
+
+**A second phase, only with RAM to spare.** If the calculation says that the model's n-gram table fits in RAM with every
+expert, the winner is tried with the table in RAM and on the SSD, and the change is kept only if it is clearly faster. On a
+computer where it does not fit the test skips it: there it makes Basalt several times slower.
+
+**How the winner is chosen.** The fastest one, unless a preferred one is within the margin of error (5 % by default): then
+the preferred one wins, that is, `int8` over `nvfp4` (more precise) and DFlash 2 over MTP (Basalt's default). The same
+combination can vary by that much between two runs, so a smaller difference means nothing.
+
+**What you get.** A window with the speed of each combination, the reason for the recommendation and the settings that would
+change, to apply them or close it without changes. The recommendation is also kept for the **Auto** button;
+`Magma.exe --results` shows the last results again.
+
+**What it does not measure.** Answer quality, the speed of reading long prompts, long conversations or several requests at
+once. The free memory matters too: close what you do not usually have open, and repeat the test if you change the model,
+Basalt's version or the memory of the computer. The other memory options are calculated, not measured: keeping part of the
+conversation in RAM, for example, only pays off when it does not fit in the VRAM (on an 8 GB card it cost 20-35 % of the
+speed when it was not needed), and a VRAM reserve of 256, 512 or 700 MB made no measurable difference.
+
+What is combined can be changed in `magma.json`: `autotest.vary` (every combination of these values, in order of
+preference), `autotest.then` (tried one by one on the winner) and `autotest.tie_percent`.
 
 ### How the memory estimate works
 
@@ -128,7 +177,7 @@ linker, the Windows SDK and `rc.exe`, which embeds the icon).
 ```
 cargo test
 cargo check --target x86_64-unknown-linux-gnu   # the Linux side compiles
-cargo build --release                           # target/release/Basalt.exe
+cargo build --release                           # target/release/Magma.exe
 ```
 
 ## Project layout
@@ -137,7 +186,7 @@ cargo build --release                           # target/release/Basalt.exe
 src/
   main.rs         entry point: window or command-line mode
   cli.rs          start | stop | status | args | test
-  config.rs       basalt-manager.json: paths, options as data, status fields
+  config.rs       magma.json: paths, options as data, status fields
   probe.rs        version, accepted flags (--help), pre-start check, newer installs
   download.rs     HTTPS downloads: resumable, verified with SHA-256
   updater.rs      updates of the app from its GitHub releases

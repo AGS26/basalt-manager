@@ -182,6 +182,8 @@ pub struct Usage {
     pub kv_unknown: bool,
     /// The context asked for does not fit in the VRAM: tokens that do.
     pub context_fits: Option<u64>,
+    /// Part of the conversation is kept in RAM although all of it would fit in the VRAM (measured: 20-35 % slower).
+    pub kv_needless: bool,
     /// GiB missing to load the model at all.
     pub missing: Option<f64>,
     /// Reported by Basalt, not estimated.
@@ -273,6 +275,7 @@ pub fn estimate(p: &Pack, args: &[String], m: &Machine, learned: Option<&Learned
     if kv_want > kv_max && u.missing.is_none() {
         u.context_fits = Some((kv_max / per_token) as u64);
     }
+    u.kv_needless = resident.is_some() && per_token > 0.0 && per_token * context <= kv_max;
     let kv = kv_want.min(kv_max);
     u.experts_vram_empty = p.experts.min(room);
     u.vram = Split {
@@ -466,12 +469,12 @@ pub fn current(cfg: &Config, args: &[String], snap: &crate::controller::Snapshot
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::config::split_args;
 
     /// Qwen4-35B-A3B-NVFP4.basalt
-    fn qwen4() -> Pack {
+    pub fn qwen4() -> Pack {
         let s: Vec<(String, u64)> = [
             ("tokenizer/vocab.json", 5740407u64),
             ("dense", 130175488),
@@ -495,7 +498,7 @@ mod tests {
     }
 
     /// RTX 5070 Laptop 8 GB, 32 GB of RAM.
-    fn machine(ram_free: f64) -> Machine {
+    pub fn machine(ram_free: f64) -> Machine {
         Machine { vram_total: 7.96, vram_free: 7.706, ram_total: 31.64, ram_free }
     }
 
@@ -532,7 +535,9 @@ mod tests {
         }
         let streamed = split_args("--max-context 524288 --kv int8 --kv-resident 32768");
         let u = estimate(&qwen4(), &streamed, &machine(28.0), None);
-        assert!(u.context_fits.is_none() && u.ram.kv > 5.0);
+        assert!(u.context_fits.is_none() && u.ram.kv > 5.0 && !u.kv_needless);
+        let needless = split_args("--max-context 131072 --kv int8 --kv-resident 32768");
+        assert!(estimate(&qwen4(), &needless, &machine(28.0), None).kv_needless);
     }
 
     #[test]

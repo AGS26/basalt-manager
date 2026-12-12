@@ -14,6 +14,9 @@ use std::time::Duration;
 /// Only Windows releases are published for now.
 pub const SUPPORTED: bool = cfg!(all(windows, target_arch = "x86_64"));
 pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+/// Addresses of the project: the first one, from when it was called Basalt Manager, and the one it can be renamed to
+/// (GitHub redirects the old one, but the files then come from the new one).
+const TRUSTED: [&str; 2] = ["https://github.com/AGS26/basalt-manager", "https://github.com/AGS26/magma"];
 const ASSET_SUFFIX: &str = "-windows-x64.exe";
 /// Argument of the new version's first start: the PID of the old one, to wait for it.
 pub const AFTER_UPDATE: &str = "--after-update";
@@ -133,14 +136,14 @@ fn set(state: &Mutex<State>, notify: &Arc<dyn Fn() + Send + Sync>, new: State) {
 fn api_url() -> String {
     // debug builds can point to a local server, to try the whole process without publishing a release
     #[cfg(debug_assertions)]
-    if let Ok(u) = std::env::var("BASALT_MANAGER_UPDATE_URL") {
+    if let Ok(u) = std::env::var("MAGMA_UPDATE_URL") {
         return u;
     }
     format!("{}/releases/latest", REPOSITORY.replace("https://github.com/", "https://api.github.com/repos/"))
 }
 
 fn trusted(url: &str) -> bool {
-    url.starts_with(&format!("{REPOSITORY}/releases/download/"))
+    TRUSTED.iter().any(|repo| url.starts_with(&format!("{repo}/releases/download/")))
         || (cfg!(debug_assertions) && url.starts_with("http://127.0.0.1:"))
 }
 
@@ -193,7 +196,7 @@ fn parse_release(v: &Value, current: &str) -> Result<Option<Release>, String> {
     }))
 }
 
-/// "Basalt.exe" -> "Basalt.new.exe", in the same folder (a rename only works within a volume).
+/// "Magma.exe" -> "Magma.new.exe", in the same folder (a rename only works within a volume).
 fn sibling(exe: &Path, tag: &str) -> PathBuf {
     let mut name = exe.file_stem().unwrap_or_default().to_os_string();
     name.push(format!(".{tag}"));
@@ -287,7 +290,7 @@ pub fn clean_up() {
     });
 }
 
-/// Debug builds with `--snapshot`: `BASALT_MANAGER_UPDATE_DEMO=available|downloading|ready` shows that state.
+/// Debug builds with `--snapshot`: `MAGMA_UPDATE_DEMO=available|downloading|ready` shows that state.
 #[cfg(debug_assertions)]
 pub fn demo(u: &Updater) {
     let r = Release {
@@ -297,7 +300,7 @@ pub fn demo(u: &Updater) {
         size: 1,
         sha256: String::new(),
     };
-    match std::env::var("BASALT_MANAGER_UPDATE_DEMO").as_deref() {
+    match std::env::var("MAGMA_UPDATE_DEMO").as_deref() {
         Ok("available") => u.set(State::Available(r, None)),
         Ok("downloading") => u.set(State::Downloading(r, 0.6)),
         Ok("ready") => u.set(State::Ready(r)),
@@ -314,12 +317,12 @@ mod tests {
         json!({
             "tag_name": tag,
             "assets": [
-                {"name": format!("basalt-manager-{tag}-windows-x64.zip"), "size": 5, "digest": "sha256:00",
+                {"name": format!("magma-{tag}-windows-x64.zip"), "size": 5, "digest": "sha256:00",
                  "browser_download_url": "x"},
-                {"name": format!("basalt-manager-{tag}-windows-x64.exe"), "size": 4_000_000,
+                {"name": format!("magma-{tag}-windows-x64.exe"), "size": 4_000_000,
                  "digest": format!("sha256:{}", "Ab".repeat(32)),
                  "browser_download_url":
-                    format!("{REPOSITORY}/releases/download/{tag}/basalt-manager-{tag}-windows-x64.exe")}
+                    format!("{REPOSITORY}/releases/download/{tag}/magma-{tag}-windows-x64.exe")}
             ]
         })
     }
@@ -332,6 +335,10 @@ mod tests {
         assert_eq!(r.sha256, "ab".repeat(32));
         assert_eq!(r.page, format!("{REPOSITORY}/releases/tag/v0.10.0"));
         assert_eq!(parse_release(&release("v0.9.3"), "0.9.3"), Ok(None));
+        // also after renaming the repository
+        assert!(trusted("https://github.com/AGS26/magma/releases/download/v1.0.0/magma-v1.0.0-windows-x64.exe"));
+        assert!(!trusted("https://github.com/AGS26/magma-fake/releases/download/v1.0.0/a-windows-x64.exe"));
+        assert!(TRUSTED.contains(&REPOSITORY));
         assert_eq!(parse_release(&release("v0.9.2"), "0.9.3"), Ok(None));
     }
 
@@ -351,11 +358,11 @@ mod tests {
 
     #[test]
     fn swap_and_undo() {
-        let d = std::env::temp_dir().join(format!("basalt-manager-test-swap-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("magma-test-swap-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let exe = d.join("Basalt.exe");
+        let exe = d.join("Magma.exe");
         let (new, old) = (sibling(&exe, "new"), sibling(&exe, "old"));
-        assert_eq!(new.file_name().unwrap(), "Basalt.new.exe");
+        assert_eq!(new.file_name().unwrap(), "Magma.new.exe");
         std::fs::write(&exe, "1").unwrap();
         assert!(swap(&exe, &new, &old).is_err()); // nothing downloaded: the current one stays in place
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "1");
