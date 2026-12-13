@@ -25,7 +25,7 @@ around it: launching, stopping, configuration and status at a glance. Up to 0.3.
   fills up and says what Basalt is doing while it loads, and empties as a stop gives the memory back.
 - **Choose the model** next to the status, among the ones on your disk. If Basalt is running, it restarts with it after
   asking. Each one keeps its own settings and test result.
-- **Download models**: a window (from that list, or Settings → Installation) with the models published on
+- **Download models**: a window (from that list, or Settings → Installation and versions) with the models published on
   Hugging Face by Basalt's author and, marked as "community", those its documentation links to. It says which ones fit in
   your computer and why, whether they are dense or mixtures of experts and how many parameters are active, downloads them
   (pause and go on whenever you like), deletes them and leaves the settings ready to start with the one you choose.
@@ -35,7 +35,7 @@ around it: launching, stopping, configuration and status at a glance. Up to 0.3.
 - **Launch settings** as controls: a snapping context slider and dropdowns for KV cache, drafter, port and vision, each
   with a "?" explaining what it does and when to pick each value.
 - **More settings when you need them**: the main window has the most useful ones (also memory reserves, experts in RAM,
-  concurrent requests, network access, unloading the model when idle); Settings → Advanced has the rest (checkpoints,
+  concurrent requests, network access, unloading the model when idle); Settings → Basalt has the rest (checkpoints,
   expert profile, conversations kept in RAM or on disk, alias, API key…). Anything else goes in "Extra arguments", checked
   against the options your Basalt version lists.
 - **Memory amounts are sliders** sized to your computer, with the exact value editable beside them ("700", "2 GB", "128K").
@@ -51,20 +51,21 @@ around it: launching, stopping, configuration and status at a glance. Up to 0.3.
   prompts and keeps the best as Auto's recommendation (~5 min). With RAM to spare it also compares the n-gram table there
   and on the SSD. A window then shows the figures and what would change, to apply it or not. [How it works](#the-performance-test). Click the progress bar to stop it.
 - **System tray**: closing the window while Basalt runs can minimize to the tray, quit and stop Basalt, or quit and leave
-  Basalt running (Settings → Advanced). A click on the icon opens the window; the right button, the menu to start or stop
+  Basalt running (Settings → Application). A click on the icon opens the window; the right button, the menu to start or stop
   Basalt, open its web console, copy the API address or quit.
 - **Light**: about 20 MB of RAM with the window open and 5 MB in the tray, where it uses about 1 % of a CPU core, so that the
   memory and the processor are left for the model (measured on one computer, with Intel graphics; Windows keeps more memory
   reserved).
-- **Settings view** (gear): the other launch settings, context limit (automatic for the model and your VRAM, or fixed:
-  128K…1M), close behaviour, installation paths, language, about. Tabs and card stay in place; only the card's content scrolls.
-- **Updates itself**: looks for a new version at startup (can be turned off in Settings → About). An arrow next to the
-  window buttons downloads it, a thin line shows the progress and "Update" restarts the app into it. Basalt keeps running
-  meanwhile.
+- **Settings view** (gear), in three tabs by what each thing is about. *Basalt*: the other launch settings, the context limit
+  (automatic for the model and your VRAM, or fixed: 128K…1M) and the extra arguments. *Application*: language, what closing
+  does, what the main window shows, looking for updates. *Installation and versions*: Magma and Basalt, and the folders.
+- **One place for updates**: Magma and Basalt are checked at startup (can be turned off in Settings → Application), and an
+  arrow next to the window buttons names what is new. It opens a window with what each one brings. Magma is downloaded there,
+  a bar in the header shows the progress, and "Update" restarts the app into it; Basalt keeps running meanwhile.
 - **Command line** in the same executable: `Magma.exe start | stop | status | args | test | versions | install | use`.
 - Dark, frameless window in the style of Basalt's website, with Windows 11 acrylic and rounded corners.
 - English and Spanish UI: automatic (Spanish systems get Spanish, everything else English) or chosen in
-  Settings → Installation, applied at once.
+  Settings → Application, applied at once.
 
 ## Designed to survive Basalt updates
 
@@ -91,10 +92,10 @@ The app hard-codes as little as possible about Basalt beyond its most stable sur
    signed, so Windows SmartScreen may warn the first time: "More info" → "Run anyway".
 2. Run it and press **Install Basalt**.
 
-If you already have Basalt, open Settings (gear) → **Installation** instead, set its folder and save. **Versions…** →
-**Install** prepares what that version lacks, and **Download models…** gets a model; if you have them, set the model file and,
-if the CUDA runtime is not on your `PATH`, the folder that holds its DLLs. Then press **Auto** (or run **Test**) and
-**Start Basalt**.
+If you already have Basalt, open Settings (gear) → **Installation and versions** instead, set its folder and save.
+**Versions…** → **Install** prepares what that version lacks (Python, CUDA), and **Download models…** gets a model; if you have
+one, set its file. Then press **Auto** (or run **Test**) and **Start Basalt**. If you keep the CUDA DLLs in a folder of your own
+that is not on your `PATH`, add it to `env_path_prepend` in `magma.json`.
 
 ### First installation
 
@@ -130,7 +131,7 @@ The configuration is saved as `magma.json` next to the executable if that file o
 |---|---|
 | `basalt_dir` | Basalt release folder (the one that contains `bin/`) |
 | `model`, `model_flag` | Model pack, and the flag that passes it (`--model`; empty = positional) |
-| `env_path_prepend` | Folders added to `PATH` for the Basalt process only (e.g. CUDA runtime DLLs) |
+| `env_path_prepend` | Folders added to `PATH` for the Basalt process only (e.g. CUDA runtime DLLs). Written when installing or changing the version; folders of your own go here too |
 | `python` | Python that runs Basalt's server, passed as `--python` (empty = the `.venv` in Basalt's folder). Written when changing the version |
 | `log_dir` | Where Basalt's output is written (`<basalt_dir>/logs` if empty) |
 | `options` | The launch settings shown in the UI: `key`, `label`, `flag`, `value` (empty = Basalt's default, nothing is passed), `choices` (each may carry its own `args`), `widget` (`slider`, `range`, `number`, `file`, `save`), `limit`, `fixed_limit` (false: the context limit follows the model), `help`, `group`, `default_hint`. An option of your own is shown in the main window |
@@ -156,11 +157,11 @@ Magma.exe test                runs the performance test and saves Auto's recomme
 Magma.exe versions            lists the versions of Basalt: installed (* in use) and published
 Magma.exe install [X.Y.Z]     installs that version of Basalt, or the latest one, beside the others
 Magma.exe use X.Y.Z           changes to a version that is installed
-Magma.exe --settings [tab]    opens the window on Settings (advanced | install | about)
+Magma.exe --settings [tab]    opens the window on Settings (basalt | app | install)
 Magma.exe --results           opens the window with the results of the last test
 Magma.exe --models            opens the window with the models to download
 Magma.exe --setup             opens the window of the first installation
-Magma.exe --versions          opens the window with the versions of Basalt
+Magma.exe --versions          opens the window with the versions of Magma and Basalt
 ```
 
 Diagnostics: set the environment variable `MAGMA_DEBUG` to log every mouse click the window receives to
@@ -242,8 +243,8 @@ experts on the SSD: if they do not fit in the RAM it does not start, and the app
 
 ## Versions of Basalt
 
-A line under the main button says when there is a new version. It opens the window (also in Settings → Installation →
-**Versions…**) with the published and the installed versions and the release notes: first what changes for those who already
+The arrow next to the window buttons says when there is a new version. It opens the window (also in Settings → Installation
+and versions → **Versions…**) with the published and the installed versions and the release notes: first what changes for those who already
 use Basalt, then the highlights.
 
 - **Installing** downloads the release, checks it against the SHA-256 GitHub publishes, unpacks it apart and starts it once.
@@ -300,6 +301,7 @@ src/
   family.rs       what each model accepts
   download.rs     HTTPS downloads: resumable, verified with SHA-256
   updater.rs      updates of the app from its GitHub releases
+  github.rs       what both have in common: reading a release and the hash of its file
   api.rs          tolerant HTTP client (/health, /v1/models, /v1/status, unload, chat speed)
   launcher.rs     build the command line, start, stop safely, logs
   controller.rs   background thread: polling, start/stop/test commands, state snapshot
@@ -307,7 +309,7 @@ src/
   recommend.rs    hardware-based recommendation for Auto
   autotest.rs     the performance test
   i18n.rs         English and Spanish texts
-  ui/             egui window (app.rs), models (models.rs), versions (versions.rs), first installation (setup.rs), test results (results.rs), theme and fonts (mod.rs), tray (tray.rs)
+  ui/             egui window (app.rs), settings (settings.rs), models (models.rs), versions and updates (versions.rs), first installation (setup.rs), test results (results.rs), theme and fonts (mod.rs), tray (tray.rs)
   platform/       OS-specific code behind the same functions (windows.rs, linux.rs)
 tests/fixtures/   real Basalt help output and /v1/status samples used by the unit tests
 ```

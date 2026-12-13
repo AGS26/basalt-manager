@@ -1,5 +1,5 @@
-//! Window with the versions of Basalt: what the new ones bring, installing them and changing from one to another. Part of
-//! app.rs (it uses its state).
+//! Window with the versions of Magma and of Basalt: what the new ones bring, installing them and, with Basalt, changing from
+//! one to another; and the notice about them in the header. Part of app.rs (it uses its state).
 
 use super::models::{bin_button, decimal, duration_label, row_button, GOOD};
 use super::*;
@@ -58,6 +58,8 @@ impl Row {
 }
 
 enum Action {
+    /// The next step of an update of Magma, or cancelling it.
+    Magma,
     Install(Target),
     Cancel,
     Use(PathBuf),
@@ -175,6 +177,48 @@ fn note_line(ui: &mut egui::Ui, text: &str) {
     });
 }
 
+/// First line of a row: the name of a version, which opens its page, and whether it is a new one. Returns whether it was
+/// clicked.
+fn row_name(ui: &mut egui::Ui, r: egui::Rect, name: &str, page: Option<&str>, newer: bool, lang: Lang) -> bool {
+    let p = ui.painter_at(r);
+    let y = r.top() + 15.0;
+    let galley = p.layout_no_wrap(name.to_string(), semibold(13.5), FG);
+    let at = egui::Rect::from_min_size(egui::pos2(r.left(), y - galley.size().y / 2.0), galley.size());
+    p.galley(at.min, galley, FG);
+    if newer {
+        let tag = p.layout_no_wrap(t(lang, "ver_new").to_string(), egui::FontId::proportional(11.0), ACCENT);
+        let pill = egui::Rect::from_min_size(egui::pos2(at.right() + 10.0, y - 8.5), tag.size() + Vec2::new(14.0, 3.0));
+        p.rect_stroke(pill, 8.0, Stroke::new(1.0f32, alpha(ACCENT, 140)), egui::StrokeKind::Inside);
+        p.galley(pill.center() - tag.size() / 2.0, tag, ACCENT);
+    }
+    let Some(page) = page else { return false };
+    let link = ui.interact(at, ui.id().with(("version-page", name)), Sense::click());
+    if link.hovered() {
+        p.line_segment([at.left_bottom(), at.right_bottom()], Stroke::new(1.0f32, FG2));
+    }
+    link.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("{}\n{page}", t(lang, "ver_page"))).clicked()
+}
+
+/// Second line of a row, up to `end`; what does not fit is read by pointing at it.
+fn row_line(ui: &mut egui::Ui, r: egui::Rect, end: f32, text: &str, col: Color32) {
+    let y = r.top() + 32.0;
+    let place = egui::Rect::from_min_max(egui::pos2(r.left(), y - 8.0), egui::pos2(end, y + 8.0));
+    let p = ui.painter_at(r).with_clip_rect(place.intersect(ui.clip_rect()));
+    let line = p.layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), col);
+    let cut = line.size().x > place.width();
+    p.galley(egui::pos2(place.left(), y - line.size().y / 2.0), line, col);
+    if cut {
+        ui.interact(place, ui.id().with(("version-text", r.top() as i32)), Sense::hover()).on_hover_text(text);
+    }
+}
+
+/// Progress, along the bottom of a row.
+fn row_bar(p: &egui::Painter, r: egui::Rect, fraction: f32) {
+    let bar = egui::Rect::from_min_max(egui::pos2(r.left(), r.bottom() - 4.0), egui::pos2(r.right() - SIZE_RIGHT, r.bottom() - 2.0));
+    p.rect_filled(bar, 1.0, RAISED);
+    p.rect_filled(egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * fraction, bar.height())), 1.0, ACCENT);
+}
+
 impl BasaltApp {
     pub(super) fn open_versions(&mut self) {
         if self.versions_view.is_none() {
@@ -182,6 +226,10 @@ impl BasaltApp {
         }
         self.versions.check(true);
         self.versions.look(&self.cfg, true);
+        // (one that is already known stays as it is, with its download)
+        if updater::SUPPORTED && !matches!(self.upd.state(), updater::State::Available(..)) {
+            self.upd.check();
+        }
     }
 
     pub(super) fn versions_window(&mut self, ctx: &egui::Context, snap: &Snapshot) {
@@ -217,13 +265,141 @@ impl BasaltApp {
         news(&self.versions.state(), self.basalt_version(snap)?, &self.cfg.ui.passed_over)
     }
 
-    /// The line of the main window about versions, if there is something to say.
-    pub(super) fn version_notice(&self, snap: &Snapshot) -> Option<String> {
-        if let Some(a) = self.versions.active() {
-            return Some(format!("{} {}: {:.0} %", self.t("ver_installing"), label(a.version), a.fraction() * 100.0));
+    /// What is being done with the versions, or the new ones there are, in the header, left of the window buttons: a bar
+    /// while something is downloaded, an arrow with their names (only the arrow if they do not fit) and, once Magma is
+    /// downloaded, a word that restarts into it. All but the last one open this window.
+    pub(super) fn update_indicator(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        use updater::State;
+        const H: f32 = 30.0;
+        let lang = self.lang;
+        let (mut open, mut restart) = (false, false);
+        let button = |ui: &mut egui::Ui, width: f32, enabled: bool| {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, H), if enabled { Sense::click() } else { Sense::hover() });
+            if enabled && resp.hovered() {
+                ui.painter().rect_filled(rect, 0.0, alpha(RAISED, 170));
+            }
+            (rect, if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp })
+        };
+        let mut bar = |ui: &mut egui::Ui, fraction: f32, tip: String| {
+            let (rect, resp) = button(ui, 48.0, true);
+            let line = egui::Rect::from_center_size(rect.center(), Vec2::new(34.0, 4.0));
+            ui.painter().rect_filled(line, 2.0, Color32::from_rgb(0x3a, 0x45, 0x50));
+            let done = egui::Rect::from_min_size(line.min, Vec2::new(line.width() * fraction.clamp(0.0, 1.0), line.height()));
+            ui.painter().rect_filled(done, 2.0, ACCENT);
+            open |= resp.on_hover_text(tip).clicked();
+        };
+        let (mut news, mut failed) = (vec![], None);
+        match self.upd.state() {
+            State::Ready(r) => {
+                let can = self.can_restart(snap);
+                let col = if can { ACCENT } else { FG3 };
+                let galley = ui.painter().layout_no_wrap(t(lang, "upd_restart_short").to_string(), semibold(12.5), col);
+                let (rect, resp) = button(ui, galley.size().x + 20.0, can);
+                ui.painter().galley(rect.center() - galley.size() / 2.0, galley, col);
+                let tip = format!("{} {}. {}", t(lang, "upd_ready"), r.version, t(lang, if can { "upd_restart_hint" } else { "upd_wait" }));
+                restart = resp.on_hover_text(tip).clicked() && can;
+            }
+            State::Downloading(r, f) => bar(ui, f, format!("{} Magma {}: {:.0} %", t(lang, "upd_downloading"), r.version, f * 100.0)),
+            State::Available(r, error) => {
+                news.push(format!("Magma {}", r.version));
+                failed = error;
+            }
+            _ => {}
         }
-        let (version, here) = self.basalt_news(snap)?;
-        Some(self.t(if here { "ver_waiting" } else { "ver_available" }).replace("{}", &label(version)))
+        // (the first installation has its own button)
+        if versions::SUPPORTED && !self.setup_run.as_ref().is_some_and(|r| r.going()) {
+            if let Some(a) = self.versions.active() {
+                bar(ui, a.fraction(), format!("{} {}: {:.0} %", t(lang, "ver_installing"), label(a.version), a.fraction() * 100.0));
+            } else if let Some((version, _)) = self.basalt_news(snap) {
+                news.push(format!("Basalt {}", label(version)));
+            }
+        }
+        if !news.is_empty() {
+            let text = news.join("  ·  ");
+            let galley = ui.painter().layout_no_wrap(text.clone(), semibold(12.5), ACCENT);
+            let whole = galley.size().x + 44.0;
+            let fits = whole <= ui.available_width();
+            let (rect, resp) = button(ui, if fits { whole } else { 42.0 }, true);
+            let (c, s) = (egui::pos2(if fits { rect.left() + 18.0 } else { rect.center().x }, rect.center().y), Stroke::new(1.6f32, ACCENT));
+            let p = ui.painter();
+            p.line_segment([c + Vec2::new(0.0, -6.0), c + Vec2::new(0.0, 2.5)], s);
+            p.line_segment([c + Vec2::new(-3.8, -1.2), c + Vec2::new(0.0, 2.6)], s);
+            p.line_segment([c + Vec2::new(3.8, -1.2), c + Vec2::new(0.0, 2.6)], s);
+            p.line_segment([c + Vec2::new(-5.5, 6.0), c + Vec2::new(5.5, 6.0)], s);
+            if fits {
+                p.galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, ACCENT);
+            }
+            let mut tip = format!("{} {text}\n{}", t(lang, "upd_available"), t(lang, "upd_click_see"));
+            if let Some(e) = failed {
+                tip = format!("{}: {e}\n{tip}", t(lang, "upd_failed"));
+            }
+            open |= resp.on_hover_text(tip).clicked();
+        }
+        if open {
+            self.open_versions();
+        }
+        if restart {
+            let ctx = ui.ctx().clone();
+            self.advance_update(&ctx, snap);
+        }
+    }
+
+    /// Magma, above the versions of Basalt: there is only one, the one that runs or the new one.
+    fn magma_row(&self, ui: &mut egui::Ui, snap: &Snapshot) -> Option<Action> {
+        use updater::State;
+        let lang = self.lang;
+        let mut action = None;
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::hover());
+        let state = self.upd.state();
+        let can_restart = self.can_restart(snap);
+        let new = match &state {
+            State::Available(r, _) | State::Downloading(r, _) | State::Ready(r) => Some(r),
+            _ => None,
+        };
+        let page = new.map_or_else(updater::this_page, |r| r.page.clone());
+        let name = format!("Magma {}", new.map_or(env!("CARGO_PKG_VERSION"), |r| r.version.as_str()));
+        if row_name(ui, r, &name, Some(&page), new.is_some(), lang) {
+            action = Some(Action::Page(page));
+        }
+        let have = t(lang, "upd_you_have").replace("{}", env!("CARGO_PKG_VERSION"));
+        let (text, col) = match &state {
+            State::Idle => (String::new(), FG3),
+            State::Checking => (t(lang, "checking").into(), FG3),
+            State::UpToDate => (t(lang, "upd_latest").into(), FG3),
+            State::CheckFailed(e) => (format!("{}: {e}", t(lang, "upd_check_failed")), ERROR),
+            State::Available(_, Some(e)) => (format!("{}: {e}", t(lang, "upd_failed")), ERROR),
+            State::Available(r, None) => (format!("{have}  ·  {} {}", t(lang, "ver_date"), r.date), FG3),
+            State::Downloading(r, f) => {
+                let done = format!("{:.0}", r.file.size as f64 * *f as f64 / 1e6);
+                let of = t(lang, "models_of").replace("{a}", &done).replace("{b}", &size_label(lang, r.file.size));
+                (format!("{}  ·  {of}", t(lang, "upd_downloading")), FG2)
+            }
+            State::Ready(_) => (format!("{have}  ·  {}", t(lang, if can_restart { "upd_ready_hint" } else { "upd_wait" })), FG2),
+        };
+        row_line(ui, r, r.right() - SIZE_RIGHT - 70.0, &text, col);
+        if let State::Downloading(_, f) = &state {
+            row_bar(ui.painter(), r, *f);
+        }
+        if let State::Available(new, _) = &state {
+            let right = egui::pos2(r.right() - SIZE_RIGHT, r.center().y);
+            ui.painter().text(right, egui::Align2::RIGHT_CENTER, size_label(lang, new.file.size), egui::FontId::proportional(13.0), FG2);
+        }
+        let place = egui::Rect::from_center_size(egui::pos2(r.right() - BUTTON_W / 2.0, r.center().y), Vec2::new(BUTTON_W, 28.0));
+        let (key, primary, enabled) = match &state {
+            State::Available(..) => ("upd_download", true, true),
+            State::Downloading(..) => ("cancel", false, true),
+            State::Ready(_) => ("upd_restart_short", true, can_restart),
+            State::CheckFailed(_) => ("models_retry", false, true),
+            _ => {
+                ui.painter().text(place.center(), egui::Align2::CENTER_CENTER, t(lang, "models_in_use"), semibold(13.0), GOOD);
+                return action;
+            }
+        };
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("magma-button").max_rect(place));
+        if row_button(&mut child, t(lang, key), primary, enabled).clicked() && enabled {
+            action = Some(Action::Magma);
+        }
+        action
     }
 
     /// Returns whether it was closed.
@@ -246,11 +422,18 @@ impl BasaltApp {
         // with none installed, the latest one is what there is to install
         let none = current.is_none() && self.cfg.basalt_dir.trim().is_empty();
         let newest = if none { state.releases.first() } else { state.newer(current) };
-        let (about, col) = match (&state.error, newest) {
-            (_, Some(r)) => (t(lang, "ver_available").replace("{}", &label(r.version)), ACCENT),
-            (Some(e), _) => (format!("{}: {e}", t(lang, "upd_check_failed")), ERROR),
+        let news: Vec<String> = match self.upd.state() {
+            updater::State::Available(r, _) | updater::State::Downloading(r, _) | updater::State::Ready(r) => Some(format!("Magma {}", r.version)),
+            _ => None,
+        }
+        .into_iter()
+        .chain(newest.map(|r| format!("Basalt {}", label(r.version))))
+        .collect();
+        let (about, col) = match &state.error {
+            Some(e) => (format!("{}: {e}", t(lang, "upd_check_failed")), ERROR),
+            _ if !news.is_empty() => (format!("{} {}", t(lang, "upd_available"), news.join("  ·  ")), ACCENT),
             _ if state.checking || state.releases.is_empty() => (t(lang, "checking").into(), FG3),
-            _ => (t(lang, "upd_latest").into(), FG3),
+            _ => (t(lang, "upd_to_date").into(), FG3),
         };
         ui.label(RichText::new(about).size(12.0).color(col));
         ui.add_space(8.0);
@@ -268,6 +451,9 @@ impl BasaltApp {
         let margin = if list.len() as f32 > ROWS { 10.0 } else { 0.0 }; // clear of the scroll bar
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            if updater::SUPPORTED {
+                action = self.magma_row(ui, snap);
+            }
             egui::ScrollArea::vertical().id_salt("versions").max_height(height).min_scrolled_height(height).auto_shrink([false, true]).show(ui, |ui| {
                 ui.set_max_width(ui.available_width() - margin);
                 for (i, row) in list.iter().enumerate() {
@@ -314,30 +500,39 @@ impl BasaltApp {
         if shown.is_empty() {
             shown.extend(state.releases.iter().find(|r| current.is_none_or(|c| r.version == c)));
         }
-        if shown.is_empty() {
+        let magma = match self.upd.state() {
+            updater::State::Available(r, _) | updater::State::Downloading(r, _) | updater::State::Ready(r) => Some(r),
+            _ => None,
+        };
+        if shown.is_empty() && magma.is_none() {
             return;
         }
         card(false).inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("notes").max_height(NOTES_H).auto_shrink([false, true]).show(ui, |ui| {
                 ui.set_max_width(ui.available_width() - 12.0);
-                for (i, r) in shown.iter().enumerate() {
+                // (what Magma writes in its notes and what Basalt does go under different titles)
+                let of_magma = magma.iter().map(|r| {
+                    let points = |title: &str| versions::notes_section(&r.notes, title);
+                    (format!("Magma {}", r.version), &r.page, vec![("ver_highlights", points("New in")), ("ver_good_to_know", points("Good to know"))])
+                });
+                let of_basalt = shown.iter().map(|r| {
+                    let points = |title: &str| versions::notes_section(&r.notes, title);
+                    let highlights = points("Highlights").iter().map(|p| versions::first_sentence(p, SENTENCE)).collect();
+                    let sections = vec![("ver_upgrading", points("Upgrading")), ("ver_issues", points("Known issues")), ("ver_highlights", highlights)];
+                    (format!("Basalt {}", label(r.version)), &r.page, sections)
+                });
+                for (i, (name, page, sections)) in of_magma.chain(of_basalt).enumerate() {
                     if i > 0 {
                         ui.add_space(12.0);
                     }
-                    ui.label(RichText::new(format!("{} {}", t(lang, "ver_notes"), label(r.version))).font(semibold(14.0)).color(FG));
-                    let section = |ui: &mut egui::Ui, key: &str, points: Vec<String>| {
-                        if !points.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(t(lang, key)).size(12.0).color(ACCENT));
-                            points.iter().for_each(|p| note_line(ui, p));
-                        }
-                    };
-                    let points = |title: &str| versions::notes_section(&r.notes, title);
-                    section(ui, "ver_upgrading", points("Upgrading"));
-                    section(ui, "ver_issues", points("Known issues"));
-                    section(ui, "ver_highlights", points("Highlights").iter().map(|p| versions::first_sentence(p, SENTENCE)).collect());
+                    ui.label(RichText::new(t(lang, "ver_notes").replace("{}", &name)).font(semibold(14.0)).color(FG));
+                    for (key, points) in sections.iter().filter(|s| !s.1.is_empty()) {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(t(lang, key)).size(12.0).color(ACCENT));
+                        points.iter().for_each(|p| note_line(ui, p));
+                    }
                     ui.add_space(2.0);
-                    ui.hyperlink_to(RichText::new(t(lang, "ver_all_notes")).size(12.0), &r.page);
+                    ui.hyperlink_to(RichText::new(t(lang, "ver_all_notes")).size(12.0), page);
                 }
             });
         });
@@ -370,34 +565,19 @@ impl BasaltApp {
         let mut action = None;
         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::hover());
         let p = ui.painter_at(r);
-        if i > 0 {
+        if i > 0 || updater::SUPPORTED {
+            // (Magma is above the first one)
             p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0f32, alpha(LINE, 160)));
         }
-        let (line1, line2, y) = (r.top() + 15.0, r.top() + 32.0, r.center().y);
+        let y = r.center().y;
         let active = state.active.as_ref().filter(|a| a.version == row.version);
         let asking = asking.filter(|_| active.is_none());
         let up = matches!(snap.phase, Phase::Running | Phase::Idle);
         let can_change = up || !snap.phase.active();
 
-        // name: opens its page
-        let name = p.layout_no_wrap(format!("Basalt {}", label(row.version)), semibold(13.5), FG);
-        let at = egui::Rect::from_min_size(egui::pos2(r.left(), line1 - name.size().y / 2.0), name.size());
-        p.galley(at.min, name, FG);
-        if let Some(release) = &row.release {
-            let link = ui.interact(at, ui.id().with(("version-page", row.version)), Sense::click());
-            if link.hovered() {
-                p.line_segment([at.left_bottom(), at.right_bottom()], Stroke::new(1.0f32, FG2));
-            }
-            let tip = format!("{}\n{}", t(lang, "ver_page"), release.page);
-            if link.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip).clicked() {
-                action = Some(Action::Page(release.page.clone()));
-            }
-        }
-        if row.newer {
-            let tag = p.layout_no_wrap(t(lang, "ver_new").to_string(), egui::FontId::proportional(11.0), ACCENT);
-            let pill = egui::Rect::from_min_size(egui::pos2(at.right() + 10.0, line1 - 8.5), tag.size() + Vec2::new(14.0, 3.0));
-            p.rect_stroke(pill, 8.0, Stroke::new(1.0f32, alpha(ACCENT, 140)), egui::StrokeKind::Inside);
-            p.galley(pill.center() - tag.size() / 2.0, tag, ACCENT);
+        let page = row.release.as_ref().map(|r| r.page.as_str());
+        if row_name(ui, r, &format!("Basalt {}", label(row.version)), page, row.newer, lang) {
+            action = page.map(|p| Action::Page(p.into()));
         }
 
         // second line
@@ -418,19 +598,9 @@ impl BasaltApp {
             _ => (date.unwrap_or_default(), FG3),
         };
         let end = if asking.is_some() { r.right() - 2.0 * ANSWER_W - 16.0 } else { r.right() - SIZE_RIGHT - 70.0 };
-        let place = egui::Rect::from_min_max(egui::pos2(r.left(), line2 - 8.0), egui::pos2(end, line2 + 8.0));
-        let left = p.with_clip_rect(place);
-        let line = left.layout_no_wrap(text.clone(), egui::FontId::proportional(11.5), col);
-        let cut = line.size().x > place.width();
-        left.galley(egui::pos2(place.left(), line2 - line.size().y / 2.0), line, col);
-        if cut {
-            ui.interact(place, ui.id().with(("version-text", row.version)), Sense::hover()).on_hover_text(text);
-        }
+        row_line(ui, r, end, &text, col);
         if let Some(a) = active {
-            let bar = egui::Rect::from_min_max(egui::pos2(r.left(), r.bottom() - 4.0), egui::pos2(r.right() - SIZE_RIGHT, r.bottom() - 2.0));
-            p.rect_filled(bar, 1.0, RAISED);
-            let done = egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * a.fraction(), bar.height()));
-            p.rect_filled(done, 1.0, ACCENT);
+            row_bar(&p, r, a.fraction());
         }
 
         if let Some((_, what, at)) = asking {
@@ -513,6 +683,14 @@ impl BasaltApp {
         match action {
             Action::Install(target) => self.versions.install(&self.cfg, &target),
             Action::Cancel => self.versions.cancel(),
+            Action::Magma => match self.upd.state() {
+                updater::State::Downloading(..) => self.upd.cancel(),
+                updater::State::CheckFailed(_) => self.upd.check(),
+                _ => {
+                    let ctx = self.ctx.clone();
+                    self.advance_update(&ctx, snap);
+                }
+            },
             Action::Use(dir) => self.change_install(&dir, snap),
             Action::Delete(version, dir) => self.versions.delete(&self.cfg, version, &dir),
             Action::Page(url) => {

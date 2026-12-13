@@ -9,6 +9,7 @@ mod config;
 mod controller;
 mod download;
 mod family;
+mod github;
 mod i18n;
 mod launcher;
 mod memory;

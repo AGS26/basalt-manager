@@ -175,10 +175,10 @@ impl BasaltApp {
         let cards = !rows(self, "gpu").is_empty();
         let gap = if cards { 0.0 } else { 3.0 };
         let changed = std::cell::Cell::new(false);
-        let group = |app: &mut Self, ui: &mut egui::Ui, name: &str, title: &str| {
+        let group = |app: &mut Self, ui: &mut egui::Ui, name: &str| {
             let rows = rows(app, name);
             if !rows.is_empty() {
-                section(ui, t(lang, title));
+                section(ui, t(lang, &format!("group_{name}")));
                 changed.set(app.option_rows(ui, snap, &rows, gap) || changed.get());
                 ui.add_space(4.0 + 3.0 * gap);
             }
@@ -188,18 +188,20 @@ impl BasaltApp {
             Guide::Left,
             |app, ui| {
                 let title = ui.cursor().top();
-                group(app, ui, "memory", "group_memory");
+                for (i, name) in config::GROUPS_LEFT.iter().enumerate() {
+                    if i == 1 {
+                        app.marks.push(ui.cursor().top());
+                    }
+                    group(app, ui, name);
+                }
                 if snap.phase.active() {
                     // painted on the title's line, so that it takes no room
                     let at = egui::pos2(ui.max_rect().right(), title + 9.0);
                     ui.painter().text(at, egui::Align2::RIGHT_CENTER, t(lang, "next_start"), egui::FontId::proportional(11.5), FG3);
                 }
-                app.marks.push(ui.cursor().top());
-                group(app, ui, "conversation", "group_conversation");
-                group(app, ui, "gpu", "group_gpu");
             },
             |app, ui| {
-                group(app, ui, "server", "group_server");
+                config::GROUPS_RIGHT.iter().for_each(|name| group(app, ui, name));
                 app.line_up(ui, 0);
                 changed.set(app.slider_limits(ui) || changed.get());
                 if cards {
@@ -392,11 +394,10 @@ impl BasaltApp {
         ui.add_space(8.0);
         self.halves(ui, Guide::Left, |app, ui| models = app.install_paths(ui), |app, ui| app.install_state(ui, snap));
         let setup = self.install_buttons(ui, snap, end);
-        if magma {
-            let ctx = ui.ctx().clone();
-            self.magma_step(&ctx, snap);
-        }
-        if basalt {
+        if magma && matches!(self.upd.state(), updater::State::Idle | updater::State::UpToDate | updater::State::CheckFailed(_)) {
+            self.upd.check();
+            self.versions.check(true);
+        } else if magma || basalt {
             self.open_versions();
         }
         if models {
@@ -444,23 +445,13 @@ impl BasaltApp {
             State::Checking => ((t(lang, "checking").into(), FG3), ""),
             State::UpToDate => ((t(lang, "upd_to_date").into(), FG3), "upd_check"),
             State::CheckFailed(_) => ((t(lang, "upd_check_failed").into(), ERROR), "upd_check"),
-            State::Available(r, None) => ((format!("{} {}", t(lang, "upd_new"), r.version), ACCENT), "upd_download"),
-            State::Available(_, Some(_)) => ((t(lang, "upd_failed").into(), ERROR), "upd_download"),
-            State::Downloading(_, f) => ((format!("{} {:.0} %", t(lang, "upd_downloading"), f * 100.0), FG2), "cancel"),
-            State::Ready(r) => ((format!("{} {}", t(lang, "upd_new"), r.version), ACCENT), "upd_restart_short"),
+            State::Available(r, None) | State::Ready(r) => ((format!("{} {}", t(lang, "upd_new"), r.version), ACCENT), "upd_open"),
+            State::Available(_, Some(_)) => ((t(lang, "upd_failed").into(), ERROR), "upd_open"),
+            State::Downloading(_, f) => ((format!("{} {:.0} %", t(lang, "upd_downloading"), f * 100.0), FG2), "upd_open"),
         };
         let button = if button.is_empty() { "" } else { t(lang, button) };
         let name = format!("Magma {}", env!("CARGO_PKG_VERSION"));
         self.product(ui, self.icon.as_ref(), &name, state, button, (t(lang, "about_app"), updater::REPOSITORY))
-    }
-
-    /// The next step of an update of the app, whatever it is.
-    fn magma_step(&mut self, ctx: &egui::Context, snap: &Snapshot) {
-        match self.upd.state() {
-            updater::State::Available(..) | updater::State::Ready(_) => self.advance_update(ctx, snap),
-            updater::State::Downloading(..) => self.upd.cancel(),
-            _ => self.upd.check(),
-        }
     }
 
     fn product_basalt(&mut self, ui: &mut egui::Ui, snap: &Snapshot) -> bool {

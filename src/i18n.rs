@@ -293,16 +293,10 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         // menu
         "menu_show_status" => s!("Mostrar datos del servidor", "Show server data"),
         "menu_basalt" => s!("Basalt…", "Basalt…"),
-        "menu_logs" => s!("Abrir carpeta de logs", "Open logs folder"),
-        "menu_config" => s!("Abrir el fichero de configuración", "Open the settings file"),
-        "menu_about" => s!("Acerca de", "About"),
         // installation
-        "basalt_title" => s!("Instalación de Basalt", "Basalt installation"),
         "basalt_dir" => s!("Carpeta de Basalt", "Basalt folder"),
         "model" => s!("Modelo (.basalt)", "Model (.basalt)"),
-        "dll_dirs" => s!("Carpetas añadidas al PATH (una por línea)", "Folders added to PATH (one per line)"),
         "log_dir" => s!("Carpeta de logs (vacío = <Basalt>/logs)", "Logs folder (empty = <Basalt>/logs)"),
-        "detected" => s!("Detectado", "Detected"),
         "checking" => s!("Comprobando…", "Checking…"),
         "all_ok" => s!("Todo en orden", "All good"),
         "not_found" => s!("no encontrado", "not found"),
@@ -573,16 +567,20 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "models_failed" => s!("No se pudo descargar", "Could not download"),
         // versions of Basalt
         "ver_open" => s!("Versiones…", "Versions…"),
-        "ver_title" => s!("Versiones de Basalt", "Basalt versions"),
+        "ver_title" => s!("Versiones y actualizaciones", "Versions and updates"),
         "ver_help" => s!(
-            "Las versiones se instalan una al lado de otra, y puedes volver a una anterior cuando quieras: tus ajustes no cambian.\n\
+            "Magma se descarga y, al pulsar «Actualizar», se reinicia con la versión nueva; si Basalt está en marcha, sigue en marcha.\n\
+            \n\
+            Las versiones de Basalt se instalan una al lado de otra, y puedes volver a una anterior cuando quieras: tus ajustes no cambian.\n\
             \n\
             • Instalar: descarga esa versión y, si faltan, el Python y las librerías de CUDA que necesita. Se comprueba que arranca antes de darla por instalada. Puedes hacerlo con Basalt en marcha.\n\
             • Usar: pasa a ser la versión de Basalt. Si está en marcha, se reinicia con ella.\n\
             • Borrar: solo la carpeta de esa versión; nunca la que se usa, ni una que tenga dentro tus modelos.\n\
             \n\
             Python y CUDA se guardan una sola vez para todas, en la carpeta «env», sin instalar nada en Windows.",
-            "Versions are installed one beside the other, and you can go back to an earlier one at any time: your settings do not change.\n\
+            "Magma is downloaded and, when you click \"Update\", it restarts with the new version; Basalt keeps running if it is running.\n\
+            \n\
+            Versions of Basalt are installed one beside the other, and you can go back to an earlier one at any time: your settings do not change.\n\
             \n\
             • Install: downloads that version and, if they are missing, the Python and the CUDA libraries it needs. It is tried before it counts as installed. You can do it while Basalt runs.\n\
             • Use: it becomes the version of Basalt. If it is running, it restarts with it.\n\
@@ -590,9 +588,6 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             \n\
             Python and CUDA are kept only once for all of them, in the \"env\" folder, without installing anything in Windows."
         ),
-        "ver_available" => s!("Basalt {} disponible", "Basalt {} available"),
-        "ver_waiting" => s!("Basalt {} está instalada", "Basalt {} is installed"),
-        "ver_see" => s!("Ver…", "See…"),
         "ver_installing" => s!("Instalando Basalt", "Installing Basalt"),
         "ver_installing_short" => s!("Instalando", "Installing"),
         "ver_new" => s!("nueva", "new"),
@@ -614,10 +609,11 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "ver_no_start" => s!("Descargada, pero no arranca en este equipo", "Downloaded, but it does not start on this computer"),
         "ver_belongings" => s!("No se borra: tiene dentro algo tuyo", "Not deleted: something of yours is inside"),
         "ver_show_all" => s!("Ver también las antiguas", "Also show the old ones"),
-        "ver_notes" => s!("Novedades de la", "What is new in"),
+        "ver_notes" => s!("Novedades de {}", "What is new in {}"),
         "ver_upgrading" => s!("Cambios al actualizar", "Changes when updating"),
         "ver_issues" => s!("Problemas conocidos", "Known issues"),
         "ver_highlights" => s!("Lo más destacado", "Highlights"),
+        "ver_good_to_know" => s!("Conviene saber", "Good to know"),
         "ver_all_notes" => s!("Ver todos los cambios en GitHub", "See all the changes on GitHub"),
         // first installation
         "setup_title" => s!("Instalar Basalt", "Install Basalt"),
@@ -708,20 +704,21 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "setup_start" => s!("Arranque de prueba", "Trial start"),
         "setup_test" => s!("Hacer el test", "Run the test"),
         // updates of the app
-        "sec_updates" => s!("Actualizaciones", "Updates"),
+        "upd_open" => s!("Actualizar…", "Update…"),
         "upd_check" => s!("Buscar actualizaciones", "Check for updates"),
         "upd_at_start" => s!("Buscar actualizaciones de Magma y Basalt", "Check for updates of Magma and Basalt"),
         "upd_to_date" => s!("Al día", "Up to date"),
         "upd_new" => s!("Nueva:", "New:"),
         "upd_latest" => s!("Tienes la última versión.", "You have the latest version."),
         "upd_check_failed" => s!("No se pudo comprobar", "Could not check"),
-        "upd_available" => s!("Nueva versión:", "New version:"),
-        "upd_click_download" => s!("Pulsa para descargarla", "Click to download it"),
+        "upd_available" => s!("Disponible:", "Available:"),
+        "upd_click_see" => s!("Pulsa para ver qué hay de nuevo e instalarlo", "Click to see what is new and install it"),
         "upd_downloading" => s!("Descargando", "Downloading"),
         "upd_failed" => s!("No se pudo actualizar", "Could not update"),
         "upd_ready" => s!("Descargada la versión", "Downloaded version"),
+        "upd_ready_hint" => s!("al actualizar, se reinicia; Basalt no se para", "it restarts to update; Basalt does not stop"),
         "upd_restart_short" => s!("Actualizar", "Update"),
-        "upd_restart" => s!("Actualizar y reiniciar", "Update and restart"),
+        "upd_you_have" => s!("Tienes la {}", "You have {}"),
         "upd_restart_hint" => s!(
             "Pulsa para reiniciar la app con ella; si Basalt está en marcha, sigue en marcha",
             "Click to restart the app with it; Basalt keeps running if it is running"
@@ -731,7 +728,6 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "It can be installed once Basalt finishes starting, stopping or testing"
         ),
         "upd_download" => s!("Descargar", "Download"),
-        "upd_notes" => s!("Ver novedades", "Release notes"),
         _ => "?",
     }
 }

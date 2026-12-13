@@ -729,58 +729,6 @@ fn window_button(ui: &mut egui::Ui, kind: WinButton) -> egui::Response {
     resp
 }
 
-/// Update indicator, left of the window buttons: an arrow (a new version can be downloaded), a thin progress line in the
-/// same place and, once downloaded, a word that restarts into the new version. Returns whether it was clicked.
-fn update_indicator(ui: &mut egui::Ui, lang: Lang, state: &updater::State, can_restart: bool) -> bool {
-    use updater::State;
-    let hover_fill = |ui: &egui::Ui, resp: &egui::Response| {
-        if resp.hovered() {
-            ui.painter().rect_filled(resp.rect, 0.0, alpha(RAISED, 170));
-        }
-    };
-    match state {
-        State::Available(r, error) => {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 30.0), Sense::click());
-            hover_fill(ui, &resp);
-            let (c, s) = (rect.center(), Stroke::new(1.6f32, ACCENT));
-            let p = ui.painter();
-            p.line_segment([c + Vec2::new(0.0, -6.0), c + Vec2::new(0.0, 2.5)], s);
-            p.line_segment([c + Vec2::new(-3.8, -1.2), c + Vec2::new(0.0, 2.6)], s);
-            p.line_segment([c + Vec2::new(3.8, -1.2), c + Vec2::new(0.0, 2.6)], s);
-            p.line_segment([c + Vec2::new(-5.5, 6.0), c + Vec2::new(5.5, 6.0)], s);
-            let mut tip = format!("{} {}. {}", t(lang, "upd_available"), r.version, t(lang, "upd_click_download"));
-            if let Some(e) = error {
-                tip = format!("{}: {e}\n{tip}", t(lang, "upd_failed"));
-            }
-            resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip).clicked()
-        }
-        State::Downloading(r, f) => {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 30.0), Sense::hover());
-            let line = egui::Rect::from_center_size(rect.center(), Vec2::new(30.0, 2.0));
-            ui.painter().rect_filled(line, 1.0, RAISED);
-            let done = egui::Rect::from_min_size(line.min, Vec2::new(line.width() * f.clamp(0.0, 1.0), line.height()));
-            ui.painter().rect_filled(done, 1.0, ACCENT);
-            resp.on_hover_text(format!("{} {}: {:.0} %", t(lang, "upd_downloading"), r.version, f * 100.0));
-            false
-        }
-        State::Ready(r) => {
-            let text = t(lang, "upd_restart_short");
-            let col = if can_restart { ACCENT } else { FG3 };
-            let galley = ui.painter().layout_no_wrap(text.to_string(), semibold(12.5), col);
-            let size = Vec2::new(galley.size().x + 20.0, 30.0);
-            let (rect, resp) = ui.allocate_exact_size(size, if can_restart { Sense::click() } else { Sense::hover() });
-            if can_restart {
-                hover_fill(ui, &resp);
-            }
-            ui.painter().galley(rect.center() - galley.size() / 2.0, galley, col);
-            let tip = if can_restart { "upd_restart_hint" } else { "upd_wait" };
-            let resp = resp.on_hover_text(format!("{} {}. {}", t(lang, "upd_ready"), r.version, t(lang, tip)));
-            can_restart && resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
-        }
-        _ => false,
-    }
-}
-
 /// Resize edges (the window has no Windows frame): resize cursor near the edge and, on press, the system's native
 /// resize.
 fn resize_edges(ctx: &egui::Context) {
@@ -1214,6 +1162,8 @@ fn contours(ui: &egui::Ui, rect: egui::Rect) {
     }
 }
 
+/// Room for the name of the app and the address in the header, which nothing else takes.
+const TITLE_W: f32 = 290.0;
 /// From this width on, the main window and the settings use two columns.
 const WIDE: f32 = 700.0;
 const LABEL_GAP: f32 = 12.0;
@@ -1641,7 +1591,7 @@ impl BasaltApp {
 
     /// Not in the middle of a start, a stop or a test: those belong to this process. A running Basalt does not, so it
     /// goes on serving while the app restarts.
-    fn can_restart(&self, snap: &Snapshot) -> bool {
+    pub(super) fn can_restart(&self, snap: &Snapshot) -> bool {
         !self.quitting && !matches!(snap.phase, Phase::Starting | Phase::Stopping | Phase::Testing)
     }
 
@@ -1654,7 +1604,8 @@ impl BasaltApp {
                     self.allow_close = true;
                     #[cfg(windows)]
                     super::tray::remove();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    // (it can be asked from the window of the versions)
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
                 }
             }
             _ => {}
@@ -1690,11 +1641,10 @@ impl BasaltApp {
         if window_button(&mut b, WinButton::Minimize).clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
-        let left = egui::Rect::from_min_max(rect.min, egui::pos2(buttons.left(), buttons.bottom()));
+        let left = egui::Rect::from_min_max(rect.min + Vec2::new(TITLE_W, 0.0), egui::pos2(buttons.left(), buttons.bottom()));
         let mut u = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(Layout::right_to_left(Align::Min)));
-        if update_indicator(&mut u, self.lang, &self.upd.state(), self.can_restart(snap)) {
-            self.advance_update(&ctx, snap);
-        }
+        u.spacing_mut().item_spacing.x = 0.0;
+        self.update_indicator(&mut u, snap);
 
         let content = egui::Rect::from_min_max(rect.min + Vec2::new(0.0, 8.0), egui::pos2(buttons.left(), rect.bottom()));
         let mut child = ui.new_child(
@@ -1963,15 +1913,6 @@ impl BasaltApp {
                 ui.label(RichText::new(format!("• {p}")).size(12.5).color(ACCENT));
             }
         }
-        let installing = self.setup_run.as_ref().is_some_and(|r| r.going());
-        if let Some(text) = self.version_notice(snap).filter(|_| versions::SUPPORTED && !installing) {
-            // one line of text, not a button: it takes less room from the rest
-            let line = RichText::new(format!("{text}  ·  {}", self.t("ver_see"))).size(12.5).color(ACCENT);
-            let r = ui.add(egui::Label::new(line).selectable(false).sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand);
-            if r.clicked() {
-                self.open_versions();
-            }
-        }
         if let Some(e) = &self.save_error {
             ui.label(RichText::new(e).size(12.0).color(ERROR));
         }
@@ -2191,7 +2132,8 @@ impl BasaltApp {
             right.extend(shown.iter().filter(|i| {
                 self.cfg.options[**i].in_main() && !top.contains(i) && !left.contains(i) && !of(config::MAIN_RIGHT).contains(i)
             }));
-            let two = ui.available_width() >= 480.0;
+            // (with less, the two columns would be wider than the window and push the gear out of it)
+            let two = ui.available_width() >= 565.0;
             let rows = (top.len() + if two { left.len().max(right.len()) } else { left.len() + right.len() }) as f32;
             changed |= self.option_rows(ui, snap, &top, self.row_gap);
             if two {

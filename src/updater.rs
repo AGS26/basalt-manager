@@ -3,6 +3,7 @@
 //! Windows allows renaming a running exe, so no helper program is needed.
 
 use crate::download::{self, Job};
+use crate::github;
 use crate::probe::parse_version;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -25,11 +26,12 @@ pub const AFTER_UPDATE: &str = "--after-update";
 pub struct Release {
     /// "0.3.0"
     pub version: String,
-    /// Release notes page.
+    /// "2026-12-11"
+    pub date: String,
+    /// Markdown.
+    pub notes: String,
     pub page: String,
-    url: String,
-    size: u64,
-    sha256: String,
+    pub file: github::File,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -97,7 +99,7 @@ impl Updater {
         let (state, notify, cancel) = (self.state.clone(), self.notify.clone(), self.cancel.clone());
         std::thread::spawn(move || {
             let progress = |done: u64| {
-                let f = done as f32 / release.size.max(1) as f32;
+                let f = done as f32 / release.file.size.max(1) as f32;
                 set(&state, &notify, State::Downloading(release.clone(), f));
             };
             let new = match fetch(&release, &cancel, &progress) {
@@ -139,61 +141,44 @@ fn api_url() -> String {
     if let Ok(u) = std::env::var("MAGMA_UPDATE_URL") {
         return u;
     }
-    format!("{}/releases/latest", REPOSITORY.replace("https://github.com/", "https://api.github.com/repos/"))
+    github::api(REPOSITORY, "releases/latest")
 }
 
 fn trusted(url: &str) -> bool {
     TRUSTED.iter().any(|repo| url.starts_with(&format!("{repo}/releases/download/")))
-        || (cfg!(debug_assertions) && url.starts_with("http://127.0.0.1:"))
 }
 
 fn latest() -> Result<Option<Release>, String> {
-    let resp = download::agent()?
-        .get(&api_url())
-        .set("Accept", "application/vnd.github+json")
-        .call();
-    let text = match resp {
-        Ok(r) => r.into_string().map_err(|e| e.to_string())?,
-        Err(ureq::Error::Status(404, _)) => return Ok(None), // nothing published yet
-        Err(ureq::Error::Status(code, _)) => return Err(format!("HTTP {code}")),
-        Err(e) => return Err(e.to_string()),
-    };
-    let v = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    parse_release(&v, env!("CARGO_PKG_VERSION"))
+    match github::get(&api_url())? {
+        Some(v) => parse_release(&v, env!("CARGO_PKG_VERSION")),
+        None => Ok(None), // nothing published yet
+    }
 }
 
 /// The release if it is newer than `current`. A newer one that cannot be verified or has no executable for this
 /// system is an error, not an update.
 fn parse_release(v: &Value, current: &str) -> Result<Option<Release>, String> {
-    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-    let tag = text(v, "tag_name");
+    let tag = github::text(v, "tag_name");
     let new = parse_version(&tag).ok_or("the release has no version")?;
     if Some(new) <= parse_version(current) {
         return Ok(None);
     }
-    let asset = v
-        .get("assets")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|a| text(a, "name").ends_with(ASSET_SUFFIX))
-        .ok_or_else(|| format!("{tag}: no *{ASSET_SUFFIX} file"))?;
-    let sha256 = text(asset, "digest")
-        .strip_prefix("sha256:")
-        .filter(|h| h.len() == 64)
-        .ok_or_else(|| format!("{tag}: no SHA-256"))?
-        .to_lowercase();
-    let url = text(asset, "browser_download_url");
-    if !trusted(&url) {
-        return Err(format!("{tag}: unexpected address {url}"));
-    }
     Ok(Some(Release {
         version: format!("{}.{}.{}", new.0, new.1, new.2),
-        page: format!("{REPOSITORY}/releases/tag/{tag}"),
-        url,
-        size: asset.get("size").and_then(Value::as_u64).filter(|s| *s > 0).ok_or("no size")?,
-        sha256,
+        date: github::date(v),
+        notes: github::text(v, "body"),
+        page: page(&tag),
+        file: github::file(v, |name| name.ends_with(ASSET_SUFFIX), trusted)?,
     }))
+}
+
+fn page(tag: &str) -> String {
+    format!("{REPOSITORY}/releases/tag/{tag}")
+}
+
+/// Page of the version that is running.
+pub fn this_page() -> String {
+    page(concat!("v", env!("CARGO_PKG_VERSION")))
 }
 
 /// "Magma.exe" -> "Magma.new.exe", in the same folder (a rename only works within a volume).
@@ -211,7 +196,7 @@ fn fetch(r: &Release, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<(),
     let exe = std::env::current_exe()?;
     let new = sibling(&exe, "new");
     download::fetch(
-        &Job { url: &r.url, dest: &new, size: r.size, sha256: &r.sha256 },
+        &Job { url: &r.file.url, dest: &new, size: r.file.size, sha256: &r.file.sha256 },
         cancel,
         &|step| {
             if let download::Step::Downloading(done) = step {
@@ -234,7 +219,7 @@ fn fetch(r: &Release, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<(),
 fn install(r: &Release) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let (new, old) = (sibling(&exe, "new"), sibling(&exe, "old"));
-    if download::sha256_file(&new)? != r.sha256 {
+    if download::sha256_file(&new)? != r.file.sha256 {
         let _ = std::fs::remove_file(&new);
         return Err("SHA-256 mismatch".into());
     }
@@ -299,10 +284,10 @@ pub fn clean_up() {
 pub fn demo(u: &Updater) {
     let r = Release {
         version: "9.9.9".into(),
-        page: String::new(),
-        url: String::new(),
-        size: 1,
-        sha256: String::new(),
+        date: "2026-12-20".into(),
+        notes: "## New in 9.9.9\n\n- **Something new.** What it does.\n- **Another thing.** And this.\n\n## Good to know\n\n- Your settings are kept.".into(),
+        page: this_page(),
+        file: github::File { url: String::new(), size: 14_600_000, sha256: String::new() },
     };
     match std::env::var("MAGMA_UPDATE_DEMO").as_deref() {
         Ok("available") => u.set(State::Available(r, None)),
@@ -335,8 +320,8 @@ mod tests {
     fn newer_release_is_offered() {
         let r = parse_release(&release("v0.10.0"), "0.9.3").unwrap().unwrap();
         assert_eq!(r.version, "0.10.0");
-        assert_eq!(r.size, 4_000_000);
-        assert_eq!(r.sha256, "ab".repeat(32));
+        assert_eq!(r.file.size, 4_000_000);
+        assert_eq!(r.file.sha256, "ab".repeat(32));
         assert_eq!(r.page, format!("{REPOSITORY}/releases/tag/v0.10.0"));
         assert_eq!(parse_release(&release("v0.9.3"), "0.9.3"), Ok(None));
         // also after renaming the repository

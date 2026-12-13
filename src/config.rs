@@ -166,11 +166,11 @@ pub struct LaunchOption {
     pub widget: String,
     /// Do not show the "?" button for this option.
     pub hide_help: bool,
-    /// Sliders only: highest value offered (empty = the largest of `choices`). Settings → Advanced.
+    /// Sliders only: highest value offered (empty = the largest of `choices`). Settings → Basalt.
     pub limit: String,
     /// The user chose the limit; if not, it follows the model and the computer (recommend::context_limit).
     pub fixed_limit: bool,
-    /// Heading in Settings → Advanced, for the options that are not in the main window (MAIN_TOP, MAIN_LEFT, MAIN_RIGHT):
+    /// Heading in Settings → Basalt, for the options that are not in the main window (MAIN_TOP, MAIN_LEFT, MAIN_RIGHT):
     /// "memory", "conversation", "server" or "gpu".
     pub group: String,
     /// Basalt's default, shown while the value is empty (an empty value passes nothing).
@@ -485,10 +485,13 @@ impl Default for Config {
     }
 }
 
-/// Options of the main window: sliders over the whole width and, under them, two columns. The other known ones are in Settings → Advanced.
+/// Options of the main window: sliders over the whole width and, under them, two columns. The other known ones are in Settings → Basalt.
 pub const MAIN_TOP: &[&str] = &["context", "kv_resident", "vram_reserve", "ram_reserve", "resident_budget"];
 pub const MAIN_LEFT: &[&str] = &["kv", "drafter", "vision", "idle_unload"];
 pub const MAIN_RIGHT: &[&str] = &["ple_io", "max_running", "port", "listen"];
+/// Groups of the options in Settings → Basalt, in two columns. Their titles are the texts "group_…".
+pub const GROUPS_LEFT: &[&str] = &["memory", "conversation", "gpu"];
+pub const GROUPS_RIGHT: &[&str] = &["server"];
 
 /// Options that earlier builds had and belong elsewhere (reasoning effort: the chat client decides it).
 const RETIRED: &[&str] = &["effort"];
@@ -1265,7 +1268,10 @@ mod tests {
             assert!(c.option(key).is_some(), "{key}");
         }
         for o in c.options.iter().filter(|o| !o.in_main()) {
-            assert!(["memory", "conversation", "server", "gpu"].contains(&o.group.as_str()), "{}", o.key);
+            assert!(GROUPS_LEFT.iter().chain(GROUPS_RIGHT).any(|g| *g == o.group), "{}", o.key);
+        }
+        for group in GROUPS_LEFT.iter().chain(GROUPS_RIGHT) {
+            assert_ne!(crate::i18n::t(crate::i18n::Lang::En, &format!("group_{group}")), "?", "{group}");
         }
     }
 

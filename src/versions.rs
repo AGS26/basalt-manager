@@ -9,6 +9,7 @@
 use crate::catalog::{disk_free, Meter};
 use crate::config::Config;
 use crate::download::{self, Job, Step};
+use crate::github;
 use crate::platform;
 use crate::probe::{self, parse_version};
 use serde_json::Value;
@@ -121,12 +122,11 @@ fn api_url(all: bool) -> String {
     if let Ok(u) = std::env::var("MAGMA_BASALT_URL") {
         return format!("{u}/{what}");
     }
-    format!("{}/{what}", REPOSITORY.replace("https://github.com/", "https://api.github.com/repos/"))
+    github::api(REPOSITORY, what)
 }
 
 fn trusted(url: &str) -> bool {
     url.starts_with(&format!("{REPOSITORY}/releases/download/"))
-        || (cfg!(debug_assertions) && url.starts_with("http://127.0.0.1:"))
 }
 
 /// The releases (a list, or only one) that can be installed here, newest first. One without a hash to verify it, or from
@@ -134,31 +134,26 @@ fn trusted(url: &str) -> bool {
 fn parse_releases(v: &Value) -> Vec<Release> {
     let one = std::slice::from_ref(v);
     let list = v.as_array().map_or(one, Vec::as_slice);
-    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
     let flag = |v: &Value, key: &str| v.get(key).and_then(Value::as_bool).unwrap_or(false);
     let mut out: Vec<Release> = list
         .iter()
         .filter(|r| !flag(r, "draft") && !flag(r, "prerelease"))
         .filter_map(|r| {
-            let tag = text(r, "tag_name");
+            let tag = github::text(r, "tag_name");
             let version = parse_version(&tag)?;
             let folder = format!("basalt-v{}", label(version)) + ASSET_SUFFIX.trim_end_matches(".zip");
-            let asset = r.get("assets")?.as_array()?.iter().find(|a| text(a, "name") == format!("{folder}.zip"))?;
-            let sha256 = text(asset, "digest").strip_prefix("sha256:")?.to_lowercase();
-            let url = text(asset, "browser_download_url");
-            let valid = sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit()) && trusted(&url);
-            valid.then(|| Release {
+            let file = github::file(r, |name| name == format!("{folder}.zip"), trusted).ok()?;
+            Some(Release {
                 version,
-                date: text(r, "published_at").chars().take(10).collect(),
-                notes: text(r, "body"),
+                date: github::date(r),
+                notes: github::text(r, "body"),
                 page: format!("{REPOSITORY}/releases/tag/{tag}"),
                 folder,
-                size: asset.get("size").and_then(Value::as_u64).unwrap_or(0),
-                url,
-                sha256,
+                size: file.size,
+                url: file.url,
+                sha256: file.sha256,
             })
         })
-        .filter(|r| r.size > 0)
         .collect();
     out.sort_by(|a, b| b.version.cmp(&a.version));
     out
@@ -169,12 +164,7 @@ pub fn published() -> Result<Vec<Release>, String> {
 }
 
 fn get_releases(all: bool) -> Result<Vec<Release>, String> {
-    let resp = download::agent()?.get(&api_url(all)).set("Accept", "application/vnd.github+json").call();
-    match resp {
-        Ok(r) => serde_json::from_reader(r.into_reader()).map(|v| parse_releases(&v)).map_err(|e| e.to_string()),
-        Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
-        Err(e) => Err(e.to_string()),
-    }
+    github::get(&api_url(all))?.map(|v| parse_releases(&v)).ok_or_else(|| "HTTP 404".into())
 }
 
 // ------------------------------------------------------------------------------------------------ release notes
@@ -243,7 +233,7 @@ pub fn first_sentence(point: &str, max: usize) -> String {
     format!("{cut}{}…{}", close("`"), close("**"))
 }
 
-/// **bold** and `code`.
+/// **bold** and `code`; *italics* are only left without their marks.
 pub fn spans(text: &str) -> Vec<Span> {
     let mut out = vec![];
     for (i, part) in text.split('`').enumerate() {
@@ -253,8 +243,11 @@ pub fn spans(text: &str) -> Vec<Span> {
         }
         let before = text.split('`').take(i).step_by(2).map(|p| p.matches("**").count()).sum::<usize>();
         for (j, piece) in part.split("**").enumerate() {
+            // (a pair around some words, not a product)
+            let italics = piece.matches('*').count() % 2 == 0 && !piece.contains(" * ");
+            let piece = if italics { piece.replace('*', "") } else { piece.to_string() };
             if !piece.is_empty() {
-                out.push(Span { text: piece.into(), strong: (before + j) % 2 == 1, code: false });
+                out.push(Span { text: piece, strong: (before + j) % 2 == 1, code: false });
             }
         }
     }
@@ -1227,6 +1220,8 @@ pub mod tests {
         assert_eq!(first_sentence("**A very long title** and more words", 12), "**A very…**");
         let s = |text: &str, strong, code| Span { text: text.into(), strong, code };
         assert_eq!(spans("**New `--x` flag** for `a**b`"), [s("New ", true, false), s("--x", false, true), s(" flag", true, false), s(" for ", false, false), s("a**b", false, true)]);
+        assert_eq!(spans("press *Cancel…* now"), [s("press Cancel… now", false, false)]);
+        assert_eq!(spans("2 * 3 * 4"), [s("2 * 3 * 4", false, false)]);
     }
 
     /// From a version with everything inside to one that uses the shared environment, and back.

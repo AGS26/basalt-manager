@@ -342,11 +342,11 @@ pub fn run(args: &[String]) -> i32 {
             out("  Magma.exe versions            lists the versions of Basalt: installed (* in use) and published");
             out("  Magma.exe install [X.Y.Z]     installs that version of Basalt, or the latest one, beside the others");
             out("  Magma.exe use X.Y.Z           changes to a version that is installed");
-            out("  Magma.exe --settings [tab]    opens the window on Settings (advanced | install | about)");
+            out("  Magma.exe --settings [tab]    opens the window on Settings (basalt | app | install)");
             out("  Magma.exe --results           opens the window with the results of the last test");
             out("  Magma.exe --models            opens the window with the models to download");
             out("  Magma.exe --setup             opens the window of the first installation");
-            out("  Magma.exe --versions          opens the window with the versions of Basalt");
+            out("  Magma.exe --versions          opens the window with the versions of Magma and Basalt");
             out(&format!("  config: {}", path.display()));
             0
         }
