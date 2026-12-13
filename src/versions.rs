@@ -4,7 +4,7 @@
 //!
 //! - `uv-*.exe`, the tool Basalt's documentation uses to make its Python environment, and `python`, a private one;
 //! - `packages-<hash>`, an environment per set of pinned packages: the one of the previous version is never modified;
-//! - `cuda`, the CUDA libraries.
+//! - `cuda`, the CUDA libraries, and `msvc`, the Visual C++ ones, if Windows does not have them.
 
 use crate::catalog::{disk_free, Meter};
 use crate::config::Config;
@@ -79,6 +79,19 @@ const CUDA_DISK: u64 = 630_000_000;
 const CUDA_IN_WHEEL: [&str; 5] = ["nvidia", "cu13", "bin", "x86_64", ""];
 /// Without any of these Basalt does not start.
 const CUDA_FILES: [&str; 3] = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"];
+
+/// The Visual C++ runtime. Windows does not bring it and, without it, `basalt.exe` ends without a word. Microsoft's installer
+/// asks for an administrator; this package of PyPI has the same files, signed by Microsoft (checked with this hash).
+const MSVC: Fixed = Fixed {
+    name: "msvc_runtime-14.51.36231-cp312-cp312-win_amd64.whl",
+    url: "https://files.pythonhosted.org/packages/98/33/be9ef68901200813fc174a06758b4ae48ca4eb58fa783280dd879d5fd048/msvc_runtime-14.51.36231-cp312-cp312-win_amd64.whl",
+    size: 2_052_033,
+    sha256: "89f70d1a37bb64164cdb09d02dd82d6b1400e1310be2995b4ed5a9f23efe2222",
+};
+const MSVC_IN_WHEEL: [&str; 3] = ["msvc_runtime-14.51.36231.data", "data", "Scripts"];
+const MSVC_DISK: u64 = 6_000_000;
+/// The ones `basalt.exe` asks for.
+const MSVC_FILES: [&str; 4] = ["msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
 
 pub fn label(v: Version) -> String {
     format!("{}.{}.{}", v.0, v.1, v.2)
@@ -370,6 +383,20 @@ pub struct Runtime {
     pub python: Option<PathBuf>,
     /// Folder of the CUDA libraries to add to the PATH. None: the ones already set are good.
     pub cuda: Option<PathBuf>,
+    /// The same for the Visual C++ runtime. None: Windows has it.
+    pub msvc: Option<PathBuf>,
+}
+
+fn has_msvc(dir: &Path) -> bool {
+    MSVC_FILES.iter().all(|f| dir.join(f).is_file())
+}
+
+/// Does Windows have the Visual C++ runtime? (debug builds: `MAGMA_NO_MSVC`, to try without it)
+fn system_msvc() -> bool {
+    if cfg!(debug_assertions) && std::env::var_os("MAGMA_NO_MSVC").is_some() {
+        return false;
+    }
+    !cfg!(windows) || std::env::var_os("SystemRoot").is_none_or(|r| has_msvc(&PathBuf::from(r).join("System32")))
 }
 
 pub fn has_cuda(dir: &Path) -> bool {
@@ -395,6 +422,10 @@ impl Env {
 
     fn cuda(&self) -> PathBuf {
         self.root.join("cuda")
+    }
+
+    fn msvc(&self) -> PathBuf {
+        self.root.join("msvc")
     }
 
     /// Unfinished downloads are kept here.
@@ -433,7 +464,11 @@ impl Env {
         if cuda.is_none() && !has_other_cuda(cfg, None) {
             return None;
         }
-        Some(Runtime { python, cuda })
+        let msvc = (!system_msvc()).then(|| self.msvc());
+        if msvc.as_ref().is_some_and(|d| !has_msvc(d)) {
+            return None;
+        }
+        Some(Runtime { python, cuda, msvc })
     }
 }
 
@@ -511,6 +546,8 @@ pub enum Stage {
     Basalt(Step),
     Unpack,
     Cuda(Step),
+    /// The Visual C++ runtime.
+    Msvc,
     Python,
     Check,
 }
@@ -535,7 +572,7 @@ impl Active {
             Stage::Basalt(s) => 0.4 * of(s),
             Stage::Unpack => 0.4,
             Stage::Cuda(s) => 0.45 + 0.35 * of(s),
-            Stage::Python => 0.8,
+            Stage::Msvc | Stage::Python => 0.8,
             Stage::Check => 0.95,
         }
     }
@@ -580,12 +617,13 @@ pub struct Needs {
     pub basalt: u64,
     pub python: u64,
     pub cuda: u64,
+    pub msvc: u64,
     pub disk: u64,
 }
 
 impl Needs {
     pub fn download(&self) -> u64 {
-        self.basalt + self.python + self.cuda
+        self.basalt + self.python + self.cuda + self.msvc
     }
 }
 
@@ -611,6 +649,10 @@ pub fn needs(cfg: &Config, target: &Target) -> Needs {
     if cuda_source(cfg, &env).is_none() {
         n.cuda = CUDA.iter().map(|f| f.size).sum();
         n.disk += n.cuda + CUDA_DISK;
+    }
+    if !system_msvc() && !has_msvc(&env.msvc()) {
+        n.msvc = MSVC.size;
+        n.disk += MSVC.size + MSVC_DISK;
     }
     n
 }
@@ -730,6 +772,14 @@ impl Work<'_> {
             Some(CudaSource::Ready) => {}
             Some(CudaSource::Version(from)) => share_cuda(&from, &self.env.cuda())?,
             None => self.download_cuda()?,
+        }
+        if !system_msvc() && !has_msvc(&self.env.msvc()) {
+            (self.report)(Stage::Msvc, 0);
+            let wheel = self.fetch(MSVC.name, MSVC.url, MSVC.size, MSVC.sha256, &|_| (Stage::Msvc, 0))?;
+            let to = self.env.tmp().join("msvc");
+            self.unpack(&wheel, &to)?;
+            clear(&self.env.msvc())?;
+            rename(&MSVC_IN_WHEEL.iter().fold(to, |d, p| d.join(p)), &self.env.msvc())?;
         }
         if venv_python(&version.join(".venv")).is_file() {
             return Ok(());
@@ -1170,7 +1220,7 @@ pub mod tests {
         let before = cfg.clone();
         let env = Env::of(&cfg);
         assert_eq!(env.root, h.join("env"));
-        assert_eq!(env.runtime(&cfg, &old), Some(Runtime { python: None, cuda: Some(inside.clone()) }));
+        assert_eq!(env.runtime(&cfg, &old), Some(Runtime { cuda: Some(inside.clone()), ..Default::default() }));
         assert_eq!(env.runtime(&cfg, &new), None, "without its packages");
 
         // nothing to download for CUDA: the ones of the old version are shared

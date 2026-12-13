@@ -55,6 +55,17 @@ pub struct Config {
     pub models_dir: String,
     /// Settings left behind by the models used before, per file name: they come back with the model (written by the app).
     pub models: std::collections::BTreeMap<String, ModelSettings>,
+    /// First installation (setup.rs).
+    pub setup: SetupCfg,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct SetupCfg {
+    /// Folder chosen for everything; it counts while there is no Basalt folder.
+    pub folder: String,
+    /// Model file of an installation that did not finish, to go on with it.
+    pub model: String,
 }
 
 /// What belongs to a model and not to the computer.
@@ -464,6 +475,7 @@ impl Default for Config {
             memory: Default::default(),
             models_dir: String::new(),
             models: Default::default(),
+            setup: Default::default(),
         }
         .with_more_options()
     }
@@ -736,7 +748,7 @@ impl Config {
         self.options.iter().find(|o| o.key == key)
     }
 
-    fn set(&mut self, key: &str, value: String) {
+    pub fn set(&mut self, key: &str, value: String) {
         self.options.iter_mut().filter(|o| o.key == key).for_each(|o| o.value = value.clone());
     }
 
@@ -844,9 +856,7 @@ impl Config {
         if !self.models_dir.trim().is_empty() {
             return PathBuf::from(self.models_dir.trim());
         }
-        parent(&self.model)
-            .or_else(|| parent(&self.basalt_dir).map(|d| d.join("models")))
-            .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(std::env::temp_dir).join("basalt").join("models"))
+        parent(&self.model).unwrap_or_else(|| self.basalt_home().join("models"))
     }
 
     /// `--python`, unless the user already passes one.
@@ -858,8 +868,9 @@ impl Config {
 
     /// Folder with the versions of Basalt, one beside the other.
     pub fn basalt_home(&self) -> PathBuf {
+        let chosen = Some(self.setup.folder.trim()).filter(|f| !f.is_empty()).map(Path::new);
         let parent = Path::new(self.basalt_dir.trim()).parent().filter(|d| !d.as_os_str().is_empty());
-        parent.map(Path::to_path_buf).unwrap_or_else(|| dirs::home_dir().unwrap_or_else(std::env::temp_dir).join("basalt"))
+        parent.or(chosen).map(Path::to_path_buf).unwrap_or_else(|| dirs::home_dir().unwrap_or_else(std::env::temp_dir).join("basalt"))
     }
 
     /// Changes to another folder of Basalt, that runs with `runtime`. The settings stay as they are: what a version does
@@ -877,9 +888,9 @@ impl Config {
                 None => paths.push(p.clone()),
             }
         }
-        if let Some(cuda) = runtime.cuda.as_ref().map(|c| c.to_string_lossy().to_string()) {
-            if !paths.contains(&cuda) {
-                paths.insert(0, cuda);
+        for shared in runtime.msvc.iter().chain(&runtime.cuda).map(|c| c.to_string_lossy().to_string()) {
+            if !paths.contains(&shared) {
+                paths.insert(0, shared);
             }
         }
         self.env_path_prepend = paths;

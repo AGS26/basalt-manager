@@ -55,6 +55,8 @@ pub struct Snapshot {
     pub stopping: Option<launcher::Stopping>,
     /// Counter of completed stops (for "Quit and stop").
     pub stops: u32,
+    /// Counter of starts, also of those that failed at once.
+    pub starts: u32,
     /// Hardware detected at startup (for Auto's recommendation).
     pub hw: Option<crate::recommend::Hw>,
     /// Test progress (0..1, text).
@@ -275,7 +277,11 @@ impl Worker {
 
     fn poll(&mut self) {
         let cfg = self.cfg();
-        let h = api::health(&cfg);
+        let mut h = api::health(&cfg);
+        // the port is a common one: without Basalt here, what answers is usually another program
+        if cfg.basalt_dir.trim().is_empty() && cfg.executable.trim().is_empty() && !h.is_basalt() {
+            h = Health::default();
+        }
         let mut exited = false;
         if let Some(c) = self.child.as_mut() {
             if let Ok(Some(_)) = c.try_wait() {
@@ -308,10 +314,10 @@ impl Worker {
             None
         };
         let log_path = launcher::latest_log(&cfg);
-        let log_line = if matches!(phase, Phase::Starting | Phase::Error) {
-            log_path.as_deref().and_then(launcher::last_line)
-        } else {
-            None
+        let log_line = match phase {
+            Phase::Starting => log_path.as_deref().and_then(launcher::last_line),
+            Phase::Error => log_path.as_deref().and_then(launcher::last_error),
+            _ => None,
         };
         let lang = self.lang;
         self.update(|s| {
@@ -441,12 +447,14 @@ impl Worker {
                 self.child = Some(started.child);
                 self.started = Some(Instant::now());
                 self.update(|s| {
+                    s.starts += 1;
                     s.phase = Phase::Starting;
                     s.message = (!notes.is_empty()).then(|| (false, notes.join("\n")));
                     s.log_path = Some(started.log);
                 });
             }
             Err(e) => self.update(|s| {
+                s.starts += 1;
                 s.phase = Phase::Error;
                 s.message = Some((true, e));
             }),

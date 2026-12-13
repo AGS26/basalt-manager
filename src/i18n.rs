@@ -584,6 +584,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "ver_not_ready" => s!("Está en la carpeta, pero le falta el Python o CUDA que necesita", "It is in the folder, without the Python or CUDA it needs"),
         "ver_needs" => s!("Se descargan como mucho:", "Downloads at most:"),
         "ver_unpack" => s!("Descomprimiendo…", "Unpacking…"),
+        "ver_msvc" => s!("Descargando el runtime de Visual C++…", "Downloading the Visual C++ runtime…"),
         "ver_python" => s!("Preparando su Python…", "Preparing its Python…"),
         "ver_check" => s!("Comprobando que arranca…", "Checking that it starts…"),
         "ver_failed" => s!("No se pudo instalar", "Could not install"),
@@ -595,6 +596,83 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "ver_issues" => s!("Problemas conocidos", "Known issues"),
         "ver_highlights" => s!("Lo más destacado", "Highlights"),
         "ver_all_notes" => s!("Ver todos los cambios en GitHub", "See all the changes on GitHub"),
+        // first installation
+        "setup_title" => s!("Instalar Basalt", "Install Basalt"),
+        "setup_go_on" => s!("Seguir con la instalación", "Go on with the installation"),
+        "setup_see" => s!("Pulsa para ver cómo va", "Click to see how it is going"),
+        "setup_open" => s!("Asistente…", "Setup…"),
+        "setup_open_hint" => s!("Instala Basalt y un modelo paso a paso", "Installs Basalt and a model step by step"),
+        "setup_help" => s!(
+            "Deja Basalt funcionando desde cero, sin permisos de administrador y sin instalar nada en Windows: todo va a la carpeta que elijas.\n\
+            \n\
+            • Basalt: la última versión, de su página de GitHub.\n\
+            • Python y CUDA: los que Basalt necesita, solo para él. Las librerías de CUDA se descargan de NVIDIA en PyPI, con su licencia.\n\
+            • Modelo: de Hugging Face. Se propone el que mejor va en este equipo; luego puedes descargar más.\n\
+            • Ajustes: los que pondría el botón Auto para ese modelo.\n\
+            \n\
+            Puedes cancelar o cerrar cuando quieras: al volver sigue donde se quedó.",
+            "Gets Basalt running from scratch, without an administrator and without installing anything in Windows: everything goes to the folder you choose.\n\
+            \n\
+            • Basalt: the latest version, from its GitHub page.\n\
+            • Python and CUDA: the ones Basalt needs, only for it. The CUDA libraries are downloaded from NVIDIA on PyPI, with their license.\n\
+            • Model: from Hugging Face. The one that suits this computer best is proposed; you can download more later.\n\
+            • Settings: the ones the Auto button would choose for that model.\n\
+            \n\
+            You can cancel or close it at any time: when you come back it goes on where it was."
+        ),
+        "setup_1" => s!("Paso 1 de 3: qué tiene este equipo y dónde se instala", "Step 1 of 3: what this computer has and where it is installed"),
+        "setup_2" => s!("Paso 2 de 3: con qué modelo empezar", "Step 2 of 3: which model to start with"),
+        "setup_going" => s!("Paso 3 de 3: puedes cerrar esta ventana, sigue en segundo plano", "Step 3 of 3: you can close this window, it goes on in the background"),
+        "setup_stopped" => s!("Está a medias: sigue donde se quedó", "It is half done: it goes on where it was"),
+        "setup_failed" => s!("No ha podido terminar. Lo que ya está hecho no se repite.", "It could not finish. What is already done is not repeated."),
+        "setup_done" => s!("Listo: Basalt está en marcha. El test mide qué ajustes van más rápido aquí; tarda unos minutos.", "Done: Basalt is running. The test measures which settings are faster here; it takes some minutes."),
+        "setup_computer" => s!("Este equipo", "This computer"),
+        "setup_gpu" => s!("Tarjeta", "Card"),
+        "setup_driver" => s!("Driver", "Driver"),
+        "setup_system" => s!("Sistema", "System"),
+        "setup_cpu" => s!("Procesador", "Processor"),
+        "setup_ram" => s!("RAM", "RAM"),
+        "setup_no_gpu" => s!("No se encuentra ninguna tarjeta NVIDIA. Si tienes una, instala su driver y vuelve a abrir esta ventana.", "No NVIDIA card was found. If you have one, install its driver and open this window again."),
+        "setup_old_gpu" => s!("Basalt solo funciona con tarjetas Blackwell: la serie RTX 50 y las profesionales de su generación.", "Basalt only works with Blackwell cards: the RTX 50 series and the professional ones of its generation."),
+        "setup_ada_gpu" => s!(
+            "Basalt solo funciona con tarjetas Blackwell (serie RTX 50). Para la tuya, una Ada (serie RTX 40), hay una versión no oficial, Basalt-Ada, que Magma todavía no instala.",
+            "Basalt only works with Blackwell cards (RTX 50 series). For yours, an Ada one (RTX 40 series), there is an unofficial version, Basalt-Ada, that Magma does not install yet."
+        ),
+        "setup_see_ada" => s!("Ver la página de Basalt-Ada", "See the page of Basalt-Ada"),
+        "setup_old_driver" => s!("Basalt necesita el driver 580 o uno posterior.", "Basalt needs driver 580 or a later one."),
+        "setup_old_windows" => s!("Basalt necesita Windows 10 1903 o posterior.", "Basalt needs Windows 10 1903 or later."),
+        "setup_no_avx2" => s!("Basalt necesita un procesador con AVX2.", "Basalt needs a processor with AVX2."),
+        "setup_get_driver" => s!("Descargar el driver de la página de NVIDIA", "Download the driver from NVIDIA's page"),
+        "setup_folder" => s!("Carpeta", "Folder"),
+        "setup_folder_hint" => s!("Ahí quedará todo: Basalt, su Python, CUDA, los modelos y los logs.", "Everything goes there: Basalt, its Python, CUDA, the models and the logs."),
+        "setup_folder_bad" => s!("No se puede escribir en esa carpeta", "That folder cannot be written to"),
+        "setup_here" => s!("Ya tiene Basalt {}: se usará.", "It already has Basalt {}: it will be used."),
+        "setup_have" => s!("Ya lo tengo…", "I already have it…"),
+        "setup_next" => s!("Siguiente", "Next"),
+        "setup_back" => s!("Atrás", "Back"),
+        "setup_resume" => s!("Seguir", "Go on"),
+        "setup_best" => s!("recomendado", "recommended"),
+        "setup_have_it" => s!("ya descargado", "already downloaded"),
+        "setup_half" => s!("a medias", "half downloaded"),
+        "setup_all" => s!("Ver todos los que caben", "Show all that fit"),
+        "setup_licence" => s!("Página y licencia de {}", "Page and license of {}"),
+        "setup_basalt_all" => s!("Basalt, Python y CUDA", "Basalt, Python and CUDA"),
+        "setup_the_model" => s!("Modelo", "Model"),
+        "setup_disk" => s!("Libre en el disco", "Free on the disk"),
+        "setup_commit" => s!(
+            "Con este modelo, a Windows podrían faltarle unos {} GB de memoria virtual y Basalt podría cerrarse. Si pasa, aumenta el archivo de paginación (Sistema → Configuración avanzada → Rendimiento).",
+            "With this model, Windows could be about {} GB of virtual memory short and Basalt could close. If it happens, make the page file larger (System → Advanced settings → Performance)."
+        ),
+        "setup_go" => s!("Descargar e instalar", "Download and install"),
+        "setup_go_local" => s!("Preparar e iniciar", "Prepare and start"),
+        "setup_no_network" => s!("No se pudo consultar por Internet", "The Internet could not be reached"),
+        "setup_stop_first" => s!("Para Basalt antes de seguir.", "Stop Basalt before going on."),
+        "setup_python" => s!("Python y CUDA", "Python and CUDA"),
+        "setup_settings" => s!("Ajustes", "Settings"),
+        "setup_kv" => s!("KV", "KV"),
+        "setup_port" => s!("puerto", "port"),
+        "setup_start" => s!("Arranque de prueba", "Trial start"),
+        "setup_test" => s!("Hacer el test", "Run the test"),
         // updates of the app
         "sec_updates" => s!("Actualizaciones", "Updates"),
         "upd_check" => s!("Buscar actualizaciones", "Check for updates"),

@@ -15,6 +15,7 @@ mod memory;
 mod platform;
 mod probe;
 mod recommend;
+mod setup;
 mod ui;
 mod updater;
 mod versions;

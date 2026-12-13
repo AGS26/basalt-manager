@@ -69,7 +69,7 @@ enum Action {
 }
 
 /// "82 MB", "1,3 GB"
-fn size_label(lang: Lang, bytes: u64) -> String {
+pub(super) fn size_label(lang: Lang, bytes: u64) -> String {
     if bytes < 1_000_000_000 { format!("{:.0} MB", bytes as f64 / 1e6) } else { format!("{} GB", decimal(lang, bytes as f64 / 1e9)) }
 }
 
@@ -116,7 +116,7 @@ fn passed_over(state: &State, dir: &std::path::Path) -> String {
 }
 
 /// What is being done, in a few words.
-fn stage_label(lang: Lang, a: &Active) -> String {
+pub(super) fn stage_label(lang: Lang, a: &Active) -> String {
     let download = |name: &str, step: &Step| match step {
         Step::Checking(_) => t(lang, "models_checking").to_string(),
         Step::Downloading(done) => {
@@ -133,12 +133,13 @@ fn stage_label(lang: Lang, a: &Active) -> String {
         Stage::Basalt(s) => download("Basalt", s),
         Stage::Cuda(s) => download("CUDA", s),
         Stage::Unpack => t(lang, "ver_unpack").into(),
+        Stage::Msvc => t(lang, "ver_msvc").into(),
         Stage::Python => t(lang, "ver_python").into(),
         Stage::Check => t(lang, "ver_check").into(),
     }
 }
 
-fn failure_label(lang: Lang, f: &Failure) -> String {
+pub(super) fn failure_label(lang: Lang, f: &Failure) -> String {
     let with = |key: &str, e: &str| format!("{}: {e}", t(lang, key));
     match f {
         Failure::NoSpace(n) => t(lang, "models_no_space").replace("{}", &size_label(lang, *n)),
@@ -150,7 +151,7 @@ fn failure_label(lang: Lang, f: &Failure) -> String {
 }
 
 fn needs_label(lang: Lang, n: &Needs) -> String {
-    let parts = [("Basalt", n.basalt), ("Python", n.python), ("CUDA", n.cuda)];
+    let parts = [("Basalt", n.basalt), ("Python", n.python), ("CUDA", n.cuda), ("Visual C++", n.msvc)];
     let list = parts.iter().filter(|p| p.1 > 0).map(|p| format!("{}: {}", p.0, size_label(lang, p.1))).collect::<Vec<_>>().join("\n");
     format!("{}\n{list}", t(lang, "ver_needs"))
 }
@@ -236,7 +237,9 @@ impl BasaltApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| window_button(ui, WinButton::Close).clicked()).inner
             })
             .inner;
-        let newest = state.newer(current);
+        // with none installed, the latest one is what there is to install
+        let none = current.is_none() && self.cfg.basalt_dir.trim().is_empty();
+        let newest = if none { state.releases.first() } else { state.newer(current) };
         let (about, col) = match (&state.error, newest) {
             (_, Some(r)) => (t(lang, "ver_available").replace("{}", &label(r.version)), ACCENT),
             (Some(e), _) => (format!("{}: {e}", t(lang, "upd_check_failed")), ERROR),
@@ -248,6 +251,7 @@ impl BasaltApp {
 
         let mut list = rows(&state, std::path::Path::new(self.cfg.basalt_dir.trim()), current);
         let newest = newest.map(|r| r.version);
+        list.iter_mut().filter(|r| none && Some(r.version) == newest).for_each(|r| r.newer = true);
         let busy = |v: Version| state.active.as_ref().is_some_and(|a| a.version == v) || state.failed.as_ref().is_some_and(|f| f.0 == v);
         let main = |r: &Row| r.installed.is_some() || Some(r.version) == newest || busy(r.version);
         let others = list.iter().filter(|r| !main(r)).count();
@@ -302,7 +306,7 @@ impl BasaltApp {
         let lang = self.lang;
         let mut shown: Vec<&Release> = state.releases.iter().filter(|r| current.is_some_and(|c| r.version > c)).collect();
         if shown.is_empty() {
-            shown.extend(state.releases.iter().find(|r| Some(r.version) == current));
+            shown.extend(state.releases.iter().find(|r| current.is_none_or(|c| r.version == c)));
         }
         if shown.is_empty() {
             return;
@@ -592,7 +596,7 @@ mod tests {
         let text = stage_label(Lang::En, &a(Stage::Cuda(Step::Downloading(100_000_000)), 400_000_000, 3e7));
         assert_eq!(text, "Downloading CUDA  ·  100 of 400 MB  ·  30 MB/s  ·  10 s");
         assert_eq!(stage_label(Lang::En, &a(Stage::Python, 0, 0.0)), t(Lang::En, "ver_python"));
-        let needs = needs_label(Lang::En, &Needs { basalt: 80_000_000, python: 0, cuda: 436_000_000, disk: 0 });
+        let needs = needs_label(Lang::En, &Needs { basalt: 80_000_000, python: 0, cuda: 436_000_000, ..Default::default() });
         assert!(needs.contains("Basalt: 80 MB\nCUDA: 436 MB") && !needs.contains("Python"));
     }
 }

@@ -120,7 +120,7 @@ fn amount_label(lang: Lang, done: u64, size: u64) -> String {
 }
 
 /// "MoE" and "3B activos de 35B"; a dense one, "Denso" and "27B parámetros".
-fn type_labels(lang: Lang, m: &Model) -> (&'static str, String) {
+pub(super) fn type_labels(lang: Lang, m: &Model) -> (&'static str, String) {
     let params = crate::family::params(&m.file);
     let dense = m.pack.as_ref().map(|p| p.experts <= 0.0).or(params.map(|p| p.dense()));
     let billions = |x: f64| {
@@ -155,7 +155,7 @@ fn fit_label(lang: Lang, fit: Fit, loading: bool) -> (&'static str, Color32) {
 }
 
 /// Why it fits or not, in a few words.
-fn fit_reason(lang: Lang, u: &Usage) -> String {
+pub(super) fn fit_reason(lang: Lang, u: &Usage) -> String {
     let fill = |key: &str, x: String| t(lang, key).replace("{}", &x);
     if let Some(x) = u.missing {
         fill("models_why_vram", decimal(lang, x))
@@ -172,7 +172,7 @@ fn fit_reason(lang: Lang, u: &Usage) -> String {
     }
 }
 
-fn step_label(lang: Lang, a: &Active) -> String {
+pub(super) fn step_label(lang: Lang, a: &Active) -> String {
     match a.step {
         Step::Checking(_) => format!("{} {:.0} %", t(lang, "models_checking"), a.fraction() * 100.0),
         Step::Downloading(done) => {

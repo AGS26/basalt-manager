@@ -170,6 +170,24 @@ pub fn ram_mib() -> Option<(u64, u64)> {
     (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| (m.ullTotalPhys / MIB, m.ullAvailPhys / MIB))
 }
 
+/// Memory Windows can promise to the programs (RAM plus page file) in MiB: (limit, available).
+pub fn commit_mib() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::*;
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    const MIB: u64 = 1024 * 1024;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| (m.ullTotalPageFile / MIB, m.ullAvailPageFile / MIB))
+}
+
+/// Build of Windows: 18362 is 10 1903, 22000 the first 11.
+pub fn system_build() -> Option<u32> {
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+    let mut v: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+    v.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    // GetVersionEx says what the manifest of the program allows
+    (unsafe { windows_sys::Wdk::System::SystemServices::RtlGetVersion(&mut v) } == 0).then_some(v.dwBuildNumber)
+}
+
 /// Bytes the user can still write on the disk of an existing folder.
 pub fn disk_free(dir: &std::path::Path) -> Option<u64> {
     let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();

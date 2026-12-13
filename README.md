@@ -9,11 +9,14 @@ let it measure the best ones for your machine — without a terminal.
 Basalt's own web console (served by Basalt while it runs) stays the place for deep monitoring; Magma handles the process
 around it: launching, stopping, configuration and status at a glance. Up to 0.3.0 it was called *Basalt Manager*.
 
-> Status: v0.5, Windows 10/11 x64. Linux (Fedora, Arch-based) is planned: the core is portable and
+> Status: v0.6, Windows 10/11 x64. Linux (Fedora, Arch-based) is planned: the core is portable and
 > `cargo check --target x86_64-unknown-linux-gnu` passes, but the tray and single-instance parts are still stubs there.
 
 ## Features
 
+- **Installs Basalt from scratch**: says whether your computer can run it, proposes a model that suits it and leaves Basalt
+  running, with its Python, its CUDA libraries and its settings, in the folder you choose. It needs no administrator and
+  installs nothing in Windows. [More about it](#first-installation).
 - **Start / stop** in one button. Stopping first unloads the model cleanly (Basalt saves its expert profile), retries
   while Basalt is busy, then closes the process tree; while it is still loading it is closed at once. Only
   processes whose executable lives in the configured Basalt folder are ever closed.
@@ -83,16 +86,39 @@ The app hard-codes as little as possible about Basalt beyond its most stable sur
 
 ## Getting started (Windows)
 
-1. Unzip a [Basalt release](https://github.com/jesdga95/basalt/releases) into a folder of its own, for example
-   `C:\basalt\basalt-v0.7.3-windows-x64`. The Python and the CUDA libraries it needs can come from the app, in step 3, as
-   can the model.
-2. Download the portable zip of the [latest release](https://github.com/AGS26/basalt-manager/releases/latest) and unzip it
+1. Download the portable zip of the [latest release](https://github.com/AGS26/basalt-manager/releases/latest) and unzip it
    wherever you like (a folder you can write to, so that it can update itself), or build it (below). The executable is not
    signed, so Windows SmartScreen may warn the first time: "More info" → "Run anyway".
-3. Run it, open Settings (gear) → **Installation**, set the Basalt folder and save. Then **Versions…** → **Install**
-   prepares what that version lacks, and **Download models…** gets a model. If you already have them, set the model
-   file and, if the CUDA runtime is not on your `PATH`, the folder that holds its DLLs.
-4. Press **Auto** (or run **Test**) and **Start Basalt**.
+2. Run it and press **Install Basalt**.
+
+If you already have Basalt, open Settings (gear) → **Installation** instead, set its folder and save. **Versions…** →
+**Install** prepares what that version lacks, and **Download models…** gets a model; if you have them, set the model file and,
+if the CUDA runtime is not on your `PATH`, the folder that holds its DLLs. Then press **Auto** (or run **Test**) and
+**Start Basalt**.
+
+### First installation
+
+Basalt needs an NVIDIA Blackwell card (the RTX 50 series or the professional ones of its generation) with driver 580 or later,
+Windows 10 1903 or later and a processor with AVX2. The window checks it first and says what is missing.
+With an RTX 40 card it points to [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada), an unofficial version for them that the app
+does not install yet.
+
+Then it proposes a model: Qwen4-35B-A3B NVFP4, the one Basalt's documentation starts with, if at most a fifth of its experts
+would be read from the SSD. If not, one of Basalt's author that fits whole, or the one that would read the least from the SSD.
+It depends on the memory free at that moment, and you can choose another. The total to download is shown before you accept.
+
+After that it goes on by itself: Basalt, Python and CUDA (about 580 MB), the model, its settings (those of **Auto**) and a first
+start. Basalt is tried before the model is downloaded. You can close the window, cancel, or go on another day: what is done is
+not repeated. Everything is left in one folder:
+
+| In the folder | What it is |
+|---|---|
+| `basalt-vX.Y.Z-windows-x64` | Basalt, one folder per version |
+| `env` | [Its Python and CUDA](#versions-of-basalt) |
+| `models`, `logs`, `*.prof` | Models, Basalt's output and what it learns about each model |
+
+If port 8080 is taken, the next free one is used. If Windows may run short of virtual memory with the chosen model, the window
+says so: Basalt locks RAM, which counts for the page file too. The app does not change it.
 
 The configuration is saved as `magma.json` next to the executable if that file or `portable.txt` exists there
 (portable mode; the zip includes `portable.txt`; settings saved as `basalt-manager.json` by older versions are copied), otherwise in the user configuration folder (`%APPDATA%\magma\`). See
@@ -115,6 +141,7 @@ The configuration is saved as `magma.json` next to the executable if that file o
 | `memory` | What real starts taught the memory estimate, per model (written by the app) |
 | `models_dir` | Folder for the downloaded models (empty = that of the current model) |
 | `models` | Settings of the models used before, which come back with them (written by the app) |
+| `setup` | Folder chosen in the first installation, and the model it was getting if it did not finish (written by the app) |
 | `ui` | `language` (`auto`/`es`/`en`), `backdrop` (`acrylic`/`mica`/`none`), `close_action` (`tray`/`stop`/`leave`), `check_updates`, … |
 
 ## Command line
@@ -132,6 +159,7 @@ Magma.exe use X.Y.Z           changes to a version that is installed
 Magma.exe --settings [tab]    opens the window on Settings (advanced | install | about)
 Magma.exe --results           opens the window with the results of the last test
 Magma.exe --models            opens the window with the models to download
+Magma.exe --setup             opens the window of the first installation
 Magma.exe --versions          opens the window with the versions of Basalt
 ```
 
@@ -226,6 +254,7 @@ use Basalt, then the highlights.
   | `python` | A private Python | 22 MB |
   | `packages-*` | The packages a version pins (`uv.lock` or `requirements.txt`). Another set gets another folder, so the previous version keeps working | 21 MB |
   | `cuda` | cuBLAS and the CUDA runtime, from NVIDIA's packages on PyPI | 436 MB |
+  | `msvc` | Only if Windows does not have it: the Visual C++ runtime, without which Basalt does not start. Microsoft's own files, from the `msvc-runtime` package on PyPI | 2 MB |
 
   What you already have is used: a version with its own `.venv` keeps it, and CUDA libraries found inside a version are
   shared without downloading or copying them (hard links, so they stay if that version is deleted).
@@ -235,8 +264,8 @@ use Basalt, then the highlights.
 ## Updates and network use
 
 The app talks to the local Basalt server and, to look for updates, to GitHub: it reads the latest release of this
-repository and of Basalt's at startup (unless turned off) and downloads nothing until you click. The window of models
-asks Hugging Face for the list when you open it. Installing a version of Basalt downloads from GitHub and PyPI. The new executable is accepted only if
+repository and of Basalt's at startup (unless turned off) and downloads nothing until you click. The windows of models
+and of the first installation ask Hugging Face for the list when you open them. Installing a version of Basalt downloads from GitHub and PyPI. The new executable is accepted only if
 its SHA-256 matches the one GitHub publishes and it starts; then it takes the place of the old one, which is deleted on
 the next start.
 
@@ -259,6 +288,7 @@ src/
   cli.rs          start | stop | status | args | test | versions | install | use
   config.rs       magma.json: paths, options as data, status fields
   probe.rs        version, accepted flags (--help), pre-start check
+  setup.rs        first installation: what the computer needs, model to propose, first settings
   versions.rs     versions of Basalt: releases, installing, shared Python and CUDA, changing and deleting
   catalog.rs      models on Hugging Face: list, fit, download
   family.rs       what each model accepts
@@ -271,7 +301,7 @@ src/
   recommend.rs    hardware-based recommendation for Auto
   autotest.rs     the performance test
   i18n.rs         English and Spanish texts
-  ui/             egui window (app.rs), models (models.rs), versions (versions.rs), test results (results.rs), theme and fonts (mod.rs), tray (tray.rs)
+  ui/             egui window (app.rs), models (models.rs), versions (versions.rs), first installation (setup.rs), test results (results.rs), theme and fonts (mod.rs), tray (tray.rs)
   platform/       OS-specific code behind the same functions (windows.rs, linux.rs)
 tests/fixtures/   real Basalt help output and /v1/status samples used by the unit tests
 ```

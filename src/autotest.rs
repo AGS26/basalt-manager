@@ -255,7 +255,7 @@ fn measure(
             return Err(format!(
                 "{}: {}",
                 t(lang, "exited"),
-                launcher::last_line(log).unwrap_or_default()
+                launcher::last_error(log).unwrap_or_default()
             ));
         }
         if t0.elapsed() > Duration::from_secs(600) {

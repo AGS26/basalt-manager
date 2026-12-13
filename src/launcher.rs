@@ -289,14 +289,36 @@ pub fn latest_log(cfg: &Config) -> Option<PathBuf> {
 
 /// Last non-empty line of a log, as is (not interpreted), without escape codes.
 pub fn last_line(path: &Path) -> Option<String> {
+    last_lines(path, 1).pop()
+}
+
+/// Why Basalt ended, from its log: the first error of the last lines or, if none says so, the last one.
+pub fn last_error(path: &Path) -> Option<String> {
+    let mut lines = last_lines(path, 8);
+    match lines.iter().position(|l| plain_log(l).to_lowercase().starts_with("error")) {
+        Some(i) => Some(lines.swap_remove(i)),
+        None => lines.pop(),
+    }
+}
+
+fn last_lines(path: &Path, count: usize) -> Vec<String> {
+    let Some(text) = tail(path) else { return vec![] };
+    let mut lines: Vec<String> = text.lines().rev().map(str::trim).filter(|l| !l.is_empty()).take(count).map(without_codes).collect();
+    lines.reverse();
+    lines
+}
+
+fn tail(path: &Path) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     f.seek(SeekFrom::Start(len.saturating_sub(8192))).ok()?;
     let mut buf = vec![];
     f.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    Some(String::from_utf8_lossy(&buf).to_string())
+}
+
+fn without_codes(line: &str) -> String {
     let mut out = String::new();
     let mut esc = false;
     for c in line.chars() {
@@ -308,7 +330,7 @@ pub fn last_line(path: &Path) -> Option<String> {
             _ => {}
         }
     }
-    Some(out)
+    out
 }
 
 /// A line of Basalt's log without its prefix or the spaces that line up its columns.
@@ -383,6 +405,22 @@ fn cut_details(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The end of a real log (0.7.3), with an option that does not exist.
+    #[test]
+    fn why_it_ended() {
+        let f = std::env::temp_dir().join(format!("magma-test-log-{}.log", std::process::id()));
+        let log = "[server] ready    http://127.0.0.1:8081/v1\n\u{1b}[31m[server] error: model 'm.basalt': --x is not an engine flag\u{1b}[0m\n\
+                   [server] error: no model passed its checks\n[server] stopped\n\n";
+        std::fs::write(&f, log).unwrap();
+        assert_eq!(last_line(&f).as_deref(), Some("[server] stopped"));
+        assert_eq!(last_error(&f).as_deref(), Some("[server] error: model 'm.basalt': --x is not an engine flag"));
+        std::fs::write(&f, "a\nb\n").unwrap();
+        assert_eq!(last_error(&f).as_deref(), Some("b"));
+        std::fs::write(&f, "").unwrap();
+        assert_eq!(last_error(&f), None);
+        let _ = std::fs::remove_file(f);
+    }
 
     /// The lines of real starts (Qwen4 and Gemma 4 on 0.7.3), and one nobody has seen.
     #[test]

@@ -5,6 +5,8 @@
 mod models;
 #[path = "results.rs"]
 mod results;
+#[path = "setup.rs"]
+mod setup_window;
 #[path = "versions.rs"]
 mod versions_window;
 
@@ -111,6 +113,7 @@ struct EditPaths {
 }
 
 pub struct BasaltApp {
+    ctx: egui::Context,
     ctrl: Controller,
     upd: Updater,
     cfg_path: PathBuf,
@@ -171,6 +174,11 @@ pub struct BasaltApp {
     versions_view: Option<versions_window::VersionsView>,
     /// `--versions` with `--snapshot`: in the main window.
     versions_snapshot: bool,
+    /// First installation: its window and the work, that goes on without it.
+    setup_view: Option<setup_window::SetupView>,
+    setup_run: Option<setup_window::Run>,
+    /// `--setup` with `--snapshot`: in the main window.
+    setup_snapshot: bool,
     /// `--results`: opens that window with the saved results (with `--snapshot`, in the main window).
     results_snapshot: bool,
     snapshot: Option<PathBuf>,
@@ -262,7 +270,9 @@ impl BasaltApp {
         let show_results = std::env::args().any(|a| a == "--results");
         let show_models = std::env::args().any(|a| a == "--models");
         let show_versions = std::env::args().any(|a| a == "--versions");
+        let show_setup = std::env::args().any(|a| a == "--setup");
         let mut app = BasaltApp {
+            ctx: cc.egui_ctx.clone(),
             ctrl,
             upd,
             cfg_path,
@@ -316,12 +326,18 @@ impl BasaltApp {
             versions,
             versions_view: None,
             versions_snapshot: show_versions && snapshot_mode,
+            setup_view: None,
+            setup_run: None,
+            setup_snapshot: show_setup && snapshot_mode,
         };
         if show_models {
             app.open_models();
         }
         if show_versions {
             app.open_versions();
+        }
+        if show_setup {
+            app.open_setup();
         }
         if show_results && !snapshot_mode {
             app.open_results();
@@ -1443,8 +1459,12 @@ impl eframe::App for BasaltApp {
             }
         }
 
-        self.select_downloaded(&snap);
-        self.use_installed(&snap);
+        if self.setup_run.as_ref().is_some_and(|r| r.going()) {
+            self.advance_setup(ctx, &snap);
+        } else {
+            self.select_downloaded(&snap);
+            self.use_installed(&snap);
+        }
         self.mark_tested(&snap);
         self.follow_model(&snap);
 
@@ -1469,6 +1489,10 @@ impl eframe::App for BasaltApp {
             self.versions_in_main(ctx, &snap);
             return;
         }
+        if self.setup_snapshot {
+            self.setup_in_main(ctx, &snap);
+            return;
+        }
         self.handle_quit(ctx, &snap);
         self.handle_close(ctx, &snap);
         if !self.in_tray {
@@ -1478,6 +1502,7 @@ impl eframe::App for BasaltApp {
         self.results_window(ctx, &snap);
         self.models_window(ctx, &snap);
         self.versions_window(ctx, &snap);
+        self.setup_window(ctx, &snap);
         resize_edges(ctx);
 
         let fast = !self.in_tray
@@ -1589,7 +1614,8 @@ impl BasaltApp {
             return;
         };
         // these lists come from the Internet
-        let loading = (self.models_snapshot && self.catalog.state().loading) || (self.versions_snapshot && self.versions.state().checking);
+        let setup = self.setup_snapshot;
+        let loading = ((self.models_snapshot || setup) && self.catalog.state().loading) || ((self.versions_snapshot || setup) && self.versions.state().checking);
         let waiting = loading && self.started.elapsed() < Duration::from_secs(30);
         if !self.shot_sent && !waiting && self.started.elapsed() > Duration::from_millis(2500) {
             self.shot_sent = true;
@@ -2029,8 +2055,11 @@ impl BasaltApp {
     }
 
     fn tab_install(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        let (mut versions, mut models) = (false, false);
-        self.halves(ui, Guide::Left, |app, ui| (versions, models) = app.install_paths(ui), |app, ui| app.install_state(ui, snap));
+        let (mut setup, mut versions, mut models) = (false, false, false);
+        self.halves(ui, Guide::Left, |app, ui| (setup, versions, models) = app.install_paths(ui), |app, ui| app.install_state(ui, snap));
+        if setup {
+            self.open_setup();
+        }
         if versions {
             self.open_versions();
         }
@@ -2039,8 +2068,8 @@ impl BasaltApp {
         }
     }
 
-    /// Returns whether the buttons for the versions of Basalt and for the models were clicked.
-    fn install_paths(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+    /// Returns whether the buttons for the first installation, the versions of Basalt and the models were clicked.
+    fn install_paths(&mut self, ui: &mut egui::Ui) -> (bool, bool, bool) {
         let lang = self.lang;
         let models = match self.catalog.active() {
             Some(a) => format!("{} {:.0} %", t(lang, "upd_downloading"), a.fraction() * 100.0),
@@ -2082,7 +2111,14 @@ impl BasaltApp {
             })
             .inner
         };
+        let title = ui.cursor().top();
         section(ui, t(lang, "basalt_title"));
+        // beside the title and without taking room, to stay in line with the other column
+        let open_setup = versions::SUPPORTED && {
+            let place = egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), title - 4.0), egui::pos2(ui.max_rect().right(), title + 22.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(Layout::right_to_left(Align::Center)));
+            small_button(&mut child, t(lang, "setup_open"), true).on_hover_text(t(lang, "setup_open_hint")).clicked()
+        };
         // label and, at the other end, the button to get one
         let heading = |ui: &mut egui::Ui, label: &str, button: Option<&str>| {
             ui.horizontal(|ui| {
@@ -2104,7 +2140,7 @@ impl BasaltApp {
         );
         let bottom = field(ui, t(lang, "log_dir"), &mut e.log_dir, true);
         self.marks.push(bottom + 2.0); // the outline of the box is drawn outside its rectangle
-        (open_versions, open_models)
+        (open_setup, open_versions, open_models)
     }
 
     /// What was found in those folders, the language and, ending at the same height as the paths, saving them.
@@ -2528,6 +2564,9 @@ impl BasaltApp {
             }
             return;
         }
+        if self.setup_button(ui, snap, height) {
+            return;
+        }
         let (text, primary, enabled) = match snap.phase {
             Phase::Stopped | Phase::Error => (self.t("start"), true, !snap.probing),
             Phase::Starting | Phase::Running | Phase::Idle => (self.t("stop"), false, true),
@@ -2553,13 +2592,15 @@ impl BasaltApp {
         }
         // that there is no model is already said above, where it is chosen
         let problems: Vec<&String> = snap.problems.iter().filter(|p| *p != self.t("pf_no_model")).collect();
-        if !snap.phase.active() && !problems.is_empty() && !snap.probing {
+        // (nor what the button is for, while nothing is installed)
+        if !snap.phase.active() && !problems.is_empty() && !snap.probing && !self.needs_setup(snap) {
             ui.add_space(6.0);
             for p in problems {
                 ui.label(RichText::new(format!("• {p}")).size(12.5).color(ACCENT));
             }
         }
-        if let Some(text) = self.version_notice(snap).filter(|_| versions::SUPPORTED) {
+        let installing = self.setup_run.as_ref().is_some_and(|r| r.going());
+        if let Some(text) = self.version_notice(snap).filter(|_| versions::SUPPORTED && !installing) {
             // one line of text, not a button: it takes less room from the rest
             let line = RichText::new(format!("{text}  ·  {}", self.t("ver_see"))).size(12.5).color(ACCENT);
             let r = ui.add(egui::Label::new(line).selectable(false).sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand);

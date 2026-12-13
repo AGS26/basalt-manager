@@ -1,6 +1,6 @@
 [package]
 name = "magma"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "Unofficial lightweight manager for the Basalt local inference server: start/stop, status and launch settings."
 license = "MIT"
@@ -33,6 +33,7 @@ tray-icon = "0.20"
 window-vibrancy = "0.6"
 rfd = { version = "0.15", default-features = false }
 windows-sys = { version = "0.59", features = [
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",

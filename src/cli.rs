@@ -99,7 +99,7 @@ pub fn run(args: &[String]) -> i32 {
                     out(&format!(
                         "{}: {}",
                         t(lang, "exited"),
-                        launcher::last_line(&started.log).unwrap_or_default()
+                        launcher::last_error(&started.log).unwrap_or_default()
                     ));
                     return 1;
                 }
@@ -282,7 +282,7 @@ pub fn run(args: &[String]) -> i32 {
             };
             let n = versions::needs(&cfg, &target);
             let mb = |n: u64| n / 1_000_000;
-            out(&format!("to download: up to {} MB (Basalt {}, Python {}, CUDA {})", mb(n.download()), mb(n.basalt), mb(n.python), mb(n.cuda)));
+            out(&format!("to download: up to {} MB (Basalt {}, Python {}, CUDA {}, Visual C++ {})", mb(n.download()), mb(n.basalt), mb(n.python), mb(n.cuda), mb(n.msvc)));
             let last = std::cell::Cell::new(-1);
             let result = versions::install(&cfg, &target, &std::sync::atomic::AtomicBool::new(false), &|a| {
                 let percent = (a.fraction() * 20.0) as i32 * 5;
@@ -340,6 +340,7 @@ pub fn run(args: &[String]) -> i32 {
             out("  Magma.exe --settings [tab]    opens the window on Settings (advanced | install | about)");
             out("  Magma.exe --results           opens the window with the results of the last test");
             out("  Magma.exe --models            opens the window with the models to download");
+            out("  Magma.exe --setup             opens the window of the first installation");
             out("  Magma.exe --versions          opens the window with the versions of Basalt");
             out(&format!("  config: {}", path.display()));
             0

@@ -121,6 +121,15 @@ pub fn ram_mib() -> Option<(u64, u64)> {
     Some((mib("MemTotal:")?, mib("MemAvailable:")?))
 }
 
+/// Linux has no such limit by default.
+pub fn commit_mib() -> Option<(u64, u64)> {
+    None
+}
+
+pub fn system_build() -> Option<u32> {
+    None
+}
+
 /// Bytes the user can still write on the disk of an existing folder.
 pub fn disk_free(dir: &std::path::Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;

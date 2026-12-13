@@ -18,6 +18,13 @@ pub struct Health {
     pub max_context: Option<u64>,
 }
 
+impl Health {
+    /// Its answer is the one of Basalt, and not just of any server.
+    pub fn is_basalt(&self) -> bool {
+        self.loaded.is_some() || self.loading.is_some()
+    }
+}
+
 fn agent(timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(timeout).build()
 }
