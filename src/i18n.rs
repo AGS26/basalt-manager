@@ -58,14 +58,14 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
             • MTP: más ligero (aprox. medio GiB menos de VRAM). En GPUs justas de memoria deja más expertos en la GPU y puede salir más rápido.\n\
             • Sin drafter: sin especulación; solo para comparar o depurar.\n\
             \n\
-            Si dudas, prueba los dos y quédate con el que dé más tok/s.",
+            Muchos modelos traen uno solo: se usa ese o ninguno. Si hay dos y dudas, prueba los dos y quédate con el que dé más tok/s.",
         ("drafter", false) => "Speculative decoding: a small model proposes several tokens and the big model checks them at once. The answer is the same; only the speed changes.\n\
             \n\
             • DFlash 2: the default; drafts long blocks and is usually fastest when VRAM is plentiful.\n\
             • MTP: lighter (about half a GiB less VRAM). On GPUs short of memory it leaves more experts on the GPU and can end up faster.\n\
             • No drafter: no speculation; only to compare or debug.\n\
             \n\
-            If unsure, try both and keep the one with more tok/s.",
+            Many models have just one: it is that one or none. With two, if unsure, try both and keep the one with more tok/s.",
         ("port", true) => "Puerto TCP local en el que escucha Basalt (http://127.0.0.1:PUERTO).\n\
             Cámbialo solo si otro programa ya usa ese puerto. Los clientes (Claude Code, Open WebUI, scripts…) tienen que apuntar al mismo puerto.",
         ("port", false) => "Local TCP port Basalt listens on (http://127.0.0.1:PORT).\n\
@@ -419,7 +419,11 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Any other Basalt option, as typed in the console. Use quotes for paths with spaces. Applied on next start."
         ),
         "extra_repeated" => s!("Ya está en los ajustes; quítalo de un sitio", "Already in the settings; remove it from one place"),
-        "exposed" => s!("Sin clave de API, cualquiera de tu red puede usarlo", "Without an API key, anyone on your network can use it"),
+        "exposed" => s!("Red local sin clave de API", "Local network, no API key"),
+        "exposed_hint" => s!(
+            "Sin clave de API, cualquiera de tu red puede usar Basalt. Pulsa para ponerla en los ajustes.",
+            "Without an API key, anyone on your network can use Basalt. Click to set one in the settings."
+        ),
         // memory
         "memory" => s!("Memoria", "Memory"),
         "menu_show_memory" => s!("Mostrar el uso de memoria", "Show memory use"),

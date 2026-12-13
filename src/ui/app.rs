@@ -2171,11 +2171,19 @@ impl BasaltApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(self.t("settings")).font(semibold(14.0)).color(FG));
-                if snap.phase.active() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // on the title's line, so that they take no room: everything has to fit without scrolling
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.cfg.exposed_without_key() {
+                        let text = RichText::new(self.t("exposed")).size(11.5).color(ACCENT);
+                        let r = ui.add(egui::Label::new(text).truncate().selectable(false).sense(Sense::click()));
+                        if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(self.t("exposed_hint")).clicked() {
+                            self.view_settings = true;
+                            self.tab = SettingsTab::Advanced;
+                        }
+                    } else if snap.phase.active() {
                         ui.label(RichText::new(self.t("next_start")).size(11.5).color(FG3));
-                    });
-                }
+                    }
+                });
             });
             ui.add_space(4.0);
             let shown = self.shown_options(snap);
@@ -2242,8 +2250,6 @@ impl BasaltApp {
             let o = &self.cfg.options[*i];
             let note = if self.cfg.option_supported(o, flags) == Some(false) {
                 Some((t(lang, "unsupported").to_string(), ACCENT))
-            } else if o.flag == "--host" && self.cfg.exposed_without_key() {
-                Some((t(lang, "exposed").to_string(), ACCENT))
             } else {
                 (!o.note.is_empty()).then(|| (o.note.clone(), FG3))
             };

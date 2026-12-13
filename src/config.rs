@@ -771,7 +771,9 @@ impl Config {
         let mut out: Vec<Choice> = o.choices.iter().filter(|c| self.accepts(&o.key, &c.value)).cloned().collect();
         let nothing = !out.iter().any(|c| c.value != "off") && o.choices.iter().any(|c| c.value != "off");
         if o.default_hint.is_empty() && !out.iter().any(|c| c.value.is_empty()) && (nothing || o.value.trim().is_empty()) && o.key != "vision" {
-            out.insert(0, ch("", ""));
+            // with a single drafter, the default is that one: it goes by its name
+            let only = self.family().filter(|_| o.key == "drafter").map_or("", |f| f.drafter);
+            out.insert(0, ch("", only));
         }
         out
     }
@@ -831,10 +833,13 @@ impl Config {
         };
         for key in PER_MODEL {
             let Some(value) = self.option(key).map(|o| o.value.clone()) else { continue };
-            if family.accepts(key, &value) {
+            // (with several to choose from, "default" would be one of them under another name)
+            let unnamed = value.trim().is_empty() && (*key == "kv" || (*key == "drafter" && family.drafter.is_empty()));
+            if family.accepts(key, &value) && !unnamed {
                 continue;
             }
             self.set(key, match *key {
+                "drafter" if unnamed => "dflash2".to_string(),
                 "kv" => family.usual_kv().to_string(),
                 "context" => family.max_context.to_string(),
                 "vision" => "off".to_string(),
@@ -1204,6 +1209,7 @@ mod tests {
         };
         assert_eq!(offered(&c, "kv"), ["fp16", "fp8"]);
         assert_eq!(offered(&c, "drafter"), ["", "off"]);
+        assert_eq!(c.choices_for(c.option("drafter").unwrap())[0].label, "Assistant", "its only drafter, not a \"default\"");
         assert_eq!(offered(&c, "vision"), ["off"]);
 
         // a pack not used yet of a model that was: with the settings of the other one
@@ -1225,6 +1231,11 @@ mod tests {
         // a model that is not known: Basalt's defaults. The profiles come back with one that has them
         c.use_model(&at("New-Model.basalt"));
         assert_eq!((value(&c, "kv"), value(&c, "profile_save")), (String::new(), String::new()));
+        // from there to one with several drafters never used: no "default" beside their names
+        let mut known = Config { models: Default::default(), ..c.clone() };
+        known.use_model(&at("Qwen4-35B-A3B-NVFP4.basalt"));
+        assert_eq!(offered(&known, "drafter"), ["dflash2", "mtp", "off"]);
+        assert!(!offered(&known, "kv").contains(&String::new()));
         c.use_model(&at("Qwen3.8-FN-UD-IQ1_S.basalt"));
         assert_eq!(value(&c, "profile_save"), at("Qwen3.8-FN-UD-IQ1_S.prof"));
 

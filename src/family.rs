@@ -11,8 +11,8 @@ pub struct Family {
     pub max_context: u64,
     /// Values of `--vision` besides "off". With "cpu", the number of a GPU is valid too.
     vision: &'static [&'static str],
-    /// The pack has two drafters and `--drafter` chooses (the others take no value).
-    drafter: bool,
+    /// The only drafter of the pack, on by default; empty if it has two and `--drafter` chooses.
+    pub drafter: &'static str,
     /// N-gram table: `--ple-io`.
     table: bool,
     /// Conversation partly in RAM: `--kv-resident`.
@@ -48,28 +48,29 @@ const fn family(
     kv: &'static [&'static str],
     max_context: u64,
     vision: &'static [&'static str],
+    drafter: &'static str,
 ) -> Family {
-    Family { prefix, params: Params { total, active }, kv, max_context, vision, drafter: false, table: false, streaming: false, profile: false, experts_outside: true }
+    Family { prefix, params: Params { total, active }, kv, max_context, vision, drafter, table: false, streaming: false, profile: false, experts_outside: true }
 }
 
 const QWEN4_KV: &[&str] = &["fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5"];
-const FLASH_NEXT: Family = Family { streaming: true, profile: true, ..family("qwen3.8-fn", (125.0, 6.0), QWEN4_KV, K256, ANY_VISION) };
+const FLASH_NEXT: Family = Family { streaming: true, profile: true, ..family("qwen3.8-fn", (125.0, 6.0), QWEN4_KV, K256, ANY_VISION, "MTP") };
 
 /// The first one that matches counts.
 const FAMILIES: &[Family] = &[
-    Family { drafter: true, table: true, streaming: true, profile: true, ..family("qwen4-35b", (35.0, 3.0), QWEN4_KV, M1, ANY_VISION) },
+    Family { table: true, streaming: true, profile: true, ..family("qwen4-35b", (35.0, 3.0), QWEN4_KV, M1, ANY_VISION, "") },
     FLASH_NEXT,
     Family { prefix: "qwen3.8-flash-next", ..FLASH_NEXT },
-    Family { streaming: true, ..family("qwen3.8-27b", (27.0, 27.0), &["fp16", "int8", "nvfp4", "k8v5"], K256, ANY_VISION) },
-    Family { experts_outside: false, ..family("qwen3.6-35b", (35.0, 3.0), &["fp16", "int8", "nvfp4", "k8v5"], K256, ANY_VISION) },
-    Family { table: true, ..family("deepseek-v4.1", (748.0, 16.0), &["fp8", "fp16"], M1, DYNAMIC) },
-    Family { table: true, ..family("hy4-flash", (156.0, 12.0), &["fp16", "fp8"], M1, DYNAMIC) },
+    Family { streaming: true, ..family("qwen3.8-27b", (27.0, 27.0), &["fp16", "int8", "nvfp4", "k8v5"], K256, ANY_VISION, "DFlash 2") },
+    Family { experts_outside: false, ..family("qwen3.6-35b", (35.0, 3.0), &["fp16", "int8", "nvfp4", "k8v5"], K256, ANY_VISION, "MTP") },
+    Family { table: true, ..family("deepseek-v4.1", (748.0, 16.0), &["fp8", "fp16"], M1, DYNAMIC, "DSpark") },
+    Family { table: true, ..family("hy4-flash", (156.0, 12.0), &["fp16", "fp8"], M1, DYNAMIC, "DFly2") },
     // its middle layers run three times: 3.4 by size
-    family("inkling-2-mini", (26.4, 5.4), &["fp16", "fp8", "int8", "nvfp4"], M1, DYNAMIC),
-    family("ernie-5.5", (280.0, 14.0), &["fp8", "fp16"], M1, &[]),
-    family("gemma-4-12b", (12.0, 12.0), &["fp16", "fp8"], K256, &[]),
-    family("gemma-4-31b", (30.7, 30.7), &["fp16", "fp8"], K256, DYNAMIC),
-    family("gemma-4-26b", (25.2, 3.8), &["fp16", "fp8"], K256, DYNAMIC),
+    family("inkling-2-mini", (26.4, 5.4), &["fp16", "fp8", "int8", "nvfp4"], M1, DYNAMIC, "DSpark"),
+    family("ernie-5.5", (280.0, 14.0), &["fp8", "fp16"], M1, &[], "DSpark"),
+    family("gemma-4-12b", (12.0, 12.0), &["fp16", "fp8"], K256, &[], "Assistant"),
+    family("gemma-4-31b", (30.7, 30.7), &["fp16", "fp8"], K256, DYNAMIC, "Assistant"),
+    family("gemma-4-26b", (25.2, 3.8), &["fp16", "fp8"], K256, DYNAMIC, "Assistant"),
 ];
 
 /// `file`: name of the model file, without its folder.
@@ -101,7 +102,7 @@ impl Family {
             "kv" => self.kv.contains(&v),
             "context" => v.parse::<u64>().map_or(true, |n| n <= self.max_context),
             "vision" => v == "off" || self.vision.contains(&v) || (self.vision.contains(&"cpu") && v.parse::<u32>().is_ok()),
-            "drafter" => v == "off" || self.drafter,
+            "drafter" => v == "off" || self.drafter.is_empty(),
             "ple_io" => self.table,
             "kv_resident" => self.streaming,
             "profile_save" => self.profile,
