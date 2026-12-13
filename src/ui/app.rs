@@ -140,6 +140,9 @@ pub struct BasaltApp {
     marks: Vec<f32>,
     /// Height of the language block (Settings → Installation).
     language_h: f32,
+    /// Height of the card of the settings, and the one the paths of the installation take without spreading them out.
+    tab_h: f32,
+    paths_h: f32,
     last_learned: u32,
     /// Model files in the models folder, and when they were looked for.
     installed: Option<(Instant, Vec<PathBuf>)>,
@@ -290,6 +293,8 @@ impl BasaltApp {
             memory_h: 0.0,
             marks: vec![],
             language_h: 0.0,
+            tab_h: 0.0,
+            paths_h: 0.0,
             last_learned: 0,
             installed: None,
             downloading: None,
@@ -1840,6 +1845,7 @@ impl BasaltApp {
         // the card fills the height left above the footer (gear row: 26 px + 10 px gap); its outline never moves
         let card_h = (ui.available_height() - 36.0).max(120.0);
         let inner_h = card_h - 2.0 * CARD_MARGIN - 2.0;
+        self.tab_h = inner_h;
         let tab = self.tab;
         card(self.translucent).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2112,11 +2118,16 @@ impl BasaltApp {
             .inner
         };
         let title = ui.cursor().top();
+        // the room left over is shared out among the four paths, if the other column is beside this one
+        let beside = ui.max_rect().width() < (WIDE - 60.0).min(ui.ctx().screen_rect().width() * 0.6);
+        let spread = if beside && self.paths_h > 0.0 { ((self.tab_h - self.paths_h) / 4.0).clamp(0.0, 26.0) } else { 0.0 };
         section(ui, t(lang, "basalt_title"));
         // beside the title and without taking room, to stay in line with the other column
         let open_setup = versions::SUPPORTED && {
             let place = egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), title - 4.0), egui::pos2(ui.max_rect().right(), title + 22.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(Layout::right_to_left(Align::Center)));
+            // it is taller than the title: its top goes over the margin of the card
+            child.set_clip_rect(ui.clip_rect().expand(6.0));
             small_button(&mut child, t(lang, "setup_open"), true).on_hover_text(t(lang, "setup_open_hint")).clicked()
         };
         // label and, at the other end, the button to get one
@@ -2128,17 +2139,22 @@ impl BasaltApp {
             })
             .inner
         };
+        ui.add_space(spread);
         let open_versions = heading(ui, t(lang, "basalt_dir"), Some(versions.as_str()).filter(|_| versions::SUPPORTED));
         field(ui, "", &mut e.basalt_dir, true);
+        ui.add_space(spread);
         let open_models = heading(ui, t(lang, "model"), Some(&models));
         field(ui, "", &mut e.model, false);
+        ui.add_space(spread);
         ui.label(RichText::new(t(lang, "dll_dirs")).size(12.5).color(FG2));
         ui.add(
             egui::TextEdit::multiline(&mut e.dll_dirs)
                 .desired_rows(2)
                 .desired_width(f32::INFINITY),
         );
+        ui.add_space(spread);
         let bottom = field(ui, t(lang, "log_dir"), &mut e.log_dir, true);
+        self.paths_h = bottom + 4.0 - title - 4.0 * spread;
         self.marks.push(bottom + 2.0); // the outline of the box is drawn outside its rectangle
         (open_setup, open_versions, open_models)
     }
@@ -2174,7 +2190,9 @@ impl BasaltApp {
                     ui.label(RichText::new(t(lang, "all_ok")).size(12.5).color(ACCENT));
                 }
                 for pr in &snap.problems {
-                    ui.label(RichText::new(format!("• {pr}")).size(12.0).color(ERROR));
+                    // (the columns justify their text, and a long path left the words before it full of gaps)
+                    let text = RichText::new(format!("• {pr}")).size(12.0).color(ERROR);
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| ui.add(egui::Label::new(text).wrap()));
                 }
             }
             _ => {}
@@ -2697,8 +2715,12 @@ impl BasaltApp {
                 let fill = |key: &str, x: &str| t(lang, key).replace("{}", x);
                 if let Some(x) = u.missing {
                     Some((fill("mem_missing", &gb(x)), t(lang, "mem_missing_help"), ACCENT))
+                } else if let Some(x) = u.missing_ram {
+                    Some((fill("mem_no_ram", &gb(x)), t(lang, "mem_no_ram_help"), ACCENT))
                 } else if let Some(n) = u.context_fits {
                     Some((fill("mem_ctx", &(n / 1024).to_string()), t(lang, "mem_ctx_help"), ACCENT))
+                } else if u.ram_short {
+                    Some((fill("mem_ram_short", ""), t(lang, "mem_ram_short_help"), ACCENT))
                 } else if u.kv_needless {
                     Some((fill("mem_kv_needless", ""), t(lang, "mem_kv_needless_help"), ACCENT))
                 } else {

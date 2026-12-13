@@ -218,10 +218,11 @@ the rules in Basalt's documentation to the memory that is free now. On Qwen4-35B
 1 GiB; other models use the same rules with less data behind them until their first start. It is not shown with several
 GPUs.
 
-With Gemma 4, Basalt fills the RAM down to its reserve (2 GB) and then needs about 2 GB more for the first requests; below the
-reserve for 10 seconds it stops every request with "RAM low". When the RAM is short for that, the app adds
-`--resident-budget-gib` and a smaller `--checkpoint-pool-mib` to the start, worked out from the RAM free at that moment: part of
-the experts is read from the SSD, slower, but it keeps answering. If you set *Experts RAM* yourself, yours is used.
+With Gemma 4 and Inkling 2, Basalt fills the RAM down to its reserve (2 GB) and then needs more for the first requests; below
+the reserve for 10 seconds it stops every request with "RAM low". When the RAM is short for that, the app adds to the start a
+smaller `--checkpoint-pool-mib` and, with Gemma, `--resident-budget-gib`, worked out from the RAM free at that moment: part of
+the experts is read from the SSD, but it keeps answering. If you set *Experts RAM* yourself, yours is used. Inkling cannot leave
+experts on the SSD: if they do not fit in the RAM it does not start, and the app says how much is missing.
 
 ## Downloading models
 

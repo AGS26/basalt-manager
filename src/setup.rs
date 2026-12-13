@@ -222,8 +222,10 @@ pub fn candidates(cfg: &Config, models: &[Model], snap: &Snapshot, free: Option<
         let group = match (c.model.community, c.fit) {
             _ if featured => 0,
             (false, Fit::Fits) => 1,
+            // it would start, and stop answering as soon as something else needs memory
+            (false, _) if c.usage.ram_short => 3,
             (false, _) => 2,
-            _ => 3,
+            _ => 4,
         };
         let active = crate::family::params(&c.model.file).map_or(u64::MAX, |p| (p.active * 10.0) as u64);
         let on_ssd = if featured { 0 } else { (c.usage.experts_ssd * 10.0 / c.usage.experts_total.max(0.1)) as u64 };

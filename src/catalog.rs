@@ -88,9 +88,9 @@ pub enum Fit {
 const MAX_ON_SSD: f64 = 0.5;
 
 pub fn fit(u: &Usage) -> Fit {
-    if u.missing.is_some() || u.experts_ssd > u.experts_total * MAX_ON_SSD {
+    if u.missing.is_some() || u.missing_ram.is_some() || u.experts_ssd > u.experts_total * MAX_ON_SSD {
         Fit::No
-    } else if u.experts_ssd > 0.0 || u.tight || u.context_fits.is_some() {
+    } else if u.experts_ssd > 0.0 || u.tight || u.ram_short || u.context_fits.is_some() {
         Fit::Tight
     } else {
         Fit::Fits

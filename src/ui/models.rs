@@ -157,18 +157,25 @@ fn fit_label(lang: Lang, fit: Fit, loading: bool) -> (&'static str, Color32) {
 /// Why it fits or not, in a few words.
 pub(super) fn fit_reason(lang: Lang, u: &Usage) -> String {
     let fill = |key: &str, x: String| t(lang, key).replace("{}", &x);
+    // the download is much bigger than what is loaded: without saying it, "all of it in the GPU" looks wrong
+    let and_table = |key: &str| match size_label(lang, (u.table_ssd * (1u64 << 30) as f64) as u64) {
+        size if u.table_ssd >= 0.5 => format!("{}{}", t(lang, key), fill("models_why_table", size)),
+        _ => t(lang, key).to_string(),
+    };
     if let Some(x) = u.missing {
         fill("models_why_vram", decimal(lang, x))
+    } else if let Some(x) = u.missing_ram {
+        fill("models_why_no_ram", decimal(lang, x))
     } else if u.experts_ssd >= 0.5 {
         fill("models_why_ssd", decimal(lang, u.experts_ssd))
     } else if let Some(n) = u.context_fits {
         fill("models_why_context", (n / 1024).to_string())
-    } else if u.experts_ssd > 0.0 || u.tight {
+    } else if u.experts_ssd > 0.0 || u.tight || u.ram_short {
         t(lang, "models_why_tight").into()
     } else if u.ram.experts >= 0.5 {
-        t(lang, "models_why_ram").into()
+        and_table("models_why_ram")
     } else {
-        t(lang, "models_why_gpu").into()
+        and_table(if u.table_ssd >= 0.5 { "models_why_gpu_rest" } else { "models_why_gpu" })
     }
 }
 
@@ -703,6 +710,9 @@ mod tests {
     fn reasons() {
         let mut u = Usage { experts_total: 17.0, ..Default::default() };
         assert_eq!(fit_reason(Lang::En, &u), t(Lang::En, "models_why_gpu"));
+        u.table_ssd = 11.23;
+        assert_eq!(fit_reason(Lang::Es, &u), "En la GPU; aparte, una tabla de 12,1 GB en el SSD");
+        u.table_ssd = 0.0;
         u.ram.experts = 12.0;
         assert_eq!(fit_reason(Lang::En, &u), t(Lang::En, "models_why_ram"));
         u.context_fits = Some(65_536);

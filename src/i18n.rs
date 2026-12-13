@@ -460,6 +460,16 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "La parte del modelo que tiene que estar siempre en la GPU ya es mayor que la memoria libre. Cierra programas que usen la GPU, baja la reserva de VRAM o elige un modelo más pequeño.",
             "The part of the model that must always be in the GPU is already bigger than the free memory. Close programs that use the GPU, lower the VRAM reserve or choose a smaller model."
         ),
+        "mem_no_ram" => s!("El modelo no cabe en la RAM: faltan {} GB", "The model does not fit in the RAM: {} GB short"),
+        "mem_no_ram_help" => s!(
+            "Este modelo no puede leer del SSD lo que no cabe en la memoria, y Basalt no arrancaría. Cierra programas, baja el contexto o elige otro modelo.",
+            "This model cannot read from the SSD what does not fit in memory, and Basalt would not start. Close programs, lower the context or choose another model."
+        ),
+        "mem_ram_short" => s!("La RAM va muy justa", "The RAM is very tight"),
+        "mem_ram_short_help" => s!(
+            "Arranca, pero si otro programa necesita memoria, Basalt cortará las respuestas. Cierra programas, baja el contexto o elige otro modelo.",
+            "It starts, but if another program needs memory, Basalt will stop its answers. Close programs, lower the context or choose another model."
+        ),
         "mem_kv_needless" => s!("La conversación cabe entera en la VRAM", "The whole conversation fits in the VRAM"),
         "mem_kv_needless_help" => s!(
             "Ahora parte de ella va a la RAM y eso la hace más lenta: en las pruebas, entre un 20 y un 35 %. Pon «KV en VRAM» en «todo» (doble clic en la barra) o pulsa Auto.",
@@ -476,9 +486,9 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "models_help" => s!(
             "Modelos de Basalt publicados en Hugging Face. Pulsa en el nombre para ver su página, con la descripción y la licencia.\n\
             \n\
-            • Encaja: todo el modelo va a la GPU y a la RAM.\n\
+            • Encaja: el modelo va a la GPU y a la RAM. La tabla que traen algunos se consulta en el SSD: no ocupa memoria.\n\
             • Justo: funciona, pero lee una parte del SSD, que es más lento, o necesita un contexto más corto.\n\
-            • No cabe: falta VRAM para lo que tiene que estar en la GPU, o más de la mitad se leería del SSD.\n\
+            • No cabe: falta VRAM o RAM para lo que no puede leerse del SSD, o más de la mitad se leería de él.\n\
             • MoE: en cada token solo trabaja una parte del modelo, los parámetros activos (en miles de millones, B): cuantos menos, más rápido. Lo que no cabe en la GPU puede ir a la RAM.\n\
             • Denso: trabaja el modelo entero y tiene que caber en la GPU.\n\
             • Comunidad: no lo publica el autor de Basalt, pero su documentación lo enlaza.\n\
@@ -486,9 +496,9 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             Es una estimación con la memoria libre de ahora y tus ajustes. Cada fichero se comprueba al terminar, y puedes pausar y seguir otro día.",
             "Basalt models published on Hugging Face. Click a name to see its page, with the description and the license.\n\
             \n\
-            • Fits: the whole model goes to the GPU and the RAM.\n\
+            • Fits: the model goes to the GPU and the RAM. The table some have is looked up on the SSD: it takes no memory.\n\
             • Tight: it works, but part of it is read from the SSD, which is slower, or it needs a shorter context.\n\
-            • Too big: there is not enough VRAM for what must be in the GPU, or more than half would be read from the SSD.\n\
+            • Too big: there is not enough VRAM or RAM for what cannot be read from the SSD, or more than half would be read from it.\n\
             • MoE: only part of the model works on each token, the active parameters (in billions, B): the fewer, the faster. What does not fit in the GPU can go to the RAM.\n\
             • Dense: all of the model works, and it has to fit in the GPU.\n\
             • Community: not published by Basalt's author, but its documentation links to it.\n\
@@ -506,10 +516,13 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "models_tight" => s!("Justo", "Tight"),
         "models_no" => s!("No cabe", "Too big"),
         "models_why_gpu" => s!("Entero en la GPU", "All of it in the GPU"),
+        "models_why_gpu_rest" => s!("En la GPU", "In the GPU"),
+        "models_why_table" => s!("; aparte, una tabla de {} en el SSD", "; besides, a {} table on the SSD"),
         "models_why_ram" => s!("Entre la GPU y la RAM", "Between the GPU and the RAM"),
         "models_why_tight" => s!("Entre la GPU y la RAM, muy justo", "Between the GPU and the RAM, barely"),
         "models_why_ssd" => s!("Unos {} GB se leerían del SSD", "About {} GB would be read from the SSD"),
         "models_why_context" => s!("Con un contexto de hasta {}K", "With a context of up to {}K"),
+        "models_why_no_ram" => s!("Faltan {} GB de RAM", "{} GB of RAM short"),
         "models_why_vram" => s!("Faltan {} GB de VRAM", "{} GB of VRAM short"),
         "models_page" => s!("Ver su página en Hugging Face", "See its page on Hugging Face"),
         "models_folder" => s!("Carpeta…", "Folder…"),
