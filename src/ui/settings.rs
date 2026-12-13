@@ -99,6 +99,7 @@ impl BasaltApp {
             }
         });
         ui.add_space(8.0);
+        columns(ui.ctx(), ui.cursor().top(), ui.max_rect().right());
         // the card fills the height left above the footer (gear row: 26 px + 10 px gap); its outline never moves
         let card_h = (ui.available_height() - 36.0).max(120.0);
         let inner_h = card_h - 2.0 * CARD_MARGIN - 2.0;

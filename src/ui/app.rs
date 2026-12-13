@@ -1132,32 +1132,60 @@ fn help_body(ui: &mut egui::Ui, title: &str, text: &str) {
     }
 }
 
-/// Faint static contour lines (like the website background). They fade out towards the left so they do not
-/// compete with the title.
-fn contours(ui: &egui::Ui, rect: egui::Rect) {
-    let p = ui.painter_at(rect);
-    const N: usize = 72;
-    for k in 0..7 {
-        let kf = k as f32;
-        let pt = |i: usize| {
-            let u = i as f32 / N as f32;
-            let x = rect.left() + rect.width() * u;
-            let y = rect.top()
-                + 8.0
-                + kf * 8.5
-                + 7.0 * (u * 6.3 + kf * 0.8).sin()
-                + 4.0 * (u * 13.0 - kf * 1.7).sin() * (0.4 + u);
-            (u, egui::pos2(x, y))
-        };
-        for i in 0..N {
-            let (u, a) = pt(i);
-            let (_, b) = pt(i + 1);
-            let fade = ((u - 0.38) / 0.45).clamp(0.0, 1.0);
-            let fade = fade * fade * (3.0 - 2.0 * fade);
-            let al = ((14.0 + 26.0 * kf / 6.0) * fade) as u8;
-            if al > 0 {
-                p.line_segment([a, b], Stroke::new(1.0f32, alpha(ACCENT, al)));
+/// Always the same number from 0 to 1 for each `i`.
+fn noise(i: i32) -> f32 {
+    let x = (i as f32 * 12.9898).sin() * 43758.547;
+    x - x.floor()
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// Basalt columns that stand on the card whose top is `base`, up to its `right` end: higher towards the right, with some
+/// tops still hot. They stay under the window buttons and the notice about updates and clear of the title, and there are
+/// none if there is no room for them.
+fn columns(ctx: &egui::Context, base: f32, right: f32) {
+    /// Under the buttons of the header, which are 30 high.
+    const TOP: f32 = 34.0;
+    /// Width of a column, and half the height of its top.
+    const W: f32 = 19.0;
+    const TOP_H: f32 = 3.6;
+    const ROWS: i32 = 3;
+    const SIDES: [Color32; 3] = [Color32::from_rgb(0x1a, 0x20, 0x26), Color32::from_rgb(0x2a, 0x32, 0x3a), Color32::from_rgb(0x20, 0x27, 0x2e)];
+    const STONE: Color32 = Color32::from_rgb(0x4a, 0x56, 0x61);
+    const EDGE: Color32 = Color32::from_rgb(0x0b, 0x0e, 0x11);
+    // (the title and, in the settings, the tabs are on the left)
+    let left = (ctx.screen_rect().width() * 0.46).max(TITLE_W + 110.0);
+    let right = right - 6.0; // the corner of the card is round
+    if right - left < 100.0 {
+        return;
+    }
+    // behind everything else, over the header and the content
+    let p = ctx.layer_painter(egui::LayerId::background()).with_clip_rect(egui::Rect::from_min_max(egui::pos2(left, TOP), egui::pos2(right, base)));
+    for row in 0..ROWS {
+        // the ones at the back first: higher, and darker
+        let depth = row as f32;
+        for i in 0..((right - left) / W) as i32 {
+            let x = right - W * (i as f32 + if row % 2 == 1 { 1.0 } else { 0.5 });
+            let u = ((x - left) / (right - left)).clamp(0.0, 1.0);
+            let rise = 0.06 + 0.94 * u * u * (3.0 - 2.0 * u);
+            let height = (base - TOP) * rise * (0.62 + 0.38 * noise(i * 7 + row * 31)) * (1.0 - depth * 0.27);
+            // the first ones only show their top from behind the card. (Nothing fades out: the background is translucent, so
+            // there is no colour to fade to, and see-through columns would show the ones behind)
+            let y = base - height + TOP_H + 1.0;
+            let shade = |c: Color32| mix(BG, c, 0.55 + 0.22 * depth);
+            let edge = Stroke::new(1.0f32, shade(EDGE));
+            let (a, b) = (W * 0.5, W * 0.225);
+            for (side, (from, to)) in [((-a, 0.0), (-b, TOP_H)), ((-b, TOP_H), (b, TOP_H)), ((b, TOP_H), (a, 0.0))].into_iter().enumerate() {
+                let corners = vec![egui::pos2(x + from.0, y + from.1), egui::pos2(x + to.0, y + to.1), egui::pos2(x + to.0, base), egui::pos2(x + from.0, base)];
+                p.add(egui::Shape::convex_polygon(corners, shade(SIDES[side]), edge));
             }
+            let hot = noise(i * 13 + row * 57 + 5) > 0.83;
+            let top = if hot { mix(BG, ACCENT, 0.85) } else { shade(STONE) };
+            let corners = [(-a, 0.0), (-b, -TOP_H), (b, -TOP_H), (a, 0.0), (b, TOP_H), (-b, TOP_H)].map(|(dx, dy)| egui::pos2(x + dx, y + dy));
+            p.add(egui::Shape::convex_polygon(corners.to_vec(), top, edge));
         }
     }
 }
@@ -1413,6 +1441,7 @@ impl BasaltApp {
                     self.footer(ui, &snap);
                     return;
                 }
+                columns(ctx, ui.cursor().top(), ui.max_rect().right());
                 // the footer stays at the bottom, in the same place as in the settings view
                 let room = (ui.available_height() - 36.0).max(120.0);
                 egui::ScrollArea::vertical()
@@ -1624,7 +1653,6 @@ impl BasaltApp {
         if drag.double_clicked() {
             toggle_maximized(&ctx);
         }
-        contours(ui, rect.expand2(Vec2::new(16.0, 0.0)));
 
         // window buttons in the top right corner
         let bw = 42.0;
