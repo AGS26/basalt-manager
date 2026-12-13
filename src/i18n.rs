@@ -275,7 +275,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "stop" => s!("Parar Basalt", "Stop Basalt"),
         "loading_btn" => s!("Cargando…", "Loading…"),
         "stopping_btn" => s!("Parando…", "Stopping…"),
-        "open_web" => s!("Abrir consola web", "Open web console"),
+        "open_web" => s!("Abrir navegador", "Open browser"),
         "view_log" => s!("Ver log", "View log"),
         "copy" => s!("Copiar", "Copy"),
         "copied" => s!("Copiado", "Copied"),
