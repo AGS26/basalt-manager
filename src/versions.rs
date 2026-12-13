@@ -565,7 +565,7 @@ impl Active {
     /// How far the whole installation is, by what each part usually takes.
     pub fn fraction(&self) -> f32 {
         let of = |s: &Step| {
-            let (Step::Checking(n) | Step::Downloading(n)) = s;
+            let (Step::Checking(n, _) | Step::Connecting(n) | Step::Downloading(n)) = s;
             (*n as f32 / self.size.max(1) as f32).min(1.0)
         };
         match &self.stage {
@@ -846,7 +846,8 @@ impl Work<'_> {
         let mut before = 0;
         for f in &CUDA {
             let add = |s: Step| match s {
-                Step::Checking(n) => Step::Checking(before + n),
+                Step::Checking(n, all) => Step::Checking(before + n, before + all),
+                Step::Connecting(n) => Step::Connecting(before + n),
                 Step::Downloading(n) => Step::Downloading(before + n),
             };
             let wheel = self.fetch(f.name, f.url, f.size, f.sha256, &|s| (Stage::Cuda(add(s)), total))?;
@@ -1104,6 +1105,27 @@ pub fn delete(cfg: &Config, dir: &Path) -> Result<(), Failure> {
     gone.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(failed)?;
     std::fs::rename(dir, &gone).map_err(failed)?;
     clear(&gone).map_err(failed)
+}
+
+/// Takes away every version in the folder of `cfg` and what they share: for an installation that is cancelled. `cfg` is
+/// no longer using any of them.
+pub fn delete_all(cfg: &Config) -> Result<(), Failure> {
+    for (_, dir) in folders(&cfg.basalt_home(), Path::new("")) {
+        delete(cfg, &dir)?;
+    }
+    clear(&Env::of(cfg).root).map_err(|e| Failure::Delete(e.to_string()))
+}
+
+/// Bytes of everything `delete_all` deletes.
+pub fn size_of_all(cfg: &Config) -> u64 {
+    let env = Env::of(cfg);
+    let versions: u64 = folders(&cfg.basalt_home(), Path::new("")).iter().map(|f| folder_size(&f.1, &env.cuda())).sum();
+    versions + folder_size(&env.root, Path::new(""))
+}
+
+/// Does the folder have a version, or something they share? Then an installation there is not only its own.
+pub fn any(cfg: &Config) -> bool {
+    Env::of(cfg).root.exists() || !folders(&cfg.basalt_home(), Path::new("")).is_empty()
 }
 
 /// Debug builds with `--snapshot`: `MAGMA_VERSIONS_DEMO=available|installing|failed` shows that state.

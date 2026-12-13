@@ -108,8 +108,8 @@ would be read from the SSD. If not, one of Basalt's author that fits whole, or t
 It depends on the memory free at that moment, and you can choose another. The total to download is shown before you accept.
 
 After that it goes on by itself: Basalt, Python and CUDA (about 580 MB), the model, its settings (those of **Auto**) and a first
-start. Basalt is tried before the model is downloaded. You can close the window, cancel, or go on another day: what is done is
-not repeated. Everything is left in one folder:
+start. Basalt is tried before the model is downloaded. You can close the window, pause, or go on another day: what is done is
+not repeated. *Cancel…* deletes what it downloaded, and nothing else in the folder. Everything is left in one folder:
 
 | In the folder | What it is |
 |---|---|
@@ -217,6 +217,11 @@ GPU (fastest), RAM or SSD (slowest). The app reads the size of each part from th
 the rules in Basalt's documentation to the memory that is free now. On Qwen4-35B-A3B it matches real starts within about
 1 GiB; other models use the same rules with less data behind them until their first start. It is not shown with several
 GPUs.
+
+With Gemma 4, Basalt fills the RAM down to its reserve (2 GB) and then needs about 2 GB more for the first requests; below the
+reserve for 10 seconds it stops every request with "RAM low". When the RAM is short for that, the app adds
+`--resident-budget-gib` and a smaller `--checkpoint-pool-mib` to the start, worked out from the RAM free at that moment: part of
+the experts is read from the SSD, slower, but it keeps answering. If you set *Experts RAM* yourself, yours is used.
 
 ## Downloading models
 

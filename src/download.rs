@@ -4,6 +4,7 @@
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,8 +15,10 @@ const ATTEMPTS: u32 = 5;
 /// What `fetch` is doing, with the bytes it has gone through.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step {
-    /// Reading again what is already on the disk, to verify it (about a second per GB).
-    Checking(u64),
+    /// Reading again what is already on the disk, to verify it (about a second per GB): how much of it, and all of it.
+    Checking(u64, u64),
+    /// Waiting for the server to answer, or to try again.
+    Connecting(u64),
     Downloading(u64),
 }
 
@@ -46,12 +49,21 @@ pub fn agent() -> Result<ureq::Agent, String> {
     let b = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(30))
+        .resolver(addresses)
         .user_agent(concat!("magma/", env!("CARGO_PKG_VERSION")));
     #[cfg(windows)]
     let b = b.tls_connector(std::sync::Arc::new(
         native_tls::TlsConnector::new().map_err(|e| e.to_string())?,
     ));
     Ok(b.build())
+}
+
+/// IPv4 first: the time to connect is shared out among all the addresses, and where IPv6 is announced but does not work,
+/// the ones of a big site (eight at Hugging Face) used it all up.
+fn addresses(host: &str) -> std::io::Result<Vec<SocketAddr>> {
+    let mut all: Vec<SocketAddr> = host.to_socket_addrs()?.collect();
+    all.sort_by_key(SocketAddr::is_ipv6);
+    Ok(all)
 }
 
 /// Where an unfinished download is kept. The name has part of the hash: if the file changes on the server, the old piece
@@ -81,6 +93,7 @@ fn hex(h: Sha256) -> String {
 /// Feeds a file to the hasher and returns its length.
 fn hash_into(path: &Path, h: &mut Sha256, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<u64, Error> {
     let mut f = File::open(path)?;
+    let size = f.metadata()?.len();
     let mut buf = vec![0u8; 1 << 20];
     let mut total = 0;
     loop {
@@ -93,7 +106,7 @@ fn hash_into(path: &Path, h: &mut Sha256, cancel: &AtomicBool, progress: &dyn Fn
         }
         h.update(&buf[..n]);
         total += n as u64;
-        progress(Step::Checking(total));
+        progress(Step::Checking(total, size));
     }
 }
 
@@ -132,6 +145,7 @@ pub fn fetch(job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<
     let mut failed = 0;
     loop {
         let before = state.done;
+        progress(Step::Connecting(before));
         match transfer(&agent, job, &part, &mut state, cancel, progress) {
             Ok(()) if hex(std::mem::take(&mut state.hasher)) == job.sha256 => {
                 std::fs::rename(&part, job.dest)?;
@@ -148,6 +162,7 @@ pub fn fetch(job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<
                 if failed >= ATTEMPTS {
                     return Err(Error::Failed(e));
                 }
+                progress(Step::Connecting(state.done));
             }
         }
         // 1, 2, 4, 8 s, in short steps so that cancelling answers at once
@@ -255,7 +270,7 @@ pub mod tests {
     }
 
     fn bytes(s: Step) -> u64 {
-        let (Step::Checking(n) | Step::Downloading(n)) = s;
+        let (Step::Checking(n, _) | Step::Connecting(n) | Step::Downloading(n)) = s;
         n
     }
 
@@ -339,7 +354,7 @@ pub mod tests {
         std::fs::write(part_path(&dest, "0123456789"), b"piece of an older version").unwrap();
         let checked = Cell::new(0);
         fetch(&job, &AtomicBool::new(false), &|s| {
-            if let Step::Checking(_) = s {
+            if let Step::Checking(..) = s {
                 checked.set(checked.get() + 1)
             }
         })

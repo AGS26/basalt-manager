@@ -4,6 +4,7 @@
 use crate::api::{self, Unload};
 use crate::config::Config;
 use crate::i18n::{t, Lang};
+use crate::memory;
 use crate::platform;
 use crate::probe::{self, ProbeResult};
 use std::io::Write;
@@ -44,6 +45,7 @@ pub fn start(cfg: &Config, probe: &ProbeResult, lang: Lang) -> Result<Started, S
         .clone()
         .ok_or_else(|| t(lang, "pf_no_exe").to_string())?;
     let (args, skipped, unknown_extra) = cfg.build_args(probe.flags.as_ref());
+    let args = with_ram_cap(cfg, args);
 
     let dir = cfg.log_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -79,6 +81,15 @@ pub fn start(cfg: &Config, probe: &ProbeResult, lang: Lang) -> Result<Started, S
         skipped,
         unknown_extra,
     })
+}
+
+/// See `memory::with_ram_cap`: with what is free right now.
+pub fn with_ram_cap(cfg: &Config, args: Vec<String>) -> Vec<String> {
+    let Some(pack) = memory::read_pack(Path::new(cfg.model.trim())) else { return args };
+    match crate::controller::machine(&crate::recommend::detect(), crate::controller::ram_gib()) {
+        Some(m) => memory::with_ram_cap(args, &pack, &m),
+        None => args,
+    }
 }
 
 /// Folders that count as "Basalt's" when deciding which processes may be closed.

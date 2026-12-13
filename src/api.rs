@@ -156,14 +156,7 @@ pub fn chat_speed(cfg: &Config, model: &str, prompt: &str, max_tokens: u32) -> R
         .set("Content-Type", "application/json")
         .send_string(&body.to_string())
         .map_err(|e| match e {
-            ureq::Error::Status(code, r) => format!(
-                "HTTP {code}: {}",
-                r.into_string()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(200)
-                    .collect::<String>()
-            ),
+            ureq::Error::Status(code, r) => format!("HTTP {code}: {}", error_text(&r.into_string().unwrap_or_default())),
             e => e.to_string(),
         })?;
     let wall = t0.elapsed().as_secs_f64();
@@ -182,6 +175,18 @@ pub fn chat_speed(cfg: &Config, model: &str, prompt: &str, max_tokens: u32) -> R
     } else {
         Err("response without tokens".into())
     }
+}
+
+/// What an error of the API says, without its JSON.
+fn error_text(body: &str) -> String {
+    let v: Value = serde_json::from_str(body).unwrap_or_default();
+    let message = lookup(&v, "error.message").and_then(Value::as_str).unwrap_or(body);
+    message.chars().take(200).collect()
+}
+
+/// Did Basalt stop a request because there was hardly any RAM left?
+pub fn is_low_ram(error: &str) -> bool {
+    error.contains("RAM low") || error.contains("RAM critical")
 }
 
 /// Value at a dotted path ("machine.gpu.used_mib"). Numeric indexes are allowed ("gpus.0.name").
@@ -277,6 +282,14 @@ mod tests {
             _ => include_str!("../tests/fixtures/status-changed.json"),
         };
         serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn errors_without_their_json() {
+        let body = r#"{"error": {"type": "server_error", "message": "RAM low (1997 MiB free < 2048 MiB guard): request stopped"}}"#;
+        assert_eq!(error_text(body), "RAM low (1997 MiB free < 2048 MiB guard): request stopped");
+        assert!(is_low_ram(&error_text(body)) && !is_low_ram(&error_text("<html>")));
+        assert_eq!(error_text("<html>"), "<html>");
     }
 
     #[test]

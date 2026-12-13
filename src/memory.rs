@@ -50,7 +50,48 @@ const KV_BYTES: &[(&str, &str, f64)] = &[
     // from a real start (fp8) and the contexts its documentation says that fit
     ("gemma-4-26b", "fp8", 5120.0),
     ("gemma-4-26b", "fp16", 9216.0),
+    // only from the contexts its documentation says that fit (docs/models/gemma4.md), with the sizes of `GEMMA`
+    ("gemma-4-12b", "fp8", 8192.0),
+    ("gemma-4-12b", "fp16", 21000.0),
+    ("gemma-4-31b", "fp8", 37000.0),
+    ("gemma-4-31b", "fp16", 72000.0),
 ];
+
+/// What the engine of Gemma 4 does in another way: the token embedding stays in RAM, the whole conversation has its room
+/// in the VRAM from the start, and the experts take all the RAM down to the reserve. What Basalt needs afterwards comes
+/// out of the reserve, and below it for 10 s Basalt stops every request (measured on 0.7.3: it happened with 8 GB free
+/// and with 16): `ram_cap` keeps that room.
+struct Gemma {
+    prefix: &'static str,
+    /// Token embedding, in GiB.
+    embedding: f64,
+    /// VRAM beside the weights, the experts and the conversation: buffers to read the prompt, CUDA, graphs.
+    beside: f64,
+}
+
+const GEMMA: &[Gemma] = &[
+    // from real starts on a card of 8 GB
+    Gemma { prefix: "gemma-4-26b", embedding: 1.38, beside: 2.6 },
+    // from its documentation
+    Gemma { prefix: "gemma-4-12b", embedding: 1.88, beside: 1.6 },
+    Gemma { prefix: "gemma-4-31b", embedding: 2.63, beside: 1.6 },
+];
+const GEMMA_VRAM_RESERVE_MIB: f64 = 1024.0;
+/// RAM of the server and the engine, without the embedding.
+const GEMMA_RAM_BASE: f64 = 0.5;
+/// RAM they take once the experts are placed: until the model is ready and with the first requests (more if part of the
+/// experts are read from the SSD), and the checkpoints with `CHECKPOINTS_MIB`.
+const GEMMA_RAM_LATER: f64 = 0.8;
+const GEMMA_RAM_LATER_SSD: f64 = 2.8;
+/// RAM left for other programs to grow without Basalt stopping.
+const RAM_SPARE: f64 = 1.5;
+/// Checkpoints when the RAM is short, instead of the 4096 by default.
+pub const CHECKPOINTS_MIB: u32 = 512;
+
+fn gemma(p: &Pack) -> Option<&'static Gemma> {
+    let name = p.name.to_lowercase();
+    GEMMA.iter().find(|g| name.starts_with(g.prefix))
+}
 
 /// Size of each KV format relative to int8.
 fn kv_factor(format: &str) -> Option<f64> {
@@ -200,6 +241,8 @@ pub struct Usage {
     pub kv_needless: bool,
     /// GiB missing to load the model at all.
     pub missing: Option<f64>,
+    /// GiB of experts in RAM from which Basalt would be left without the RAM it needs later: `with_ram_cap` asks for it.
+    pub ram_cap: Option<u32>,
     /// Reported by Basalt, not estimated.
     pub measured: bool,
     /// Corrected with a real start.
@@ -267,12 +310,17 @@ pub fn estimate(p: &Pack, args: &[String], m: &Machine, learned: Option<&Learned
 
     // VRAM: the fixed part first; the experts and the conversation share the rest
     let after = l.vram_after.unwrap_or(VRAM_AFTER);
-    let reserve = number(args, "--vram-reserve-mib").unwrap_or(VRAM_RESERVE_MIB).max(VRAM_RESERVE_FLOOR_MIB) / 1024.0;
+    let gemma = gemma(p);
+    let usual_reserve = if gemma.is_some() { GEMMA_VRAM_RESERVE_MIB } else { VRAM_RESERVE_MIB };
+    let reserve = number(args, "--vram-reserve-mib").unwrap_or(usual_reserve).max(VRAM_RESERVE_FLOOR_MIB) / 1024.0;
     let vision_gpu = match arg_value(args, "--vision") {
         Some(v) if v.parse::<u32>().is_ok() => p.vision,
         _ => 0.0,
     };
-    let fixed = p.weights + drafter_size(p, args, l) + vision_gpu + l.vram_overhead.unwrap_or(VRAM_OVERHEAD) + after;
+    let fixed = match gemma {
+        Some(g) => p.weights - g.embedding + g.beside,
+        None => p.weights + drafter_size(p, args, l) + vision_gpu + l.vram_overhead.unwrap_or(VRAM_OVERHEAD) + after,
+    };
     let room = m.vram_free - fixed - reserve;
     if room < 0.0 {
         u.missing = Some(-room);
@@ -293,7 +341,7 @@ pub fn estimate(p: &Pack, args: &[String], m: &Machine, learned: Option<&Learned
     }
     u.kv_needless = resident.is_some() && per_token > 0.0 && per_token * context <= kv_max;
     let kv = kv_want.min(kv_max);
-    u.experts_vram_empty = p.experts.min(room);
+    u.experts_vram_empty = p.experts.min(if gemma.is_some() { room - kv } else { room });
     u.vram = Split {
         total: m.vram_total,
         others: (m.vram_total - m.vram_free).max(0.0),
@@ -304,11 +352,17 @@ pub fn estimate(p: &Pack, args: &[String], m: &Machine, learned: Option<&Learned
 
     // RAM: what the load finds free, less the floors, holds the experts the GPU does not; the rest stay on the SSD
     let table = if arg_value(args, "--ple-io") == Some("ram") { p.table } else { 0.0 };
-    let base = l.ram_base.unwrap_or(RAM_BASE) + vision_in_ram(p, args) + table;
+    let engine = gemma.map_or(l.ram_base.unwrap_or(RAM_BASE), |g| GEMMA_RAM_BASE + g.embedding);
+    let base = engine + vision_in_ram(p, args) + table;
     let streamed = resident.map_or(0.0, |_| per_token * context);
     let found = m.ram_free - base - streamed;
     let outside = p.experts - u.experts_vram_empty;
-    let margin = number(args, "--ram-reserve-mib").unwrap_or(RAM_RESERVE_MIB) / 1024.0 + RAM_MARGIN;
+    let ram_reserve = number(args, "--ram-reserve-mib").unwrap_or(RAM_RESERVE_MIB) / 1024.0;
+    if gemma.is_some() && arg_value(args, "--resident-budget-gib").is_none() {
+        let after = |later: f64| found - ram_reserve - RAM_SPARE - later;
+        u.ram_cap = (outside > 0.0 && outside > after(GEMMA_RAM_LATER)).then(|| after(GEMMA_RAM_LATER_SSD).floor().max(1.0) as u32);
+    }
+    let margin = ram_reserve + if gemma.is_some() { 0.1 } else { RAM_MARGIN };
     let short = outside - (found - margin);
     let mut ssd = if outside <= 0.0 || short <= 0.0 {
         0.0
@@ -318,8 +372,8 @@ pub fn estimate(p: &Pack, args: &[String], m: &Machine, learned: Option<&Learned
         short + RAM_FILE_CACHE_MAX
     };
     let before_top_up = ssd;
-    ssd = (ssd - RAM_TOP_UP).max(0.0);
-    if let Some(budget) = number(args, "--resident-budget-gib") {
+    ssd = (ssd - if gemma.is_some() { 0.0 } else { RAM_TOP_UP }).max(0.0);
+    if let Some(budget) = number(args, "--resident-budget-gib").or(u.ram_cap.map(f64::from)) {
         ssd = ssd.max(outside - budget);
     }
     let ssd = ssd.clamp(0.0, outside.max(0.0));
@@ -463,6 +517,21 @@ impl Measured {
     }
 }
 
+/// The command line with a limit for the experts in RAM, if this model needs one here and the user set none. It depends on
+/// the RAM free at that moment, so it is added to each start and not to the settings.
+pub fn with_ram_cap(mut args: Vec<String>, pack: &Pack, m: &Machine) -> Vec<String> {
+    if several_gpus(&args) {
+        return args;
+    }
+    if let Some(cap) = estimate(pack, &args, m, None).ram_cap {
+        args.extend(["--resident-budget-gib".into(), cap.to_string()]);
+        if arg_value(&args, "--checkpoint-pool-mib").is_none() {
+            args.extend(["--checkpoint-pool-mib".into(), CHECKPOINTS_MIB.to_string()]);
+        }
+    }
+    args
+}
+
 /// What to show: what Basalt reported if it is running, or the estimate for these arguments. None if the model or the
 /// GPU cannot be read, or with several cards.
 pub fn current(cfg: &Config, args: &[String], snap: &crate::controller::Snapshot) -> Option<Usage> {
@@ -540,6 +609,60 @@ pub mod tests {
             near(u.experts_vram_empty + u.ram.experts + u.experts_ssd, u.experts_total, 0.01);
             assert!(u.context_fits.is_none() && u.missing.is_none());
         }
+    }
+
+    fn gemma26() -> Pack {
+        Pack { name: "Gemma-4-26B-A4B-it-NVFP4-F8.basalt".into(), weights: 4.05, experts: 11.96, vision: 1.11, ..Default::default() }
+    }
+
+    /// Real starts of Gemma with a limit set by hand (0: none), on a card of 8 GB and on one of 16 GB with 16 GB of RAM
+    /// (its free VRAM is not in the logs: the one that fits them).
+    #[test]
+    fn matches_real_starts_of_gemma() {
+        let big = |ram_free: f64| Machine { vram_total: 15.92, vram_free: 14.4, ram_total: 15.9, ram_free };
+        for (args, m, vram, in_ram, ssd) in [
+            ("--max-context 65536 --kv fp8 --resident-budget-gib 99", machine(16.2), 1.5, 10.5, 0.0),
+            ("--max-context 65536 --kv fp8 --resident-budget-gib 7", machine(16.2), 1.5, 7.0, 3.6),
+            ("--max-context 65536 --kv fp8 --resident-budget-gib 99", machine(12.0), 1.5, 2.9, 7.6),
+            ("--max-context 262144 --kv fp8 --resident-budget-gib 99", big(10.5), 6.8, 5.2, 0.0),
+            ("--max-context 262144 --kv fp8 --resident-budget-gib 99", big(9.5), 6.6, 3.1, 2.3),
+        ] {
+            let u = estimate(&gemma26(), &split_args(&format!("{args} --vision dynamic")), &m, None);
+            near(u.experts_vram_empty, vram, 0.8);
+            near(u.ram.experts, in_ram, 0.8);
+            near(u.experts_ssd, ssd, 1.3);
+            assert!(u.context_fits.is_none() && u.missing.is_none());
+        }
+        // "not enough device memory for the expert tier"
+        let u = estimate(&gemma26(), &split_args("--max-context 262144 --kv fp8 --vision dynamic"), &machine(8.1), None);
+        assert!(u.context_fits.is_some_and(|n| n >= 131_072));
+    }
+
+    #[test]
+    fn gemma_leaves_ram_for_later() {
+        let args = || split_args("--max-context 65536 --kv fp8 --vision dynamic");
+        let line = |ram: f64, extra: &str| {
+            let mut a = args();
+            a.extend(split_args(extra));
+            with_ram_cap(a, &gemma26(), &machine(ram)).join(" ")
+        };
+        assert!(line(16.2, "").ends_with("--resident-budget-gib 6 --checkpoint-pool-mib 512"), "{}", line(16.2, ""));
+        assert!(line(9.0, "").contains("--resident-budget-gib 1 "));
+        assert!(!line(20.0, "").contains("--resident-budget-gib"), "there is enough for everything");
+        // what the user set stays
+        assert!(line(16.2, "--resident-budget-gib 9").ends_with("--resident-budget-gib 9"));
+        assert!(line(16.2, "--checkpoint-pool-mib 2048").ends_with("--checkpoint-pool-mib 2048 --resident-budget-gib 6"));
+        // Basalt already leaves that room with Qwen4
+        assert_eq!(with_ram_cap(args(), &qwen4(), &machine(12.0)), args());
+        // the estimate counts with it
+        let u = estimate(&gemma26(), &args(), &machine(16.2), None);
+        assert!(u.ram.experts <= 6.0 && u.experts_ssd > 2.0);
+        // one that fits whole in the card
+        let small = Pack { name: "Gemma-4-12B-it-F8.basalt".into(), weights: 13.4, ..Default::default() };
+        let card = Machine { vram_total: 15.92, vram_free: 15.6, ram_total: 15.9, ram_free: 8.0 };
+        let u = estimate(&small, &split_args("--max-context 262144 --kv fp8"), &card, None);
+        near(u.context_fits.unwrap() as f64 / 192_500.0, 1.0, 0.05);
+        assert_eq!((u.ram_cap, u.missing), (None, None));
     }
 
     /// With 512K, Basalt said that 266240 (int8) and 401408 (nvfp4) tokens fit.

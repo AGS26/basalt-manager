@@ -174,7 +174,9 @@ pub(super) fn fit_reason(lang: Lang, u: &Usage) -> String {
 
 pub(super) fn step_label(lang: Lang, a: &Active) -> String {
     match a.step {
-        Step::Checking(_) => format!("{} {:.0} %", t(lang, "models_checking"), a.fraction() * 100.0),
+        Step::Checking(..) => format!("{} {:.0} %", t(lang, "models_checking"), a.fraction() * 100.0),
+        Step::Connecting(0) => t(lang, "connecting").to_string(),
+        Step::Connecting(done) => format!("{}  ·  {}", amount_label(lang, done, a.size), t(lang, "connecting")),
         Step::Downloading(done) => {
             let mut parts = vec![amount_label(lang, done, a.size)];
             if a.speed > 0.0 {
@@ -414,7 +416,7 @@ impl BasaltApp {
             let bar = egui::Rect::from_min_max(egui::pos2(text_x, r.bottom() - 4.0), egui::pos2(r.right() - SIZE_RIGHT, r.bottom() - 2.0));
             p.rect_filled(bar, 1.0, RAISED);
             let done = egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * a.fraction().clamp(0.0, 1.0), bar.height()));
-            p.rect_filled(done, 1.0, if matches!(a.step, Step::Checking(_)) { FG3 } else { ACCENT });
+            p.rect_filled(done, 1.0, if matches!(a.step, Step::Checking(..)) { FG3 } else { ACCENT });
         }
 
         // type, fit and size
@@ -655,7 +657,11 @@ mod tests {
         let mut a = Active { file: String::new(), size: 10_000_000_000, step: Step::Downloading(2_500_000_000), speed: 5e7 };
         assert_eq!(step_label(Lang::En, &a), "2.5 of 10.0 GB  ·  25 %  ·  50 MB/s  ·  3 min");
         assert_eq!(amount_label(Lang::Es, 13_250_000_000, 26_500_000_000), "13,2 de 26,5 GB  ·  50 %");
-        a.step = Step::Checking(5_000_000_000);
+        a.step = Step::Connecting(2_500_000_000);
+        assert_eq!(step_label(Lang::En, &a), "2.5 of 10.0 GB  ·  25 %  ·  Connecting…");
+        // what there was is checked from 0 to 100 %
+        a.step = Step::Checking(2_000_000_000, 4_000_000_000);
+        assert!((a.have() - 0.4).abs() < 1e-6);
         assert!(step_label(Lang::En, &a).ends_with("50 %") && step_label(Lang::En, &a).starts_with("Checking"));
     }
 

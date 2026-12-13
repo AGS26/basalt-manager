@@ -118,7 +118,8 @@ fn passed_over(state: &State, dir: &std::path::Path) -> String {
 /// What is being done, in a few words.
 pub(super) fn stage_label(lang: Lang, a: &Active) -> String {
     let download = |name: &str, step: &Step| match step {
-        Step::Checking(_) => t(lang, "models_checking").to_string(),
+        Step::Checking(..) => t(lang, "models_checking").to_string(),
+        Step::Connecting(_) => t(lang, "connecting").to_string(),
         Step::Downloading(done) => {
             let of = t(lang, "models_of").replace("{a}", &format!("{:.0}", *done as f64 / 1e6)).replace("{b}", &size_label(lang, a.size));
             let mut parts = vec![format!("{} {name}", t(lang, "upd_downloading")), of];

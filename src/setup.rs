@@ -2,12 +2,13 @@
 //! settings it starts with. The window (ui/setup.rs) puts it together with versions.rs and catalog.rs, which do the work.
 
 use crate::catalog::{self, Fit, Local, Model};
-use crate::config::Config;
+use crate::config::{Config, SetupCfg};
 use crate::controller::Snapshot;
 use crate::memory::{self, Pack, Usage};
 use crate::platform;
 use crate::recommend;
-use std::path::Path;
+use crate::versions;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -270,6 +271,87 @@ pub fn is_new(cfg: &Config, file: &str) -> bool {
     crate::config::file_name(&cfg.model) != file && !cfg.models.contains_key(file)
 }
 
+// ------------------------------------------------------------------------------------------------ cancelling
+
+/// Notes what an installation of `file` is about to bring to `home`. `before`: the notes of one that was left half done.
+pub fn begin(cfg: &Config, home: &Path, file: &str, local: Local) -> SetupCfg {
+    let there = at(cfg, home);
+    let folder = home.to_string_lossy().to_string();
+    let before = Some(&cfg.setup).filter(|s| s.folder == folder && !s.model.is_empty());
+    let mut s = SetupCfg { folder, model: file.into(), ..before.cloned().unwrap_or_default() };
+    s.new_basalt |= cfg.basalt_dir.trim().is_empty() && cfg.executable.trim().is_empty() && !versions::any(&there);
+    if matches!(local, Local::Missing | Local::Partial(_)) && !s.new_models.iter().any(|m| m == file) {
+        s.new_models.push(file.into());
+    }
+    s
+}
+
+/// The files of the models it downloaded: what is left of an unfinished one or, if there is nothing unfinished, the whole.
+fn model_files(dir: &Path, names: &[String]) -> Vec<PathBuf> {
+    let all: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    let name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    names
+        .iter()
+        .flat_map(|m| {
+            let parts: Vec<PathBuf> = all.iter().filter(|p| name(p).starts_with(&format!("{m}.")) && name(p).ends_with(".part")).cloned().collect();
+            if parts.is_empty() { all.iter().filter(|p| name(p) == *m).cloned().collect() } else { parts }
+        })
+        .collect()
+}
+
+/// Bytes that cancelling would free.
+pub fn downloaded(cfg: &Config) -> u64 {
+    let there = at(cfg, Path::new(&cfg.setup.folder));
+    let models = model_files(&there.models_dir(), &cfg.setup.new_models);
+    let models: u64 = models.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+    models + if cfg.setup.new_basalt { versions::size_of_all(&there) } else { 0 }
+}
+
+/// Deletes what the installation brought, and only that. Returns the configuration without it.
+pub fn undo(cfg: &Config) -> Result<Config, String> {
+    let home = PathBuf::from(&cfg.setup.folder);
+    let there = at(cfg, &home);
+    let (models, logs) = (there.models_dir(), there.log_dir());
+    for f in model_files(&models, &cfg.setup.new_models) {
+        std::fs::remove_file(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+    }
+    let mut c = cfg.clone();
+    if !c.model.trim().is_empty() && !Path::new(c.model.trim()).is_file() && c.setup.new_models.contains(&crate::config::file_name(&c.model)) {
+        let file = crate::config::file_name(&c.model);
+        c.use_model("");
+        c.models.remove(&file); // if it comes back, it is new
+    }
+    if cfg.setup.new_basalt {
+        // nothing of this folder is in use any more
+        let inside = |p: &str| !p.trim().is_empty() && Path::new(p.trim()).starts_with(&home);
+        for p in [&mut c.basalt_dir, &mut c.executable, &mut c.python, &mut c.log_dir, &mut c.models_dir] {
+            if inside(p) {
+                p.clear();
+            }
+        }
+        c.env_path_prepend.retain(|p| !inside(p));
+        c.options.iter_mut().filter(|o| inside(&o.value)).for_each(|o| o.value.clear());
+        versions::delete_all(&at(&c, &home)).map_err(|f| match f {
+            versions::Failure::Delete(e) | versions::Failure::Belongings(e) | versions::Failure::Other(e) => e,
+            f => format!("{f:?}"),
+        })?;
+        if logs.starts_with(&home) {
+            for e in std::fs::read_dir(&logs).into_iter().flatten().flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("basalt-") && name.ends_with(".log") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        // only if they are empty
+        for d in [&logs, &models, &home] {
+            let _ = std::fs::remove_dir(d);
+        }
+    }
+    c.setup = SetupCfg::default();
+    Ok(c)
+}
+
 /// The port of the configuration or, if something else has it, the next free one.
 pub fn free_port(cfg: &Config) -> u16 {
     let first = cfg.port();
@@ -281,7 +363,6 @@ mod tests {
     use super::*;
     use crate::memory::tests::{machine, qwen4};
     use crate::memory::Machine;
-    use std::path::PathBuf;
 
     fn pc() -> Computer {
         Computer {
@@ -371,6 +452,50 @@ mod tests {
         let c = settings_for(&cfg, Path::new("Gemma-4-26B-A4B-it-NVFP4-F8.basalt"), None, &snap(machine(19.0)));
         assert_eq!((value(&c, "kv"), value(&c, "profile_save")), ("fp8".into(), String::new()));
         assert!(is_new(&cfg, "a.basalt") && !is_new(&c, "Gemma-4-26B-A4B-it-NVFP4-F8.basalt"));
+    }
+
+    /// Cancelling takes away what the installation brought and nothing else of the folder.
+    #[test]
+    fn cancelling_leaves_the_folder_as_it_was() {
+        let home = std::env::temp_dir().join(format!("magma-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let write = |p: &str| {
+            let p = home.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "12345").unwrap();
+        };
+        write("models/Other.basalt");
+        write("notes.txt");
+        let cfg = Config { setup: begin(&Config::default(), &home, "New.basalt", Local::Missing), ..Config::default() };
+        assert!(cfg.setup.new_basalt && cfg.setup.new_models == ["New.basalt"]);
+        // half way: Basalt is there, the model is not complete
+        let exe = if cfg!(windows) { "basalt.exe" } else { "basalt" };
+        write(&format!("basalt-v0.7.3-windows-x64/bin/{exe}"));
+        write("env/cuda/a.dll");
+        write("models/New.basalt.abababab.part");
+        write("logs/basalt-1.log");
+        let dir = home.join("basalt-v0.7.3-windows-x64").to_string_lossy().to_string();
+        let mut half = Config { basalt_dir: dir, python: home.join("env/p.exe").to_string_lossy().to_string(), ..cfg.clone() };
+        half.log_dir = home.join("logs").to_string_lossy().to_string();
+        // going on with it, or with another model, does not forget what was its own
+        let again = begin(&half, &home, "Other.basalt", Local::Ready);
+        assert!(again.new_basalt && again.new_models == ["New.basalt"] && again.model == "Other.basalt");
+        assert_eq!(downloaded(&half), 15);
+        let after = undo(&half).unwrap();
+        assert!(after.basalt_dir.is_empty() && after.python.is_empty() && after.log_dir.is_empty() && after.setup == SetupCfg::default());
+        let mut left: Vec<String> = std::fs::read_dir(&home).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        assert_eq!(left, ["models", "notes.txt"]);
+        assert!(home.join("models/Other.basalt").is_file() && !home.join("models/New.basalt.abababab.part").exists());
+
+        // where there was a Basalt, only the model goes
+        write(&format!("basalt-v0.7.3-windows-x64/bin/{exe}"));
+        write("models/New.basalt");
+        let cfg = Config { setup: begin(&Config::default(), &home, "New.basalt", Local::Partial(5)), ..Config::default() };
+        assert!(!cfg.setup.new_basalt);
+        undo(&cfg).unwrap();
+        assert!(home.join("basalt-v0.7.3-windows-x64").is_dir() && !home.join("models/New.basalt").exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// What was in use stays as it is until the new one works.

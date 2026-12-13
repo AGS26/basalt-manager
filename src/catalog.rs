@@ -192,8 +192,17 @@ pub struct Active {
 }
 
 impl Active {
+    /// How far what it is doing now is: what was already here is checked from 0 to 100 %.
     pub fn fraction(&self) -> f32 {
-        let (Step::Checking(n) | Step::Downloading(n)) = self.step;
+        match self.step {
+            Step::Checking(n, all) => n as f32 / all.max(1) as f32,
+            _ => self.have(),
+        }
+    }
+
+    /// Part of the model that is already here.
+    pub fn have(&self) -> f32 {
+        let (Step::Checking(_, n) | Step::Connecting(n) | Step::Downloading(n)) = self.step;
         n as f32 / self.size.max(1) as f32
     }
 
@@ -268,7 +277,7 @@ impl Catalog {
 
     /// Downloads a model to `dir`, in the background; what was already downloaded of it is kept.
     pub fn download(&self, model: &Model, dir: &Path) {
-        let active = Active { file: model.file.clone(), size: model.size, step: Step::Downloading(0), speed: 0.0 };
+        let active = Active { file: model.file.clone(), size: model.size, step: Step::Connecting(0), speed: 0.0 };
         match self.state.lock() {
             Ok(mut s) if s.active.is_none() => (s.active, s.failed) = (Some(active), None),
             _ => return, // one at a time
@@ -405,7 +414,7 @@ impl Meter {
                     // smoothed: it goes up and down a lot
                     self.speed = if self.speed == 0.0 { current } else { self.speed * 0.8 + current * 0.2 };
                 }
-                (Step::Checking(_), Step::Checking(_)) if seconds < 0.1 => return None,
+                (Step::Checking(..), Step::Checking(..)) if seconds < 0.1 => return None,
                 _ => self.speed = 0.0,
             }
         }
@@ -535,7 +544,7 @@ pub mod tests {
     fn speed_and_time_left() {
         let (mut m, t) = (Meter::default(), Instant::now());
         let at = |ms: u64| t + Duration::from_millis(ms);
-        assert_eq!(m.tick(Step::Checking(5), at(0)), Some(0.0));
+        assert_eq!(m.tick(Step::Checking(5, 10), at(0)), Some(0.0));
         assert_eq!(m.tick(Step::Downloading(1_000_000), at(10)), Some(0.0));
         assert_eq!(m.tick(Step::Downloading(1_500_000), at(200)), None);
         let speed = m.tick(Step::Downloading(11_000_000), at(1010)).unwrap();

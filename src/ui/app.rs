@@ -1459,7 +1459,7 @@ impl eframe::App for BasaltApp {
             }
         }
 
-        if self.setup_run.as_ref().is_some_and(|r| r.going()) {
+        if self.setup_run.as_ref().is_some_and(|r| r.busy()) {
             self.advance_setup(ctx, &snap);
         } else {
             self.select_downloaded(&snap);

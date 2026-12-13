@@ -45,6 +45,8 @@ pub(super) struct SetupView {
     chosen: Option<String>,
     all: bool,
     list: Option<List>,
+    /// Asking whether to cancel: bytes it would free.
+    asking: Option<u64>,
 }
 
 /// The models that fit, calculated once in a while and not on every frame.
@@ -72,6 +74,9 @@ enum Status {
     Failed(String),
 }
 
+/// What deleting the installation ended with.
+type Undone = Arc<Mutex<Option<Result<Config, String>>>>;
+
 /// The installation under way. It does not need its window.
 pub(super) struct Run {
     home: PathBuf,
@@ -86,11 +91,19 @@ pub(super) struct Run {
     fresh: bool,
     /// `Snapshot::starts` before starting Basalt.
     starts: u32,
+    /// Cancelled: everything stops first, and then what it downloaded is deleted.
+    undoing: bool,
+    undone: Option<Undone>,
 }
 
 impl Run {
     pub(super) fn going(&self) -> bool {
-        self.status == Status::Going && self.step != Step::Done
+        self.status == Status::Going && self.step != Step::Done && !self.undoing
+    }
+
+    /// Going on, or being undone.
+    pub(super) fn busy(&self) -> bool {
+        self.going() || self.undoing
     }
 
     fn next(&mut self, step: Step) {
@@ -108,7 +121,11 @@ enum Action {
     Refresh,
     Go,
     Again,
-    Cancel,
+    Pause,
+    /// Cancel and delete: asks first.
+    Ask,
+    Keep,
+    Undo,
     Web,
     Test,
 }
@@ -171,6 +188,25 @@ fn buttons(ui: &mut egui::Ui, left: Option<&str>, right: Option<(&str, bool)>, w
     (a, b)
 }
 
+/// Two or three buttons without a main one: the ones of `left` together, and `right` at the other end.
+fn plain_buttons(ui: &mut egui::Ui, left: &[&str], right: (&str, bool, bool), width: f32) -> Option<usize> {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+    let mut clicked = None;
+    let mut button = |n: usize, x: f32, w: f32, s: &str, primary: bool, enabled: bool| {
+        let place = egui::Rect::from_min_size(egui::pos2(x, r.top()), Vec2::new(w, 28.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("setup-plain", n)).max_rect(place));
+        if row_button(&mut child, s, primary, enabled).clicked() && enabled {
+            clicked = Some(n);
+        }
+    };
+    for (i, s) in left.iter().enumerate() {
+        button(i, r.left() + i as f32 * (width + 10.0), width, s, false, true);
+    }
+    let (s, primary, enabled) = right;
+    button(left.len(), r.right() - width, width, s, primary, enabled);
+    clicked
+}
+
 /// Bytes still to download of a model.
 fn model_left(c: &Candidate) -> u64 {
     match c.local {
@@ -209,6 +245,7 @@ impl BasaltApp {
             chosen: None,
             all: false,
             list: None,
+            asking: None,
         };
         self.look_around(&view);
         self.setup_view = Some(view);
@@ -233,7 +270,7 @@ impl BasaltApp {
 
     fn new_run(&self, home: PathBuf, file: String, status: Status) -> Run {
         let fresh = setup::is_new(&self.cfg, &file);
-        Run { home, file, step: Step::Basalt, status, launched: false, asked: false, fresh, starts: 0 }
+        Run { home, file, step: Step::Basalt, status, launched: false, asked: false, fresh, starts: 0, undoing: false, undone: None }
     }
 
     pub(super) fn setup_window(&mut self, ctx: &egui::Context, snap: &Snapshot) {
@@ -254,6 +291,7 @@ impl BasaltApp {
         let Some(mut view) = self.setup_view.take() else { return };
         let has = |a: &str| std::env::args().any(|x| x == a);
         view.all = has("--all");
+        view.asking = has("--ask").then_some(19_000_000_000);
         if has("model") {
             view.page = Page::Model;
         } else if has("install") {
@@ -281,7 +319,7 @@ impl BasaltApp {
         let action = match view.page {
             Page::Computer => self.setup_computer(ui, view, found.as_ref(), snap),
             Page::Model => self.setup_model(ui, view, found.as_ref(), snap),
-            Page::Install => self.setup_install(ui, snap),
+            Page::Install => self.setup_install(ui, view.asking, snap),
         };
         let closes = action.is_some_and(|a| self.setup_action(a, view, snap));
         closed || closes
@@ -587,11 +625,12 @@ impl BasaltApp {
         names.into_iter().enumerate().map(line).collect()
     }
 
-    fn setup_install(&self, ui: &mut egui::Ui, snap: &Snapshot) -> Option<Action> {
+    fn setup_install(&self, ui: &mut egui::Ui, asking: Option<u64>, snap: &Snapshot) -> Option<Action> {
         let lang = self.lang;
         let run = self.setup_run.as_ref()?;
         let done = run.step == Step::Done;
         let (about, col) = match &run.status {
+            _ if run.undoing => ("setup_undoing", FG2),
             _ if done => ("setup_done", GOOD),
             Status::Going => ("setup_going", FG3),
             Status::Stopped => ("setup_stopped", FG2),
@@ -640,12 +679,34 @@ impl BasaltApp {
             let (test, web) = buttons(ui, Some(t(lang, "setup_test")), Some((t(lang, "open_web"), true)), 190.0);
             return if test { Some(Action::Test) } else { web.then_some(Action::Web) };
         }
+        const W: f32 = 150.0;
+        if run.undoing {
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+            return None;
+        }
+        if let Some(freed) = asking {
+            let key = if self.cfg.setup.new_basalt { "setup_undo_all" } else { "setup_undo_model" };
+            text(ui, t(lang, key).replace("{}", &size_label(lang, freed)), 12.5, ERROR);
+            ui.add_space(6.0);
+            // the one that deletes is not where the one that asked was: a double click does nothing
+            return match plain_buttons(ui, &[t(lang, "models_keep")], (t(lang, "setup_undo_yes"), true, true), W) {
+                Some(0) => Some(Action::Keep),
+                other => other.map(|_| Action::Undo),
+            };
+        }
+        let cancel = t(lang, "setup_undo");
         if run.going() {
-            return buttons(ui, Some(t(lang, "cancel")), None, 0.0).0.then_some(Action::Cancel);
+            return match plain_buttons(ui, &[cancel], (t(lang, "models_pause"), false, true), W) {
+                Some(0) => Some(Action::Ask),
+                other => other.map(|_| Action::Pause),
+            };
         }
         let again = t(lang, if run.status == Status::Stopped { "setup_resume" } else { "models_retry" });
-        let (back, again) = buttons(ui, Some(t(lang, "setup_back")), Some((again, !snap.phase.active())), 150.0);
-        if back { Some(Action::Page(Page::Computer)) } else { again.then_some(Action::Again) }
+        match plain_buttons(ui, &[cancel, t(lang, "setup_back")], (again, true, !snap.phase.active()), W) {
+            Some(0) => Some(Action::Ask),
+            Some(1) => Some(Action::Page(Page::Computer)),
+            other => other.map(|_| Action::Again),
+        }
     }
 
     /// Returns whether the window closes.
@@ -686,7 +747,9 @@ impl BasaltApp {
             Action::Go => {
                 let file = view.chosen.clone().unwrap_or_default();
                 // so that it can go on another day
-                self.cfg.setup = config::SetupCfg { folder: view.home.to_string_lossy().to_string(), model: file.clone() };
+                let list = view.list.as_ref().map(|l| l.models.as_slice()).unwrap_or_default();
+                let local = list.iter().find(|c| c.model.file == file).map_or(Local::Missing, |c| c.local);
+                self.cfg.setup = setup::begin(&self.cfg, &view.home, &file, local);
                 self.save();
                 self.setup_run = Some(self.new_run(view.home.clone(), file, Status::Going));
                 view.page = Page::Install;
@@ -695,13 +758,16 @@ impl BasaltApp {
                 let again = self.setup_run.as_ref().map(|r| self.new_run(r.home.clone(), r.file.clone(), Status::Going));
                 self.setup_run = again;
             }
-            Action::Cancel => {
-                let Some(run) = &mut self.setup_run else { return false };
-                match run.step {
-                    Step::Basalt if run.launched => self.versions.cancel(),
-                    Step::Model if run.launched => self.catalog.cancel(),
-                    Step::Start => self.ctrl.send(Cmd::Stop),
-                    _ => run.status = Status::Stopped, // it was only waiting
+            Action::Pause => self.pause_setup(),
+            Action::Ask => view.asking = Some(setup::downloaded(&self.cfg)),
+            Action::Keep => view.asking = None,
+            Action::Undo => {
+                view.asking = None;
+                if self.setup_run.as_ref().is_some_and(Run::going) {
+                    self.pause_setup();
+                }
+                if let Some(run) = &mut self.setup_run {
+                    (run.undoing, run.status) = (true, Status::Stopped);
                 }
             }
             Action::Web => {
@@ -720,8 +786,67 @@ impl BasaltApp {
         false
     }
 
+    fn pause_setup(&mut self) {
+        let Some(run) = &mut self.setup_run else { return };
+        match run.step {
+            Step::Basalt if run.launched => self.versions.cancel(),
+            Step::Model if run.launched => self.catalog.cancel(),
+            Step::Start => self.ctrl.send(Cmd::Stop),
+            _ => run.status = Status::Stopped, // it was only waiting
+        }
+    }
+
+    /// The installation was cancelled: once nothing of it is running, deletes what it downloaded, in the background.
+    fn undo_setup(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        let Some(run) = &mut self.setup_run else { return };
+        let Some(undone) = &run.undone else {
+            if self.versions.active().is_some() || self.catalog.active().is_some() {
+                return; // each of them tells when it ends
+            }
+            if snap.phase.active() || (run.step == Step::Start && snap.starts == run.starts) {
+                return; // Basalt is stopping, or was about to start
+            }
+            let (result, cfg, ctx) = (Undone::default(), self.cfg.clone(), ctx.clone());
+            run.undone = Some(result.clone());
+            std::thread::spawn(move || {
+                let end = setup::undo(&cfg);
+                if let Ok(mut r) = result.lock() {
+                    *r = Some(end);
+                }
+                ctx.request_repaint();
+            });
+            return;
+        };
+        let Some(end) = undone.lock().ok().and_then(|mut r| r.take()) else { return };
+        match end {
+            Ok(c) => {
+                // (the windows can have saved something of their own meanwhile)
+                let ui = self.cfg.ui.clone();
+                self.cfg = Config { ui, ..c };
+                let _ = self.versions.take_done();
+                (self.setup_run, self.edit, self.installed, self.results) = (None, None, None, None);
+                self.save();
+                self.ctrl.send(Cmd::Probe);
+                self.catalog.refresh();
+                if let Some(mut view) = self.setup_view.take() {
+                    (view.page, view.list, view.chosen) = (Page::Computer, None, None);
+                    self.look_around(&view);
+                    self.setup_view = Some(view);
+                }
+            }
+            Err(e) => {
+                (run.undoing, run.undone) = (false, None);
+                run.status = Status::Failed(format!("{}: {e}", t(self.lang, "models_delete_failed")));
+            }
+        }
+        ctx.request_repaint();
+    }
+
     /// Goes on with the installation, if there is one: each step begins when the one before has ended.
     pub(super) fn advance_setup(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        if !self.setup_snapshot && self.setup_run.as_ref().is_some_and(|r| r.undoing) {
+            return self.undo_setup(ctx, snap);
+        }
         if self.setup_snapshot || self.setup_run.as_ref().is_none_or(|r| !r.going()) {
             return;
         }
@@ -865,7 +990,7 @@ impl BasaltApp {
         match snap.phase {
             Phase::Running | Phase::Idle => {
                 run.next(Step::Done);
-                self.cfg.setup.model.clear();
+                self.cfg.setup = config::SetupCfg { folder: std::mem::take(&mut self.cfg.setup.folder), ..Default::default() };
                 self.save();
                 Ok(())
             }
@@ -882,7 +1007,7 @@ impl BasaltApp {
             // most of it is the model
             let f = match run.step {
                 Step::Basalt => 0.1 * self.versions.active().map_or(0.0, |a| a.fraction()),
-                Step::Model => 0.1 + 0.8 * self.catalog.active().map_or(0.0, |a| a.fraction()),
+                Step::Model => 0.1 + 0.8 * self.catalog.active().map_or(0.0, |a| a.have()),
                 _ => 0.9,
             };
             let text = format!("{}: {:.0} %", self.t("ver_installing"), f * 100.0);

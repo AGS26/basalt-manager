@@ -66,6 +66,10 @@ pub struct SetupCfg {
     pub folder: String,
     /// Model file of an installation that did not finish, to go on with it.
     pub model: String,
+    /// What that installation began to download, the only thing deleted if it is cancelled: model files and, if there was
+    /// no Basalt before, Basalt with its Python and CUDA.
+    pub new_models: Vec<String>,
+    pub new_basalt: bool,
 }
 
 /// What belongs to a model and not to the computer.

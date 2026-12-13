@@ -158,7 +158,12 @@ pub fn run(args: &[String]) -> i32 {
                     |f| format!("{} listed", f.len())
                 )
             ));
-            let (args, skipped, unknown) = cfg.build_args(p.flags.as_ref());
+            let (mut args, skipped, unknown) = cfg.build_args(p.flags.as_ref());
+            // (with Basalt running, the memory free now says nothing)
+            let stopped = !api::health(&cfg).reachable;
+            if stopped {
+                args = crate::launcher::with_ram_cap(&cfg, args);
+            }
             out(&format!("command:    {}", args.join(" ")));
             if !skipped.is_empty() {
                 out(&format!("{}: {}", t(lang, "skipped"), skipped.join(", ")));
@@ -171,7 +176,7 @@ pub fn run(args: &[String]) -> i32 {
                 ));
             }
             // estimated memory of that command (only with Basalt stopped: the free memory has to be the real one)
-            if !api::health(&cfg).reachable {
+            if stopped {
                 let snap = crate::controller::Snapshot {
                     pack: crate::memory::read_pack(std::path::Path::new(cfg.model.trim())),
                     machine: crate::controller::machine(&crate::recommend::detect(), crate::controller::ram_gib()),

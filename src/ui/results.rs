@@ -105,7 +105,11 @@ impl BasaltApp {
             let font = if best { semibold(13.0) } else { egui::FontId::proportional(13.0) };
             p.text(egui::pos2(r.left() + 8.0, y), egui::Align2::LEFT_CENTER, name, font, if best { FG } else { FG2 });
             let Some(speed) = row.tok_s else {
-                let error = row.error.lines().next().unwrap_or("").chars().take(60).collect::<String>();
+                let error = if crate::api::is_low_ram(&row.error) {
+                    t(lang, "results_low_ram").to_string()
+                } else {
+                    row.error.lines().next().unwrap_or("").chars().take(80).collect::<String>()
+                };
                 let text = format!("{}: {error}", t(lang, "results_failed"));
                 p.text(egui::pos2(r.left() + label_w, y), egui::Align2::LEFT_CENTER, text, small.clone(), ERROR);
                 continue;
@@ -132,7 +136,8 @@ impl BasaltApp {
         if let Some(row) = winner.map(|i| &rec.results[i]) {
             ui.add_space(4.0);
             let is_fastest = row.tok_s.unwrap_or(0.0) >= top - 1e-9;
-            let why = if is_fastest { "results_fastest" } else { "results_tie" };
+            let only = rec.results.len() > 1 && rec.results.iter().filter(|r| r.tok_s.is_some()).count() == 1;
+            let why = if only { "results_only" } else if is_fastest { "results_fastest" } else { "results_tie" };
             let margin = number(self.cfg.autotest.tie_percent, 0);
             let text = format!("{}: {}. {}", t(lang, "results_best"), self.combination(row), t(lang, why).replace("{}", &margin));
             ui.add(egui::Label::new(RichText::new(text).size(13.0).color(FG)).wrap());

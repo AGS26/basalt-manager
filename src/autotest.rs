@@ -169,6 +169,7 @@ pub fn run(
                 .map(|r| r.error.clone())
                 .filter(|e| !e.is_empty())
                 .next()
+                .map(|e| if api::is_low_ram(&e) { t(lang, "results_low_ram").to_string() } else { e })
                 .unwrap_or_default()
         )
     })?;

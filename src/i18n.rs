@@ -96,9 +96,9 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
             Súbelo si el equipo se queda sin memoria con otros programas abiertos; más expertos pasarán al SSD.",
         ("ram_reserve", false) => "MiB of RAM Basalt leaves free for the rest of the system.\n\
             Raise it if the computer runs out of memory with other programs open; more experts will move to the SSD.",
-        ("resident_budget", true) => "Máximo de GiB de expertos en RAM. Vacío: los que quepan.\n\
+        ("resident_budget", true) => "Máximo de GiB de expertos en RAM. En auto, los que quepan; con Gemma 4 y poca RAM, los que dejan margen para responder.\n\
             Sirve para limitar lo que ocupa Basalt; los que no entren se leen del SSD, más lento.",
-        ("resident_budget", false) => "Most GiB of experts kept in RAM. Empty: as many as fit.\n\
+        ("resident_budget", false) => "Most GiB of experts kept in RAM. On auto, as many as fit; with Gemma 4 and little RAM, the ones that leave room to answer.\n\
             Use it to cap what Basalt takes; the ones left out are read from the SSD, which is slower.",
         ("checkpoint_pool", true) => "MiB de RAM para los puntos de control de las conversaciones, que evitan releer un texto ya leído.\n\
             En Windows esta memoria cuenta para el límite de memoria comprometida: 1024 ayuda si Basalt falla por falta de memoria.",
@@ -361,6 +361,8 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Tokens per second writing code and prose: the longer the bar, the faster. Load time: seconds until the model is ready."
         ),
         "results_failed" => s!("falló", "failed"),
+        "results_low_ram" => s!("no quedaba RAM libre; cierra otros programas y repite el test", "there was no free RAM left; close other programs and run the test again"),
+        "results_only" => s!("Es la única que terminó.", "It is the only one that finished."),
         "results_best" => s!("Recomendada", "Recommended"),
         "results_fastest" => s!("Es la más rápida.", "It is the fastest."),
         "results_tie" => s!(
@@ -543,6 +545,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "models_total" => s!("{b} parámetros", "{b} parameters"),
         "models_one" => s!("Se descarga uno cada vez", "One download at a time"),
         "models_checking" => s!("Comprobando lo descargado…", "Checking what was downloaded…"),
+        "connecting" => s!("Conectando…", "Connecting…"),
         "models_of" => s!("{a} de {b}", "{a} of {b}"),
         "models_paused" => s!("en pausa", "paused"),
         "models_different" => s!("En la carpeta hay otra versión de este fichero; se sustituirá", "The folder has another version of this file; it will be replaced"),
@@ -610,7 +613,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             • Modelo: de Hugging Face. Se propone el que mejor va en este equipo; luego puedes descargar más.\n\
             • Ajustes: los que pondría el botón Auto para ese modelo.\n\
             \n\
-            Puedes cancelar o cerrar cuando quieras: al volver sigue donde se quedó.",
+            Puedes pausarla o cerrar cuando quieras: al volver sigue donde se quedó. Cancelar borra lo que haya descargado.",
             "Gets Basalt running from scratch, without an administrator and without installing anything in Windows: everything goes to the folder you choose.\n\
             \n\
             • Basalt: the latest version, from its GitHub page.\n\
@@ -618,7 +621,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             • Model: from Hugging Face. The one that suits this computer best is proposed; you can download more later.\n\
             • Settings: the ones the Auto button would choose for that model.\n\
             \n\
-            You can cancel or close it at any time: when you come back it goes on where it was."
+            You can pause or close it at any time: when you come back it goes on where it was. Cancelling deletes what it downloaded."
         ),
         "setup_1" => s!("Paso 1 de 3: qué tiene este equipo y dónde se instala", "Step 1 of 3: what this computer has and where it is installed"),
         "setup_2" => s!("Paso 2 de 3: con qué modelo empezar", "Step 2 of 3: which model to start with"),
@@ -651,6 +654,17 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "setup_next" => s!("Siguiente", "Next"),
         "setup_back" => s!("Atrás", "Back"),
         "setup_resume" => s!("Seguir", "Go on"),
+        "setup_undo" => s!("Cancelar…", "Cancel…"),
+        "setup_undo_yes" => s!("Cancelar y borrar", "Cancel and delete"),
+        "setup_undo_all" => s!(
+            "¿Cancelar la instalación? Se borra lo que ha descargado ({}): Basalt, Python, CUDA y el modelo. Lo demás de la carpeta se queda.",
+            "Cancel the installation? What it downloaded ({}) is deleted: Basalt, Python, CUDA and the model. Everything else in the folder stays."
+        ),
+        "setup_undo_model" => s!(
+            "¿Cancelar la instalación? Se borra lo que ha descargado del modelo ({}). El Basalt que ya tenías se queda.",
+            "Cancel the installation? What it downloaded of the model ({}) is deleted. The Basalt you already had stays."
+        ),
+        "setup_undoing" => s!("Cancelando y borrando lo descargado…", "Cancelling and deleting what was downloaded…"),
         "setup_best" => s!("recomendado", "recommended"),
         "setup_have_it" => s!("ya descargado", "already downloaded"),
         "setup_half" => s!("a medias", "half downloaded"),
