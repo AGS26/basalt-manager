@@ -144,14 +144,14 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
             The next request loads it again, which can take half a minute or more. Useful if you leave Basalt open and use the computer for other things.",
         ("close_action", true) => "Qué hace la X de la ventana mientras Basalt está en marcha. Con Basalt parado, siempre cierra la app.\n\
             \n\
-            • Minimizar a la bandeja: la app sigue junto al reloj; clic en su icono para volver. Basalt sigue en marcha.\n\
-            • Salir y detener Basalt: libera el modelo, guarda el perfil de expertos, para Basalt y cierra la app.\n\
-            • Salir sin detener Basalt: cierra la app y deja Basalt sirviendo, para liberar la memoria de la app. Para pararlo, vuelve a abrirla.",
+            • A la bandeja: la app sigue junto al reloj; clic en su icono para volver. Basalt sigue en marcha.\n\
+            • Pararlo y salir: libera el modelo, guarda el perfil de expertos, para Basalt y cierra la app.\n\
+            • Salir sin pararlo: cierra la app y deja Basalt sirviendo, para liberar la memoria de la app. Para pararlo, vuelve a abrirla.",
         ("close_action", false) => "What the window's X does while Basalt runs. With Basalt stopped, it always closes the app.\n\
             \n\
-            • Minimize to the tray: the app stays by the clock; click its icon to come back. Basalt keeps running.\n\
-            • Quit and stop Basalt: unloads the model, saves the expert profile, stops Basalt and quits the app.\n\
-            • Quit, leave Basalt on: quits the app and leaves Basalt serving, to free the app's memory. To stop it, open the app again.",
+            • To the tray: the app stays by the clock; click its icon to come back. Basalt keeps running.\n\
+            • Stop it and quit: unloads the model, saves the expert profile, stops Basalt and quits the app.\n\
+            • Quit, leave it on: quits the app and leaves Basalt serving, to free the app's memory. To stop it, open the app again.",
         ("gpu", true) => "Tarjetas que se usan, con los números de nvidia-smi: 0, 0,1 o all. La primera es la principal. Con dos o más hay que elegir también el modo.",
         ("gpu", false) => "Cards to use, as nvidia-smi numbers them: 0, 0,1 or all. The first is the main one. With two or more you must also choose the mode.",
         ("gpu_mode", true) => "Qué hacen juntas dos o más tarjetas.\n\
@@ -202,9 +202,9 @@ pub fn standard_label(key: &str) -> Option<(&'static str, &'static str)> {
 /// Standard (Spanish, English) label of a choice value that has words in it.
 pub fn standard_choice_label(key: &str, value: &str) -> Option<(&'static str, &'static str)> {
     match value {
-        "tray" => Some(("Minimizar a la bandeja", "Minimize to the tray")),
-        "stop" => Some(("Salir y detener Basalt", "Quit and stop Basalt")),
-        "leave" => Some(("Salir sin detener Basalt", "Quit, leave Basalt on")),
+        "tray" => Some(("A la bandeja", "To the tray")),
+        "stop" => Some(("Pararlo y salir", "Stop it and quit")),
+        "leave" => Some(("Salir sin pararlo", "Quit, leave it on")),
         "" if key == "idle_unload" => Some(("Nunca", "Never")),
         "300" => Some(("5 minutos", "5 minutes")),
         "900" => Some(("15 minutos", "15 minutes")),
@@ -316,10 +316,10 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Basalt keeps running. Magma stays in the system tray, by the clock: click to come back, right-click to stop it and quit."
         ),
         // pre-start check and messages
-        "pf_no_dir" => s!("No hay carpeta de Basalt configurada (Ajustes → Instalación)", "No Basalt folder set (Settings → Installation)"),
+        "pf_no_dir" => s!("No hay carpeta de Basalt configurada (Ajustes → Instalación y versiones)", "No Basalt folder set (Settings → Installation and versions)"),
         "pf_dir_missing" => s!("No existe la carpeta de Basalt", "Basalt folder not found"),
         "pf_no_exe" => s!("No encuentro bin/basalt dentro de la carpeta de Basalt", "bin/basalt not found in the Basalt folder"),
-        "pf_exe_fails" => s!("El ejecutable de Basalt no responde a --version (¿faltan DLL de CUDA en el PATH?)", "Basalt does not answer --version (CUDA DLLs missing from PATH?)"),
+        "pf_exe_fails" => s!("El ejecutable de Basalt no responde a --version. Si le faltan Python o CUDA, se instalan desde «Versiones…»", "Basalt does not answer --version. If Python or CUDA are missing, \"Versions…\" installs them"),
         "pf_no_python" => s!("No existe el Python de Basalt", "Basalt's Python not found"),
         "pf_no_model" => s!("No hay modelo configurado", "No model set"),
         "pf_model_missing" => s!("No existe el modelo", "Model file not found"),
@@ -377,30 +377,32 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "auto_hint_hw" => s!("Recomendación estimada por hardware", "Recommendation estimated from hardware"),
         "auto_hint_test" => s!("Recomendación medida por el test", "Recommendation measured by the test"),
         "auto_hint_none" => s!("Aún no hay recomendación", "No recommendation yet"),
-        "menu_limit" => s!("Límite de", "Limit of"),
+        "menu_limit" => s!("Límite de {}", "{} limit"),
         // settings view
         "settings_open" => s!("Ajustes", "Settings"),
         "settings_back" => s!("Volver", "Back"),
-        "tab_advanced" => s!("Avanzado", "Advanced"),
-        "tab_install" => s!("Instalación", "Installation"),
-        "tab_about" => s!("Acerca de", "About"),
+        "tab_basalt" => "Basalt",
+        "tab_app" => s!("Aplicación", "Application"),
+        "tab_install" => s!("Instalación y versiones", "Installation and versions"),
         "limit_note" => s!(
-            "Máximo que ofrece el deslizador. Auto: lo que admite el modelo elegido y cabe en la VRAM con los demás ajustes.",
-            "Highest value the slider offers. Auto: what the selected model admits and fits in the VRAM with the other settings."
+            "Máximo que ofrece el deslizador. Auto: lo que admite el modelo y cabe en la VRAM.",
+            "Highest value the slider offers. Auto: what the model admits and fits in the VRAM."
         ),
-        "sec_data" => s!("Datos del servidor", "Server data"),
+        "sec_window" => s!("En la ventana principal", "In the main window"),
+        "sec_start" => s!("Al iniciar", "At startup"),
         "sec_state" => s!("Estado", "Status"),
         "sec_language" => s!("Idioma", "Language"),
         "lang_auto" => s!("Automático (sistema)", "Automatic (system)"),
-        "sec_files" => s!("Ficheros", "Files"),
+        "sec_config" => s!("Fichero de configuración", "Settings file"),
+        "open" => s!("Abrir", "Open"),
         "install_locked" => s!("Para Basalt para cambiar la instalación.", "Stop Basalt to change the installation."),
         "about_app" => s!(
-            "© 2026 Alejandro Gil Segura, licencia MIT.",
-            "© 2026 Alejandro Gil Segura, MIT license."
+            "© 2026 Alejandro Gil Segura, licencia MIT. No oficial ni afiliada a Basalt.",
+            "© 2026 Alejandro Gil Segura, MIT license. Unofficial, not affiliated with Basalt."
         ),
         "about_basalt" => s!(
-            "Magma es una herramienta no oficial para gestionar el servidor Basalt y no está afiliada al proyecto.\nBasalt, su nombre e icono: © 2026 Jesús Gulfo, licencia MIT.",
-            "Magma is an unofficial tool to manage the Basalt server, not affiliated with the project.\nBasalt, its name and icon: © 2026 Jesús Gulfo, MIT license."
+            "Basalt, su nombre y su icono: © 2026 Jesús Gulfo, licencia MIT.",
+            "Basalt, its name and its icon: © 2026 Jesús Gulfo, MIT license."
         ),
         // groups of options and extra arguments
         "group_memory" => s!("Memoria y expertos", "Memory and experts"),
@@ -414,6 +416,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         ),
         "by_default" => s!("por defecto", "default"),
         "extra_args" => s!("Argumentos extra", "Extra arguments"),
+        "extra_args_hint" => s!("Cualquier otra opción de Basalt, como se escribe en la consola", "Any other option of Basalt, as written in the console"),
         "extra_args_note" => s!(
             "Cualquier otra opción de Basalt, tal como se escribe en la consola. Comillas para las rutas con espacios. Se aplican al próximo inicio.",
             "Any other Basalt option, as typed in the console. Use quotes for paths with spaces. Applied on next start."
@@ -707,7 +710,9 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         // updates of the app
         "sec_updates" => s!("Actualizaciones", "Updates"),
         "upd_check" => s!("Buscar actualizaciones", "Check for updates"),
-        "upd_at_start" => s!("Buscar actualizaciones de Magma y Basalt al iniciar", "Check for updates of Magma and Basalt at startup"),
+        "upd_at_start" => s!("Buscar actualizaciones de Magma y Basalt", "Check for updates of Magma and Basalt"),
+        "upd_to_date" => s!("Al día", "Up to date"),
+        "upd_new" => s!("Nueva:", "New:"),
         "upd_latest" => s!("Tienes la última versión.", "You have the latest version."),
         "upd_check_failed" => s!("No se pudo comprobar", "Could not check"),
         "upd_available" => s!("Nueva versión:", "New version:"),

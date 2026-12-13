@@ -1,5 +1,5 @@
 //! The window: header, status, main button, /v1/status data, launch settings, footer with Auto/Test and the
-//! gear that switches to the settings view (Advanced, Installation and About tabs).
+//! gear that switches to the settings view (settings.rs).
 
 #[path = "models.rs"]
 mod models;
@@ -28,9 +28,9 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq)]
 enum SettingsTab {
-    Advanced,
+    Basalt,
+    App,
     Install,
-    About,
 }
 
 /// A window of its own beside the main one: no frame, as tall as what it shows.
@@ -120,7 +120,7 @@ pub struct BasaltApp {
     icon: Option<egui::TextureHandle>,
     basalt_icon: Option<egui::TextureHandle>,
     edit: Option<settings::EditPaths>,
-    /// Extra arguments being typed (Settings → Advanced).
+    /// Extra arguments being typed (Settings → Basalt).
     extra_edit: Option<String>,
     /// Height the launch settings need, for the column beside them.
     settings_h: f32,
@@ -133,11 +133,8 @@ pub struct BasaltApp {
     /// Settings view with two columns: where the column drawn first puts its titles, and its end, for the other one to
     /// line up with it. Empty with a single column.
     marks: Vec<f32>,
-    /// Height of the language block (Settings → Installation).
-    language_h: f32,
-    /// Height of the card of the settings, and the one the paths of the installation take without spreading them out.
+    /// Height of the card of the settings.
     tab_h: f32,
-    paths_h: f32,
     last_learned: u32,
     /// Model files in the models folder, and when they were looked for.
     installed: Option<(Instant, Vec<PathBuf>)>,
@@ -287,25 +284,23 @@ impl BasaltApp {
             button_h: BUTTON_H.1,
             memory_h: 0.0,
             marks: vec![],
-            language_h: 0.0,
             tab_h: 0.0,
-            paths_h: 0.0,
             last_learned: 0,
             installed: None,
             downloading: None,
             switching: None,
             limit_for: String::new(),
             show_notice: false,
-            // `--settings [advanced|install|about]`: open straight into the settings view
+            // `--settings [basalt|app|install]`: open straight into the settings view (up to 0.6: advanced, install, about)
             view_settings: std::env::args().any(|a| a == "--settings"),
             tab: match std::env::args()
                 .skip_while(|a| a != "--settings")
                 .nth(1)
                 .as_deref()
             {
-                Some("install") => SettingsTab::Install,
-                Some("about") => SettingsTab::About,
-                _ => SettingsTab::Advanced,
+                Some("install" | "about") => SettingsTab::Install,
+                Some("app") => SettingsTab::App,
+                _ => SettingsTab::Basalt,
             },
             quitting: false,
             quit_stops: None,
@@ -2178,7 +2173,7 @@ impl BasaltApp {
                         let r = ui.add(egui::Label::new(text).truncate().selectable(false).sense(Sense::click()));
                         if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(self.t("exposed_hint")).clicked() {
                             self.view_settings = true;
-                            self.tab = SettingsTab::Advanced;
+                            self.tab = SettingsTab::Basalt;
                         }
                     } else if snap.phase.active() {
                         ui.label(RichText::new(self.t("next_start")).size(11.5).color(FG3));

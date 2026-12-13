@@ -212,12 +212,17 @@ impl BasaltApp {
         said.or_else(|| crate::probe::parse_version(&config::file_name(&self.cfg.basalt_dir)))
     }
 
+    /// The version of Basalt worth announcing, and whether it is already installed.
+    pub(super) fn basalt_news(&self, snap: &Snapshot) -> Option<(Version, bool)> {
+        news(&self.versions.state(), self.basalt_version(snap)?, &self.cfg.ui.passed_over)
+    }
+
     /// The line of the main window about versions, if there is something to say.
     pub(super) fn version_notice(&self, snap: &Snapshot) -> Option<String> {
         if let Some(a) = self.versions.active() {
             return Some(format!("{} {}: {:.0} %", self.t("ver_installing"), label(a.version), a.fraction() * 100.0));
         }
-        let (version, here) = news(&self.versions.state(), self.basalt_version(snap)?, &self.cfg.ui.passed_over)?;
+        let (version, here) = self.basalt_news(snap)?;
         Some(self.t(if here { "ver_waiting" } else { "ver_available" }).replace("{}", &label(version)))
     }
 
