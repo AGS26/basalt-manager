@@ -1,6 +1,6 @@
 [package]
 name = "magma"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Unofficial lightweight manager for the Basalt local inference server: start/stop, status and launch settings."
 license = "GPL-3.0-only"
