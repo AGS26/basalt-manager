@@ -218,3 +218,12 @@ pub fn show_other_instance() -> bool {
 pub fn in_tray() -> bool {
     false
 }
+
+/// Not done yet.
+pub fn has_shortcut(_: super::Shortcut) -> bool {
+    false
+}
+
+pub fn set_shortcut(_: super::Shortcut, _: bool) -> Result<(), String> {
+    Err("not supported".into())
+}

@@ -372,6 +372,10 @@ pub struct UiPrefs {
     pub chat_instructions: String,
     /// Colours for people who do not tell some of them apart.
     pub color_blind: bool,
+    /// The main window without the launch settings, tall and narrow. Off in the files from before it existed.
+    pub simple: bool,
+    /// Name of the first branch when git is started from the chat. Empty: the one git has set.
+    pub git_branch: String,
 }
 
 impl Default for UiPrefs {
@@ -394,6 +398,8 @@ impl Default for UiPrefs {
             chat_size: 14.0,
             chat_instructions: String::new(),
             color_blind: false,
+            simple: false,
+            git_branch: String::new(),
         }
     }
 }

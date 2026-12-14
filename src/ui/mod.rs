@@ -37,7 +37,7 @@ pub fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
 
 /// Scripts the usual fonts do not have: (first and last characters, fonts of Windows that do, the first one found is used).
 /// Those of the last ones go before the fonts of egui, that also have some, less clear. They are large, so each one is loaded when a text needs it.
-const SCRIPTS: [(&[(char, char)], &[&str]); 4] = [
+const SCRIPTS: [(&[(char, char)], &[&str]); 6] = [
     // Chinese and Japanese
     (&[('\u{2e80}', '\u{312f}'), ('\u{31a0}', '\u{9fff}'), ('\u{f900}', '\u{faff}'), ('\u{ff00}', '\u{ffef}')], &["msyh.ttc", "YuGothR.ttc", "msgothic.ttc"]),
     // Korean
@@ -46,7 +46,75 @@ const SCRIPTS: [(&[(char, char)], &[&str]); 4] = [
     (&[('\u{2100}', '\u{214f}'), ('\u{2190}', '\u{2bff}'), ('\u{1d400}', '\u{1d7ff}')], &["seguisym.ttf"]),
     // emojis (in one colour: egui does not draw the others)
     (&[('\u{2600}', '\u{27bf}'), ('\u{1f000}', '\u{1faff}')], &["seguiemj.ttf"]),
+    // Thai and Lao
+    (&[('\u{0e00}', '\u{0eff}')], &["LeelawUI.ttf", "tahoma.ttf"]),
+    // Amharic and the other languages of Ethiopia
+    (&[('\u{1200}', '\u{139f}'), ('\u{2d80}', '\u{2ddf}'), ('\u{ab00}', '\u{ab2f}')], &["ebrima.ttf"]),
 ];
+/// Position of Thai in `SCRIPTS`.
+const THAI: usize = 4;
+
+/// A family with the tone marks of Thai and Lao higher than usual (see `raise_marks`). It always exists.
+fn high_marks() -> FontFamily {
+    FontFamily::Name("high-marks".into())
+}
+
+/// A tone mark goes over the vowel that its letter has above, and beside the long stem that some letters have. egui draws each
+/// character where its font puts it, which is the place for a plain letter: behind the vowel or the stem the mark could not be
+/// seen, and without it it is another word. Here those marks go to the family where they are higher, or a bit to the left.
+pub(crate) fn raise_marks(mut job: egui::text::LayoutJob) -> egui::text::LayoutJob {
+    /// How far to the left, for the size of the letters.
+    const ASIDE: f32 = 0.13;
+    if job.text.is_ascii() || !job.text.contains(|c| ('\u{0e00}'..='\u{0eff}').contains(&c)) {
+        return job;
+    }
+    // (Lao has each character 0x80 after the one of Thai)
+    let as_thai = |c: char| if ('\u{0e80}'..='\u{0eff}').contains(&c) { char::from_u32(c as u32 - 0x80).unwrap_or(c) } else { c };
+    let chars: Vec<(usize, char)> = job.text.char_indices().map(|(at, c)| (at, as_thai(c))).collect();
+    let is_tone = |c: char| ('\u{0e48}'..='\u{0e4c}').contains(&c);
+    let is_vowel_above = |c: char| matches!(c, '\u{0e31}' | '\u{0e34}'..='\u{0e37}' | '\u{0e3b}' | '\u{0e47}' | '\u{0e4d}');
+    // where each piece of text that is drawn in another way begins: (higher, to the left)
+    let mut pieces: Vec<(usize, (bool, bool))> = vec![];
+    let mut stem = false;
+    for (i, (at, c)) in chars.iter().enumerate() {
+        let above = is_tone(*c) || is_vowel_above(*c);
+        let before = i.checked_sub(1).map_or(' ', |b| chars[b].1);
+        // (with a vowel below or without it)
+        if !above && !('\u{0e38}'..='\u{0e3a}').contains(c) {
+            stem = matches!(c, 'ป' | 'ฝ' | 'ฟ');
+        }
+        let aside = above && stem;
+        // (the "am" vowel is written after the mark, and begins with a circle over the letter)
+        let high = is_tone(*c) && (is_vowel_above(before) || chars.get(i + 1).is_some_and(|n| n.1 == '\u{0e33}'));
+        if pieces.last().is_none_or(|p| p.1 != (high, aside)) {
+            pieces.push((*at, (high, aside)));
+        }
+    }
+    let mut sections = vec![];
+    let mut was_aside = false;
+    for s in std::mem::take(&mut job.sections) {
+        if s.byte_range.is_empty() {
+            sections.push(s);
+            continue;
+        }
+        let first = pieces.partition_point(|p| p.0 <= s.byte_range.start).saturating_sub(1);
+        for (i, (at, (high, aside))) in pieces.iter().enumerate().skip(first).take_while(|p| p.1 .0 < s.byte_range.end) {
+            let from = (*at).max(s.byte_range.start);
+            let to = pieces.get(i + 1).map_or(s.byte_range.end, |n| n.0.min(s.byte_range.end));
+            let mut format = s.format.clone();
+            if *high {
+                format.font_id.family = high_marks();
+            }
+            // (what comes after goes back to its place)
+            let shift = (was_aside as i32 - *aside as i32) as f32 * ASIDE * format.font_id.size;
+            let leading_space = if from == s.byte_range.start { s.leading_space } else { 0.0 } + shift;
+            sections.push(egui::text::LayoutSection { leading_space, byte_range: from..to, format });
+            was_aside = *aside;
+        }
+    }
+    job.sections = sections;
+    job
+}
 
 /// Bit `i`: the text needs `SCRIPTS[i]`.
 fn scripts(text: &str) -> u8 {
@@ -118,6 +186,15 @@ fn load_fonts(ctx: &egui::Context, scripts: u8) {
             list.insert(at, name.into());
         }
     }
+    // the same fonts of the rest of the text, so that the lines are equal, with that one a bit up
+    let mut high = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    if let Some((name, thai)) = SCRIPTS[THAI].1.iter().find_map(|n| Some((n.to_string(), fonts.font_data.get(*n)?.clone()))) {
+        let up = format!("{name}-high");
+        let font = FontData { tweak: egui::FontTweak { y_offset_factor: -0.2, ..Default::default() }, ..(*thai).clone() };
+        fonts.font_data.insert(up.clone(), Arc::new(font));
+        high.iter_mut().filter(|n| **n == name).for_each(|n| *n = up.clone());
+    }
+    fonts.families.insert(high_marks(), high);
     let mut semi: Vec<String> = vec![];
     if fonts.font_data.contains_key("ui-semibold") {
         semi.push("ui-semibold".into());
@@ -194,6 +271,15 @@ pub(crate) fn apply_theme(ctx: &egui::Context, translucent: bool) {
     });
 }
 
+/// Sizes of the main window: without the launch settings, and with them.
+const SIMPLE: [f32; 2] = [400.0, 640.0];
+pub(crate) const DETAILED: [f32; 2] = [1000.0, 600.0];
+
+/// Without the memory there is less to show.
+pub(crate) fn simple_size(memory: bool) -> [f32; 2] {
+    if memory { SIMPLE } else { [SIMPLE[0], 438.0] }
+}
+
 pub fn run(snapshot: Option<std::path::PathBuf>) {
     let icon = decode_png(ICON_256).map(|(rgba, w, h)| egui::IconData {
         rgba,
@@ -208,7 +294,12 @@ pub fn run(snapshot: Option<std::path::PathBuf>) {
             let (w, h) = s.split_once('x')?;
             Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
         })
-        .unwrap_or([1000.0, 580.0]);
+        .unwrap_or_else(|| {
+            // (the settings always need the wide one)
+            let settings = std::env::args().any(|a| a == "--settings");
+            let cfg = crate::config::load(&crate::config::config_path()).ok().filter(|c| c.ui.simple && !settings);
+            cfg.map_or(DETAILED, |c| simple_size(c.ui.show_memory))
+        });
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(crate::platform::WINDOW_TITLE)
         .with_inner_size(size)
@@ -249,5 +340,48 @@ mod tests {
         assert_eq!(scripts("안녕"), 2);
         assert_eq!(scripts("x ∈ ℝ → 日"), 5);
         assert_eq!(scripts("😀"), 8);
+        assert_eq!((scripts("ฟ้า"), scripts("ລາວ"), scripts("ሰማይ")), (16, 16, 32));
+    }
+
+    #[test]
+    fn tone_marks_over_a_vowel() {
+        use egui::text::{LayoutJob, TextFormat};
+        let raised = |text: &str| -> Vec<String> {
+            let mut job = LayoutJob::default();
+            job.append("a", 3.0, TextFormat::default());
+            job.append(text, 5.0, TextFormat::default());
+            let job = raise_marks(job);
+            // all of the text is still there, once and in order
+            let mut end = 0;
+            for s in &job.sections {
+                assert_eq!(s.byte_range.start, end);
+                end = s.byte_range.end;
+            }
+            assert_eq!((end, job.sections[0].leading_space, job.sections[1].leading_space), (job.text.len(), 3.0, 5.0));
+            job.sections.iter().filter(|s| s.format.font_id.family == high_marks()).map(|s| job.text[s.byte_range.clone()].into()).collect()
+        };
+        assert_eq!(raised("ที่นี่"), ["\u{e48}", "\u{e48}"]);
+        assert_eq!(raised("น้ำ"), ["\u{e49}"], "the circle of the vowel is under it");
+        assert!(raised("ไม่ ผู้ ป่า ก็").is_empty(), "alone over the letter, or with the vowel below");
+        // beside the stem, and the next letter in its place
+        let aside = |text: &str| -> Vec<(String, f32)> {
+            let job = raise_marks(LayoutJob::simple_singleline(text.into(), FontId::proportional(100.0), egui::Color32::WHITE));
+            job.sections.iter().filter(|s| s.leading_space != 0.0).map(|s| (job.text[s.byte_range.clone()].into(), s.leading_space)).collect()
+        };
+        assert_eq!(aside("ป่า"), [("\u{e48}".to_string(), -13.0), ("า".into(), 13.0)]);
+        assert_eq!(aside("ปี่ก"), [("\u{e35}".to_string(), -13.0), ("ก".into(), 13.0)], "the vowel and the mark over it go together");
+        assert_eq!(aside("ปุ๋ย"), [("\u{e4b}".to_string(), -13.0), ("ย".into(), 13.0)], "with another vowel below");
+        assert!(aside("ก่า").is_empty() && aside("ปก่า").is_empty());
+        assert_eq!(raised("ທີ່"), ["\u{ec8}"], "Lao too");
+        assert!(raised("hola ñ").is_empty() && raised("日本").is_empty());
+        // drawn, the family is always there and the line is as tall as the others
+        let ctx = egui::Context::default();
+        fonts_for(&ctx, "ที่");
+        load_fonts(&ctx, 1 << THAI);
+        let mut heights = vec![];
+        let _ = ctx.run(Default::default(), |ctx| {
+            heights = ["ทา", "ที่"].map(|t| ctx.fonts(|f| f.layout_job(raise_marks(LayoutJob::simple_singleline(t.into(), FontId::proportional(14.0), egui::Color32::WHITE)))).size().y).to_vec();
+        });
+        assert_eq!(heights[0], heights[1]);
     }
 }

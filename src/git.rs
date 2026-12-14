@@ -5,6 +5,7 @@
 use crate::folder::shown;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Once, OnceLock};
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum Kind {
@@ -107,10 +108,25 @@ fn parse(text: &str) -> State {
     state
 }
 
-/// A branch called as the user has set, or "main".
-pub fn init(dir: &Path) -> Result<(), String> {
-    let set = git(dir, &["config", "init.defaultBranch"]).is_ok_and(|b| !b.trim().is_empty());
-    git(dir, if set { &["init"] } else { &["init", "-b", "main"] }).map(|_| ())
+/// How git calls the first branch in this computer, or "main" if nobody has said it.
+fn usual_in(dir: &Path) -> String {
+    git(dir, &["config", "init.defaultBranch"]).map(|b| b.trim().to_string()).ok().filter(|b| !b.is_empty()).unwrap_or("main".into())
+}
+
+/// The same, asked only once and without waiting for it: None until it is known.
+pub fn usual_branch() -> Option<&'static str> {
+    static BRANCH: OnceLock<String> = OnceLock::new();
+    static ASKED: Once = Once::new();
+    ASKED.call_once(|| {
+        let _ = std::thread::Builder::new().name("git-branch".into()).spawn(|| BRANCH.set(usual_in(&dirs::home_dir().unwrap_or_default())));
+    });
+    BRANCH.get().map(String::as_str)
+}
+
+/// `branch`: name of the first one; empty, the usual one.
+pub fn init(dir: &Path, branch: &str) -> Result<(), String> {
+    let branch = if branch.trim().is_empty() { usual_in(dir) } else { branch.trim().to_string() };
+    git(dir, &["init", "-b", &branch]).map(|_| ())
 }
 
 /// All that has changed in the folder, also what is new.
@@ -166,7 +182,11 @@ mod tests {
             return;
         }
         assert_eq!(look(&dir).kind, Kind::None);
-        init(&dir).unwrap();
+        init(&dir, "trunk").unwrap();
+        assert_eq!(look(&dir).branch, "trunk");
+        std::fs::remove_dir_all(dir.join(".git")).unwrap();
+        init(&dir, "").unwrap();
+        assert_eq!(look(&dir).branch, usual_in(&dir));
         for (key, value) in [("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] {
             git(&dir, &["config", key, value]).unwrap();
         }

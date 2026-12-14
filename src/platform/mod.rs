@@ -18,6 +18,20 @@ pub struct ProcInfo {
     pub ppid: u32,
 }
 
+/// Where a shortcut to this program can be.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shortcut {
+    Desktop,
+    /// The list of programs of the start menu: the search of Windows finds it too.
+    StartMenu,
+    /// Opened when the user signs in, without showing the window.
+    SignIn,
+}
+
+/// Argument of a start that only leaves the icon of the tray.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const TO_TRAY: &str = "--tray";
+
 /// Is `child` inside `dir`? (case-insensitive on Windows)
 pub fn path_in(child: &Path, dir: &Path) -> bool {
     let norm = |p: &Path| -> String {

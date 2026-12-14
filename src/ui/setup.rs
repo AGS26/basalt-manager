@@ -5,6 +5,7 @@ use super::models::{decimal, fit_reason, row_button, step_label, type_labels};
 use super::versions_window::{failure_label, size_label, stage_label};
 use super::*;
 use crate::catalog::{self, Local};
+use crate::platform::Shortcut;
 use crate::setup::{self, Candidate, Computer, Item};
 use crate::versions::{label, Env, Installed, Needs, Stage, Target};
 use std::path::Path;
@@ -24,8 +25,20 @@ const BASALT_ADA: &str = "https://github.com/KurrynDev13/Basalt-Ada";
 enum Page {
     Computer,
     Model,
+    /// How the main window will be.
+    Mode,
+    Shortcuts,
     Install,
 }
+
+/// The main window in each mode, small: dark and light. They are made by `local/herramientas/capturas_modos.py`.
+const PICTURES: [[&[u8]; 2]; 2] = [
+    [include_bytes!("../../assets/mode-simple-dark.png"), include_bytes!("../../assets/mode-simple-light.png")],
+    [include_bytes!("../../assets/mode-detailed-dark.png"), include_bytes!("../../assets/mode-detailed-light.png")],
+];
+
+/// The shortcuts that are offered, with their texts (and "_hint" for what each one is).
+const SHORTCUTS: [(Shortcut, &str); 3] = [(Shortcut::Desktop, "short_desktop"), (Shortcut::StartMenu, "short_start"), (Shortcut::SignIn, "short_sign_in")];
 
 /// What takes a moment to find out: the computer and the Basalt the folder has.
 #[derive(Clone, Default)]
@@ -47,6 +60,13 @@ pub(super) struct SetupView {
     list: Option<List>,
     /// Asking whether to cancel: bytes it would free.
     asking: Option<u64>,
+    /// The mode chosen, and the shortcuts: they are set when the installation begins.
+    simple: bool,
+    shortcuts: [bool; 3],
+    /// Bytes to download with the model chosen.
+    total: u64,
+    /// `PICTURES` ready to draw, and whether they are the light ones.
+    pictures: Option<(bool, [Option<egui::TextureHandle>; 2])>,
 }
 
 /// The models that fit, calculated once in a while and not on every frame.
@@ -126,7 +146,7 @@ enum Action {
     Ask,
     Keep,
     Undo,
-    Web,
+    Chat,
     Test,
 }
 
@@ -246,6 +266,11 @@ impl BasaltApp {
             all: false,
             list: None,
             asking: None,
+            // (the first time, what most people will want; later, what there is)
+            simple: self.cfg.ui.simple || self.cfg.basalt_dir.trim().is_empty(),
+            shortcuts: SHORTCUTS.map(|s| platform::has_shortcut(s.0) || (self.cfg.basalt_dir.trim().is_empty() && s.0 != Shortcut::SignIn)),
+            total: 0,
+            pictures: None,
         };
         self.look_around(&view);
         self.setup_view = Some(view);
@@ -294,6 +319,10 @@ impl BasaltApp {
         view.asking = has("--ask").then_some(19_000_000_000);
         if has("model") {
             view.page = Page::Model;
+        } else if has("mode") {
+            view.page = Page::Mode;
+        } else if has("shortcuts") {
+            (view.page, view.total) = (Page::Shortcuts, 31_400_000_000);
         } else if has("install") {
             view.page = Page::Install;
             if self.setup_run.is_none() {
@@ -319,6 +348,8 @@ impl BasaltApp {
         let action = match view.page {
             Page::Computer => self.setup_computer(ui, view, found.as_ref(), snap),
             Page::Model => self.setup_model(ui, view, found.as_ref(), snap),
+            Page::Mode => self.setup_mode(ui, view),
+            Page::Shortcuts => self.setup_shortcuts(ui, view, snap),
             Page::Install => self.setup_install(ui, view.asking, snap),
         };
         let closes = action.is_some_and(|a| self.setup_action(a, view, snap));
@@ -511,22 +542,122 @@ impl BasaltApp {
             text(ui, t(lang, "setup_stop_first"), 12.0, orange());
         }
         let total = chosen.map_or(0, |c| model_left(c) + needs.map_or(0, |n| n.download()));
-        let go = match total {
-            0 if chosen.is_some() => t(lang, "setup_go_local").to_string(),
-            0 => t(lang, "setup_go").to_string(),
-            n => format!("{} ({})", t(lang, "setup_go"), size_label(lang, n)),
-        };
         let can = chosen.is_some_and(|c| c.short.is_none()) && !snap.phase.active();
-        let (left, right) = buttons(ui, Some(t(lang, "setup_back")), Some((&go, can)), 250.0);
+        let (left, right) = buttons(ui, Some(t(lang, "setup_back")), Some((t(lang, "setup_next"), can)), 150.0);
         if left {
             action = Some(Action::Page(Page::Computer));
         }
         if right {
             let file = chosen.map(|c| c.model.file.clone());
-            view.chosen = file;
-            action = Some(Action::Go);
+            (view.chosen, view.total) = (file, total);
+            action = Some(Action::Page(Page::Mode));
         }
         action
+    }
+
+    // -------------------------------------------------------------------------------------------- how it will be
+
+    fn setup_mode(&self, ui: &mut egui::Ui, view: &mut SetupView) -> Option<Action> {
+        const PICTURE: f32 = 176.0;
+        const GAP: f32 = 14.0;
+        let lang = self.lang;
+        text(ui, t(lang, "setup_3"), 12.0, fg3());
+        ui.add_space(8.0);
+        let light = is_light();
+        if view.pictures.as_ref().is_none_or(|p| p.0 != light) {
+            let load = |i: usize| {
+                let (rgba, w, h) = decode_png(PICTURES[i][light as usize])?;
+                let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                Some(ui.ctx().load_texture(format!("mode-{i}-{light}"), image, egui::TextureOptions::LINEAR))
+            };
+            view.pictures = Some((light, [load(0), load(1)]));
+        }
+        let pictures = view.pictures.as_ref().map(|p| p.1.clone()).unwrap_or_default();
+        let width = (ui.available_width() - GAP) / 2.0;
+        let modes = [(true, "mode_simple", "mode_simple_about"), (false, "mode_detailed", "mode_detailed_about")];
+        // both as tall as the one with more to say
+        let about = |ui: &egui::Ui, key: &str| ui.painter().layout(t(lang, key).into(), egui::FontId::proportional(12.5), fg2(), width - 32.0);
+        let height = modes.iter().map(|m| about(ui, m.2).size().y).fold(0.0, f32::max) + PICTURE + 74.0;
+        let (all, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+        for (i, (simple, name, text)) in modes.into_iter().enumerate() {
+            let r = egui::Rect::from_min_size(all.min + Vec2::new(i as f32 * (width + GAP), 0.0), Vec2::new(width, height));
+            let resp = ui.interact(r, egui::Id::new(("setup-mode", simple)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let chosen = view.simple == simple;
+            let (fill, edge) = match (chosen, resp.hovered()) {
+                (true, _) => (panel(), orange()),
+                (_, true) => (alpha(raised(), 110), rule()),
+                _ => (panel(), rule()),
+            };
+            ui.painter().rect(r, 8.0, fill, Stroke::new(1.0f32, edge), egui::StrokeKind::Inside);
+            if let Some(p) = &pictures[i] {
+                let most = Vec2::new(width - 32.0, PICTURE);
+                let size = p.size_vec2() * (most / p.size_vec2()).min_elem();
+                let place = egui::Rect::from_center_size(egui::pos2(r.center().x, r.top() + 14.0 + PICTURE / 2.0), size);
+                ui.painter().image(p.id(), place, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            let y = r.top() + PICTURE + 36.0;
+            let dot = egui::pos2(r.left() + 23.0, y);
+            ui.painter().circle_stroke(dot, 6.5, Stroke::new(1.4f32, if chosen { orange() } else { fg3() }));
+            if chosen {
+                ui.painter().circle_filled(dot, 3.5, orange());
+            }
+            ui.painter().text(egui::pos2(r.left() + 38.0, y), egui::Align2::LEFT_CENTER, t(lang, name), semibold(15.0), fg());
+            ui.painter().galley(egui::pos2(r.left() + 16.0, y + 15.0), about(ui, text), fg2());
+            if resp.clicked() {
+                view.simple = simple;
+            }
+        }
+        ui.add_space(8.0);
+        text(ui, t(lang, "setup_mode_later"), 12.0, fg3());
+        ui.add_space(8.0);
+        match buttons(ui, Some(t(lang, "setup_back")), Some((t(lang, "setup_next"), true)), 150.0) {
+            (true, _) => Some(Action::Page(Page::Model)),
+            (_, true) => Some(Action::Page(Page::Shortcuts)),
+            _ => None,
+        }
+    }
+
+    fn setup_shortcuts(&self, ui: &mut egui::Ui, view: &mut SetupView, snap: &Snapshot) -> Option<Action> {
+        let lang = self.lang;
+        text(ui, t(lang, "setup_4"), 12.0, fg3());
+        ui.add_space(8.0);
+        card(false).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section(ui, t(lang, "sec_shortcuts"));
+            for ((_, key), on) in SHORTCUTS.iter().zip(&mut view.shortcuts) {
+                ui.checkbox(on, RichText::new(t(lang, key)).size(13.5).color(fg()));
+                ui.horizontal_top(|ui| {
+                    ui.add_space(22.0);
+                    ui.vertical(|ui| text(ui, t(lang, &format!("{key}_hint")), 12.0, fg3()));
+                });
+                ui.add_space(8.0);
+            }
+        });
+        ui.add_space(12.0);
+        if snap.phase.active() {
+            text(ui, t(lang, "setup_stop_first"), 12.0, orange());
+        }
+        let go = match view.total {
+            0 => t(lang, "setup_go_local").to_string(),
+            n => format!("{} ({})", t(lang, "setup_go"), size_label(lang, n)),
+        };
+        match buttons(ui, Some(t(lang, "setup_back")), Some((&go, !snap.phase.active())), 250.0) {
+            (true, _) => Some(Action::Page(Page::Mode)),
+            (_, true) => Some(Action::Go),
+            _ => None,
+        }
+    }
+
+    /// The mode and the shortcuts, as they were chosen.
+    fn setup_looks(&mut self, view: &SetupView) {
+        self.cfg.ui.simple = view.simple;
+        for ((place, _), on) in SHORTCUTS.iter().zip(view.shortcuts) {
+            if platform::has_shortcut(*place) != on {
+                if let Err(e) = platform::set_shortcut(*place, on) {
+                    self.save_error = Some(format!("{}: {e}", self.t("short_failed")));
+                }
+            }
+        }
     }
 
     fn setup_model_row(&self, ui: &mut egui::Ui, c: &Candidate, chosen: bool, best: bool) -> Option<Action> {
@@ -676,8 +807,8 @@ impl BasaltApp {
             return action;
         }
         if done {
-            let (test, web) = buttons(ui, Some(t(lang, "setup_test")), Some((t(lang, "open_web"), true)), 190.0);
-            return if test { Some(Action::Test) } else { web.then_some(Action::Web) };
+            let (test, chat) = buttons(ui, Some(t(lang, "setup_test")), Some((t(lang, "set_chat_start"), true)), 190.0);
+            return if test { Some(Action::Test) } else { chat.then_some(Action::Chat) };
         }
         const W: f32 = 150.0;
         if run.undoing {
@@ -749,6 +880,7 @@ impl BasaltApp {
                 // so that it can go on another day
                 let list = view.list.as_ref().map(|l| l.models.as_slice()).unwrap_or_default();
                 let local = list.iter().find(|c| c.model.file == file).map_or(Local::Missing, |c| c.local);
+                self.setup_looks(view);
                 self.cfg.setup = setup::begin(&self.cfg, &view.home, &file, local);
                 self.save();
                 self.setup_run = Some(self.new_run(view.home.clone(), file, Status::Going));
@@ -770,8 +902,8 @@ impl BasaltApp {
                     (run.undoing, run.status) = (true, Status::Stopped);
                 }
             }
-            Action::Web => {
-                platform::open(&format!("{}/", self.cfg.base_url()));
+            Action::Chat => {
+                self.open_chat(&self.ctx.clone(), snap);
                 return true;
             }
             Action::Test => {

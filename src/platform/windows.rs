@@ -594,6 +594,87 @@ pub fn dark_title_bar(hwnd: isize, dark: bool) {
     }
 }
 
+fn shortcut_file(place: super::Shortcut) -> Option<PathBuf> {
+    use super::Shortcut::*;
+    let programs = || dirs::data_dir().map(|d| d.join(r"Microsoft\Windows\Start Menu\Programs"));
+    let dir = match place {
+        Desktop => dirs::desktop_dir(),
+        StartMenu => programs(),
+        SignIn => programs().map(|d| d.join("Startup")),
+    };
+    Some(dir?.join("Magma.lnk"))
+}
+
+pub fn has_shortcut(place: super::Shortcut) -> bool {
+    shortcut_file(place).is_some_and(|f| f.is_file())
+}
+
+/// Makes it, or takes it away.
+pub fn set_shortcut(place: super::Shortcut, on: bool) -> Result<(), String> {
+    let file = shortcut_file(place).ok_or("there is no such folder")?;
+    if !on {
+        return match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let arguments = if place == super::Shortcut::SignIn { super::TO_TRAY } else { "" };
+    if let Some(d) = file.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    link(&file, &exe, arguments).map_err(|code| format!("Windows: {code:#010x}"))
+}
+
+/// Writes a .lnk. `windows-sys` has no COM interfaces: here are the two that are needed, with the functions that are used in
+/// their place of the table.
+fn link(file: &std::path::Path, to: &std::path::Path, arguments: &str) -> Result<(), i32> {
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::System::Com::*;
+    const SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+    const I_SHELL_LINK: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+    const I_PERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+    type Object = *mut *const [*const c_void; 21];
+    type SetText = unsafe extern "system" fn(Object, *const u16) -> i32;
+    type Query = unsafe extern "system" fn(Object, *const GUID, *mut Object) -> i32;
+    type Release = unsafe extern "system" fn(Object) -> u32;
+    type Save = unsafe extern "system" fn(Object, *const u16, i32) -> i32;
+    // IUnknown: 0 QueryInterface, 2 Release. IShellLinkW: 7 SetDescription, 9 SetWorkingDirectory, 11 SetArguments, 20 SetPath.
+    // IPersistFile: 6 Save
+    const RELEASE: usize = 2;
+    let ok = |code: i32| if code < 0 { Err(code) } else { Ok(()) };
+    let text = |p: &std::path::Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
+    unsafe {
+        // (it may already be started in this thread, in this way or in another: both are good)
+        let started = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+        let result = (|| {
+            let mut link: Object = std::ptr::null_mut();
+            ok(CoCreateInstance(&SHELL_LINK, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &I_SHELL_LINK, &mut link as *mut Object as *mut *mut c_void))?;
+            let table = &**link;
+            let set = |at: usize, value: &[u16]| ok(std::mem::transmute::<*const c_void, SetText>(table[at])(link, value.as_ptr()));
+            let result = (|| {
+                set(20, &text(to))?;
+                set(9, &text(to.parent().unwrap_or(to)))?;
+                set(11, &wide(arguments))?;
+                set(7, &wide("Magma"))?;
+                let mut disk: Object = std::ptr::null_mut();
+                ok(std::mem::transmute::<*const c_void, Query>(table[0])(link, &I_PERSIST_FILE, &mut disk))?;
+                // (this table is shorter: only its first functions are looked at)
+                let first = *disk as *const *const c_void;
+                let saved = ok(std::mem::transmute::<*const c_void, Save>(*first.add(6))(disk, text(file).as_ptr(), 1));
+                std::mem::transmute::<*const c_void, Release>(*first.add(RELEASE))(disk);
+                saved
+            })();
+            std::mem::transmute::<*const c_void, Release>(table[RELEASE])(link);
+            result
+        })();
+        if started {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,5 +683,21 @@ mod tests {
     fn the_folder_of_the_camera_before_the_first_photo() {
         // (in a computer without photos it does not exist)
         assert!(camera_folder().is_some_and(|d| d.is_absolute() && d.parent().is_some()));
+    }
+
+    /// What Windows itself reads in it.
+    #[test]
+    fn a_shortcut() {
+        let dir = std::env::temp_dir().join(format!("magma-test-ñ-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, exe) = (dir.join("Magma.lnk"), std::env::current_exe().unwrap());
+        link(&file, &exe, "--tray").unwrap();
+        link(&file, &exe, "--tray").unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(bytes[..4], [0x4c, 0, 0, 0]);
+        let has = |t: &str| bytes.windows(t.len() * 2).any(|w| w == t.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        assert!(has("--tray") && has(&exe.file_name().unwrap().to_string_lossy()));
+        assert!(link(&dir.join("missing").join("x.lnk"), &exe, "").is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

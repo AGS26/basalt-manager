@@ -1,6 +1,7 @@
 //! The settings view (footer gear): its tabs. Part of app.rs (it uses its state).
 
 use super::*;
+use crate::platform::Shortcut;
 
 /// Paths being typed, until they are saved.
 pub(super) struct EditPaths {
@@ -88,12 +89,17 @@ impl BasaltApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let install = if ui.available_width() < 430.0 { "tab_install_short" } else { "tab_install" };
-            for (tab, key) in [
+            // (in the detailed mode they are in the main window)
+            let simple = self.cfg.ui.simple;
+            if !simple && self.tab == SettingsTab::Launch {
+                self.tab = SettingsTab::Basalt;
+            }
+            for (tab, key) in simple.then_some((SettingsTab::Launch, "tab_launch")).into_iter().chain([
                 (SettingsTab::Basalt, "tab_basalt"),
                 (SettingsTab::Chat, "chat"),
                 (SettingsTab::App, "tab_app"),
                 (SettingsTab::Install, install),
-            ] {
+            ]) {
                 if tab_button(ui, t(self.lang, key), self.tab == tab).clicked() && self.tab != tab {
                     self.tab = tab;
                     self.edit = None; // the installation tab reloads the configuration
@@ -102,8 +108,8 @@ impl BasaltApp {
         });
         ui.add_space(8.0);
         columns(ui.ctx(), ui.cursor().top(), ui.max_rect().right());
-        // the card fills the height left above the footer (gear row: 26 px + 10 px gap); its outline never moves
-        let card_h = (ui.available_height() - 36.0).max(120.0);
+        // the card fills the height left above the gear; its outline never moves
+        let card_h = ui.available_height().max(120.0);
         let inner_h = card_h - 2.0 * CARD_MARGIN - 2.0;
         self.tab_h = inner_h;
         let tab = self.tab;
@@ -118,6 +124,7 @@ impl BasaltApp {
                     // keep the content clear of the floating scroll bar on the right
                     egui::Frame::default().inner_margin(egui::Margin { left: 0, right: 10, top: 0, bottom: 0 }).show(ui, |ui| {
                         match tab {
+                            SettingsTab::Launch => self.tab_launch(ui, snap),
                             SettingsTab::Basalt => self.tab_basalt(ui, snap),
                             SettingsTab::Chat => self.tab_chat(ui),
                             SettingsTab::App => self.tab_app(ui),
@@ -166,6 +173,49 @@ impl BasaltApp {
         }
     }
 
+    /// The launch settings of the main window of the detailed mode, in two columns with the same lines.
+    fn tab_launch(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        const GAP: f32 = 5.0;
+        let lang = self.lang;
+        let shown = self.shown_options(snap);
+        let of = |app: &Self, keys: &[&str]| -> Vec<usize> { keys.iter().filter_map(|k| shown.iter().find(|i| app.cfg.options[**i].key == *k).copied()).collect() };
+        let memory = of(self, &["context", "kv_resident", "vram_reserve", "ram_reserve", "resident_budget", "kv", "ple_io"]);
+        let model = of(self, &["drafter", "vision", "idle_unload"]);
+        let mut server = of(self, &["max_running", "port", "listen"]);
+        // custom options of the JSON
+        server.extend(shown.iter().filter(|i| self.cfg.options[**i].in_main() && ![&memory, &model, &server].iter().any(|l| l.contains(i))).copied().collect::<Vec<_>>());
+        // a title as tall as a row, so that both columns go together
+        let title = |ui: &mut egui::Ui, key: &str, note: Option<&str>| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+            ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, t(lang, key), semibold(13.5), fg());
+            if let Some(note) = note {
+                ui.painter().text(r.right_center(), egui::Align2::RIGHT_CENTER, note, egui::FontId::proportional(11.5), fg3());
+            }
+            ui.add_space(4.0 + GAP);
+        };
+        let changed = std::cell::Cell::new(false);
+        let note = snap.phase.active().then(|| t(lang, "next_start"));
+        self.halves(
+            ui,
+            Guide::Left,
+            |app, ui| {
+                title(ui, "launch_memory", None);
+                changed.set(app.option_rows(ui, snap, &memory, GAP) || changed.get());
+            },
+            |app, ui| {
+                title(ui, "launch_model", note);
+                app.label_w = app.widest_label(ui, model.iter().chain(&server).copied());
+                changed.set(app.option_rows(ui, snap, &model, GAP) || changed.get());
+                title(ui, "launch_server", None);
+                changed.set(app.option_rows(ui, snap, &server, GAP) || changed.get());
+                app.label_w = 0.0;
+            },
+        );
+        if changed.get() {
+            self.save();
+        }
+    }
+
     /// The options of Basalt that are not in the main window.
     fn tab_basalt(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let lang = self.lang;
@@ -192,12 +242,14 @@ impl BasaltApp {
             Guide::Left,
             |app, ui| {
                 let title = ui.cursor().top();
+                app.label_w = app.widest_label(ui, config::GROUPS_LEFT.iter().flat_map(|g| rows(app, g)));
                 for (i, name) in config::GROUPS_LEFT.iter().enumerate() {
                     if i == 1 {
                         app.marks.push(ui.cursor().top());
                     }
                     group(app, ui, name);
                 }
+                app.label_w = 0.0;
                 if snap.phase.active() {
                     // painted on the title's line, so that it takes no room
                     let at = egui::pos2(ui.max_rect().right(), title + 9.0);
@@ -302,7 +354,7 @@ impl BasaltApp {
 
     /// How the app itself behaves.
     fn tab_app(&mut self, ui: &mut egui::Ui) {
-        const GAP: f32 = 24.0;
+        const GAP: f32 = 12.0; // (all of it fits without scrolling)
         let lang = self.lang;
         let changed = std::cell::Cell::new(false);
         let check = |ui: &mut egui::Ui, value: &mut bool, key: &str| {
@@ -340,13 +392,30 @@ impl BasaltApp {
             },
             |app, ui| {
                 section(ui, t(lang, "sec_window"));
+                ui.horizontal_wrapped(|ui| {
+                    for (simple, key) in [(true, "mode_simple"), (false, "mode_detailed")] {
+                        let chosen = app.cfg.ui.simple == simple;
+                        if chip(ui, t(lang, key), chosen).on_hover_text(t(lang, if simple { "mode_simple_about" } else { "mode_detailed_about" })).clicked() && !chosen {
+                            app.cfg.ui.simple = simple;
+                            changed.set(true);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                let memory = app.cfg.ui.show_memory;
                 check(ui, &mut app.cfg.ui.show_memory, "menu_show_memory");
+                if memory != app.cfg.ui.show_memory {
+                    app.sizes[0] = None; // the simple window has another height
+                }
                 check(ui, &mut app.cfg.ui.show_status, "menu_show_status");
                 ui.add_space(GAP);
                 app.marks.push(ui.cursor().top());
                 // a row, as tall as the title beside it, which has a "?"
                 ui.horizontal(|ui| ui.label(RichText::new(t(lang, "sec_start")).font(semibold(13.5)).color(fg())));
                 check(ui, &mut app.cfg.ui.check_updates, "upd_at_start");
+                if cfg!(windows) {
+                    app.shortcut_box(ui, Shortcut::SignIn, "short_sign_in");
+                }
                 ui.add_space(GAP);
                 app.marks.push(ui.cursor().top());
                 section(ui, t(lang, "sec_config"));
@@ -418,6 +487,39 @@ impl BasaltApp {
                 ui.add_space(GAP);
             },
         );
+        // the title in one column and its values in the other
+        self.halves(
+            ui,
+            Guide::Left,
+            |_, ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(26.0);
+                    ui.label(RichText::new(t(lang, "sec_git_branch")).font(semibold(13.5)).color(fg()));
+                    help_button(ui, "git_branch", t(lang, "sec_git_branch"), t(lang, "set_git_branch_note"), 290.0);
+                });
+            },
+            |app, ui| {
+                let usual = crate::git::usual_branch().unwrap_or_default();
+                let now = if app.cfg.ui.git_branch.trim().is_empty() { usual.to_string() } else { app.cfg.ui.git_branch.clone() };
+                ui.horizontal_wrapped(|ui| {
+                    // (and any other that git or the user has set)
+                    let mut names = vec!["main", "master"];
+                    for other in [usual, now.as_str()] {
+                        if !other.is_empty() && !names.contains(&other) {
+                            names.push(other);
+                        }
+                    }
+                    for name in names {
+                        let chosen = name == now;
+                        if chip(ui, name, chosen).clicked() && !chosen {
+                            app.cfg.ui.git_branch = name.into();
+                            changed.set(true);
+                        }
+                    }
+                });
+            },
+        );
+        ui.add_space(GAP);
         ui.horizontal(|ui| {
             ui.label(RichText::new(t(lang, "sec_chat_instructions")).font(semibold(13.5)).color(fg()));
             help_button(ui, "chat_instructions", t(lang, "sec_chat_instructions"), t(lang, "set_instructions_note"), 290.0);
@@ -598,6 +700,7 @@ impl BasaltApp {
             return (models, false);
         }
         ui.add_space(8.0);
+        self.marks.push(ui.cursor().top());
         let setup = heading(ui, t(lang, "sec_setup"), Some(t(lang, "setup_open")));
         ui.with_layout(Layout::top_down(Align::Min), |ui| ui.label(RichText::new(t(lang, "setup_open_hint")).size(12.0).color(fg3())));
         (models, setup)
@@ -639,6 +742,24 @@ impl BasaltApp {
             }
             _ => {}
         });
+        if cfg!(windows) {
+            // in line with the first installation, if there is room
+            self.line_up(ui, 0);
+            heading(ui, t(lang, "sec_shortcuts"), None);
+            ui.horizontal(|ui| {
+                self.shortcut_box(ui, Shortcut::Desktop, "short_desktop");
+                ui.add_space(12.0);
+                self.shortcut_box(ui, Shortcut::StartMenu, "short_start");
+            });
+        }
+    }
+
+    /// A shortcut to Magma that is made or taken away at once.
+    fn shortcut_box(&mut self, ui: &mut egui::Ui, place: Shortcut, key: &str) {
+        let mut on = platform::has_shortcut(place);
+        if ui.checkbox(&mut on, RichText::new(self.t(key)).size(13.0).color(fg())).on_hover_text(self.t(&format!("{key}_hint"))).clicked() {
+            self.save_error = platform::set_shortcut(place, on).err().map(|e| format!("{}: {e}", self.t("short_failed")));
+        }
     }
 
     /// The last line of the tab: saving the paths.

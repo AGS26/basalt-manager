@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq)]
 enum SettingsTab {
+    /// Only in the simple mode: what the main window of the detailed one has.
+    Launch,
     Basalt,
     Chat,
     App,
@@ -139,6 +141,8 @@ pub struct BasaltApp {
     settings_h: f32,
     /// Extra space between its rows.
     row_gap: f32,
+    /// Least width of the names of the options: for the groups of a column to have their controls in line.
+    label_w: f32,
     /// Height of the main button: less when the column would not fit in the window.
     button_h: f32,
     /// Height the memory card needs, without the space shared out between its rows.
@@ -162,6 +166,9 @@ pub struct BasaltApp {
     show_notice: bool,
     /// Settings view (footer gear) instead of the normal content.
     view_settings: bool,
+    /// The window has the tall and narrow shape, and the size it had the last time with each one (narrow, wide).
+    narrow: bool,
+    sizes: [Option<Vec2>; 2],
     tab: SettingsTab,
     quitting: bool,
     quit_stops: Option<u32>,
@@ -283,12 +290,26 @@ impl BasaltApp {
             }
         }
 
+        // opened by Windows when the user signs in
+        #[cfg(windows)]
+        if let Some(h) = hwnd.filter(|_| snapshot.is_none() && std::env::args().any(|a| a == platform::TO_TRAY)) {
+            platform::hide_window(h);
+        }
+        // (its file is written the first time that something is saved: here, so that this is said only once)
+        let first_time = snapshot.is_none() && !cfg_path.exists();
+        if first_time {
+            let _ = config::save(&cfg_path, &cfg);
+        }
         let snapshot_mode = snapshot.is_some();
         let show_results = std::env::args().any(|a| a == "--results");
         let show_models = std::env::args().any(|a| a == "--models");
         let show_versions = std::env::args().any(|a| a == "--versions");
         let show_setup = std::env::args().any(|a| a == "--setup");
+        let cfg_simple = cfg.ui.simple;
+        let narrow = cfg_simple && !std::env::args().any(|a| a == "--settings");
         let mut app = BasaltApp {
+            narrow,
+            sizes: [None; 2],
             ctx: cc.egui_ctx.clone(),
             ctrl,
             upd,
@@ -303,6 +324,7 @@ impl BasaltApp {
             extra_edit: None,
             settings_h: 0.0,
             row_gap: 0.0,
+            label_w: 0.0,
             button_h: BUTTON_H.1,
             memory_h: 0.0,
             marks: vec![],
@@ -316,6 +338,7 @@ impl BasaltApp {
             show_notice: false,
             // `--settings [basalt|app|install]`: open straight into the settings view (up to 0.6: advanced, install, about)
             view_settings: std::env::args().any(|a| a == "--settings"),
+            // (in the simple mode, what is not in the main window goes first)
             tab: match std::env::args()
                 .skip_while(|a| a != "--settings")
                 .nth(1)
@@ -324,6 +347,8 @@ impl BasaltApp {
                 Some("install" | "about") => SettingsTab::Install,
                 Some("app") => SettingsTab::App,
                 Some("chat") => SettingsTab::Chat,
+                Some("basalt") => SettingsTab::Basalt,
+                _ if narrow || cfg_simple => SettingsTab::Launch,
                 _ => SettingsTab::Basalt,
             },
             quitting: false,
@@ -358,7 +383,8 @@ impl BasaltApp {
         if show_versions {
             app.open_versions();
         }
-        if show_setup {
+        // the first time, straight to the installation
+        if show_setup || (first_time && versions::SUPPORTED && app.cfg.basalt_dir.trim().is_empty() && app.cfg.executable.trim().is_empty()) {
             app.open_setup();
         }
         if show_results && !snapshot_mode {
@@ -419,6 +445,24 @@ impl BasaltApp {
 
 fn pick(lang: Lang, (es, en): (&'static str, &'static str)) -> String {
     (if lang == Lang::Es { es } else { en }).to_string()
+}
+
+/// Between two cards, a card and a row of buttons, or two columns: always the same, and the margin of the window too.
+const BETWEEN: f32 = 16.0;
+/// Height of the buttons at the bottom of the window.
+const ROW_H: f32 = 34.0;
+const GEAR_W: f32 = 44.0;
+
+/// Leaves that space after what was drawn. (egui already adds its own between two things)
+fn between(ui: &mut egui::Ui) {
+    ui.add_space(BETWEEN - ui.spacing().item_spacing.y);
+}
+
+/// Makes what has been drawn as tall as `height`, if it is not already.
+fn down_to(ui: &mut egui::Ui, height: f32) {
+    if height > ui.min_rect().height() {
+        ui.expand_to_include_y(ui.min_rect().top() + height);
+    }
 }
 
 /// Least and usual height of the main button beside the launch settings.
@@ -629,6 +673,22 @@ fn tall_button(ui: &mut egui::Ui, text: &str, primary: bool, enabled: bool, heig
     }
 }
 
+/// A button in its place, without the colour of the main ones.
+fn quiet_button(ui: &mut egui::Ui, rect: egui::Rect, text: &str, enabled: bool) -> egui::Response {
+    let resp = ui.interact(rect, egui::Id::new(("quiet", text)), if enabled { Sense::click() } else { Sense::hover() });
+    let hover = enabled && resp.hovered();
+    let fill = if hover { alpha(orange(), 22) } else { alpha(panel(), if enabled { 140 } else { 80 }) };
+    let edge = if hover { alpha(orange(), 160) } else { rule() };
+    ui.painter().rect(rect, 7.0, fill, Stroke::new(1.0f32, edge), egui::StrokeKind::Inside);
+    let color = match (enabled, hover) {
+        (false, _) => alpha(fg3(), 150),
+        (_, true) => fg(),
+        _ => fg2(),
+    };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, semibold(13.0), color);
+    if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp }
+}
+
 /// Diagnostics: with the MAGMA_DEBUG variable set, every mouse button event that reaches egui is logged to
 /// %TEMP%\magma-debug.log with its position and the layer under the pointer. If a click is missing here, it
 /// never reached the window (e.g. another window was on top).
@@ -835,13 +895,13 @@ fn section(ui: &mut egui::Ui, text: &str) {
 }
 
 /// Button with a minimalist drawn gear (no font dependency). Orange while the settings view is open.
-fn gear_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 26.0), Sense::click());
+fn gear_button(ui: &mut egui::Ui, rect: egui::Rect, active: bool) -> egui::Response {
+    let resp = ui.interact(rect, egui::Id::new("gear"), Sense::click());
     let hover = resp.hovered();
     let p = ui.painter();
     p.rect_filled(
         rect,
-        6.0,
+        7.0,
         if active {
             alpha(orange(), 40)
         } else if hover {
@@ -852,7 +912,7 @@ fn gear_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
     );
     p.rect_stroke(
         rect,
-        6.0,
+        7.0,
         Stroke::new(
             1.0f32,
             if active {
@@ -1272,9 +1332,10 @@ const LABEL_GAP: f32 = 12.0;
 /// Label, control and side column of one option (see `option_rows`). Returns whether it changed.
 /// `choices`: the ones of the option that can be used with the current model.
 fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption, choices: &[config::Choice], label_w: f32, locked: bool, limits: &config::Limits) -> bool {
-    const SIDE: f32 = 44.0;
+    const SIDE: f32 = 32.0;
     const BOX: f32 = 84.0;
-    const ROW_H: f32 = 28.0;
+    // (as tall as the tallest of them, a list: so the rows of two columns stay in line)
+    const ROW_H: f32 = 30.0;
     let mut changed = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -1327,6 +1388,7 @@ fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption
                 changed |= moved || typed;
             } else {
                 ui.add_enabled_ui(!locked, |ui| {
+                    ui.set_max_width(w); // (a list with a long text would push the rest out of the card)
                     if o.choices.is_empty() {
                         let path = matches!(o.widget.as_str(), "file" | "save");
                         let hint = match o.default_hint.as_str() {
@@ -1479,6 +1541,7 @@ impl eframe::App for BasaltApp {
         }
         self.handle_quit(ctx, &snap);
         self.handle_close(ctx, &snap);
+        self.follow_shape(ctx);
         if !self.in_tray {
             self.main_window(ctx, &snap);
         }
@@ -1683,6 +1746,40 @@ impl BasaltApp {
         });
     }
 
+    /// The window is narrow in the simple mode and wide in the detailed one, and in the settings, that need it. It changes around
+    /// the same place, and goes back to the size it had.
+    fn follow_shape(&mut self, ctx: &egui::Context) {
+        let narrow = self.cfg.ui.simple && !self.view_settings;
+        if narrow == self.narrow {
+            return;
+        }
+        let (maximized, outer) = ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().outer_rect));
+        let now = ctx.screen_rect().size();
+        if !maximized {
+            self.sizes[!self.narrow as usize] = Some(now);
+        }
+        self.narrow = narrow;
+        if maximized && !narrow {
+            return; // there is room for everything
+        }
+        let usual = if narrow { super::simple_size(self.cfg.ui.show_memory) } else { super::DETAILED };
+        let size = self.sizes[!narrow as usize].unwrap_or(usual.into());
+        if maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        } else if let Some(r) = outer {
+            // (never with its title off the screen, or there would be no way to move it)
+            let screen = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::splat(f32::INFINITY));
+            let mut at = r.center() - size / 2.0;
+            if egui::Rect::from_min_size(egui::Pos2::ZERO, screen).contains(r.center()) {
+                at.x = at.x.min(screen.x - size.x).max(0.0);
+            }
+            at.y = at.y.max(0.0);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(at));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        ctx.request_repaint();
+    }
+
     /// What is drawn only when it can be seen.
     fn main_window(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         let time = ctx.input(|i| i.time);
@@ -1700,55 +1797,77 @@ impl BasaltApp {
             .frame(
                 egui::Frame::default()
                     .fill(ctx.style().visuals.panel_fill)
-                    .inner_margin(egui::Margin { left: 16, right: 16, top: 6, bottom: 16 }),
+                    .inner_margin(egui::Margin { left: BETWEEN as i8, right: BETWEEN as i8, top: 6, bottom: BETWEEN as i8 }),
             )
             .show(ctx, |ui| {
+                // the buttons are always at the bottom, in the same place; the rest ends at the usual distance from them
+                let area = ui.max_rect();
+                let row = egui::Rect::from_min_max(egui::pos2(area.left(), area.bottom() - ROW_H), area.max);
+                let above = |row: egui::Rect| egui::Rect::from_min_max(area.min, egui::pos2(area.right(), (row.top() - BETWEEN).max(area.top() + 120.0)));
                 if self.view_settings {
-                    // settings view: tabs and the card outline stay fixed, only the card's content scrolls; the
-                    // footer (gear) stays at the bottom
-                    self.settings_view(ui, &snap);
-                    ui.add_space(10.0);
-                    self.footer(ui, &snap);
+                    // tabs and the outline of the card stay fixed: only its content scrolls
+                    let mut inner = ui.new_child(egui::UiBuilder::new().id_salt("settings").max_rect(above(row)).layout(Layout::top_down(Align::Min)));
+                    self.settings_view(&mut inner, &snap);
+                    self.gear(ui, row);
                     return;
                 }
-                columns(ctx, ui.cursor().top(), ui.max_rect().right());
-                // the footer stays at the bottom, in the same place as in the settings view
-                let room = (ui.available_height() - 36.0).max(120.0);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .max_height(room)
-                    .show(ui, |ui| {
-                        let total = ui.available_width();
-                        if total >= WIDE {
-                            // server and memory on the left, launch settings on the right, both as tall as the taller one
-                            let gap = 12.0;
-                            let left_w = (total * 0.37).clamp(330.0, 460.0);
-                            ui.horizontal_top(|ui| {
-                                let spacing = ui.spacing().item_spacing;
-                                let column = |ui: &mut egui::Ui, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::Min), |ui| {
-                                        ui.spacing_mut().item_spacing = spacing;
-                                        ui.set_width(w);
-                                        add(ui);
-                                    })
-                                    .response
-                                    .rect
-                                    .height()
-                                };
-                                // without stretching, in the previous frame; if there is a bit of room left, down to the footer
-                                let settings_h = self.settings_h + (room - 1.0 - self.settings_h).clamp(0.0, 40.0);
-                                let h = column(ui, left_w, &mut |ui| self.server_column(ui, &snap, time, settings_h, room));
-                                column(ui, total - left_w - gap, &mut |ui| self.settings_card(ui, &snap, h));
-                            });
-                        } else {
-                            self.server_column(ui, &snap, time, 0.0, room);
-                            ui.add_space(10.0);
-                            self.settings_card(ui, &snap, 0.0);
+                columns(ctx, area.top(), area.right());
+                let simple = self.cfg.ui.simple;
+                let wide = !simple && area.width() >= WIDE;
+                // server and memory on the left, launch settings on the right, both as tall as the taller one
+                let left_w = match (simple, wide) {
+                    // (in the middle, if somebody makes the window wider)
+                    (true, _) => area.width().min(460.0),
+                    (_, true) => (area.width() * 0.37).clamp(330.0, 460.0),
+                    _ => area.width(),
+                };
+                let left = if simple { area.center().x - left_w / 2.0 } else { area.left() };
+                let part = |rect: egui::Rect, from: f32, to: f32| egui::Rect::from_min_max(egui::pos2(from, rect.top()), egui::pos2(to, rect.bottom()));
+                // Auto and the test go under the memory: in the same row as the rest or, in the simple mode, over it
+                let second = if simple { row.translate(Vec2::new(0.0, -ROW_H - BETWEEN)) } else { row };
+                let content = above(second);
+                let room = content.height();
+                let mut end = content.bottom();
+                let mut inner = ui.new_child(egui::UiBuilder::new().id_salt("main").max_rect(content).layout(Layout::top_down(Align::Min)));
+                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(room).show(&mut inner, |ui| {
+                    let column = |ui: &mut egui::Ui, from: f32, w: f32| {
+                        let rect = egui::Rect::from_min_size(egui::pos2(from, ui.max_rect().top()), Vec2::new(w, room));
+                        let mut c = ui.new_child(egui::UiBuilder::new().id_salt(from as i32).max_rect(rect).layout(Layout::top_down(Align::Min)));
+                        c.set_width(w);
+                        c
+                    };
+                    if simple || wide {
+                        let height = if wide { room.max(self.settings_h) } else { room };
+                        let mut c = column(ui, left, left_w);
+                        self.server_column(&mut c, &snap, time, height, room);
+                        let mut all = c.min_rect();
+                        if simple && !self.cfg.ui.show_memory {
+                            end = all.bottom().min(end); // nothing goes down to the buttons: they come up
                         }
-                    });
-                ui.add_space(10.0);
-                self.footer(ui, &snap);
+                        if wide {
+                            let from = left + left_w + BETWEEN;
+                            let mut c = column(ui, from, area.right() - from);
+                            self.settings_card(&mut c, &snap, height);
+                            all = all.union(c.min_rect());
+                        }
+                        ui.allocate_rect(all, Sense::hover());
+                    } else {
+                        self.server_column(ui, &snap, time, 0.0, room);
+                        between(ui);
+                        let (place, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::hover());
+                        self.auto_and_test(ui, &snap, place);
+                        between(ui);
+                        self.settings_card(ui, &snap, 0.0);
+                    }
+                });
+                let up = Vec2::new(0.0, end - content.bottom());
+                let (row, second) = (row.translate(up), second.translate(up));
+                if simple || wide {
+                    self.auto_and_test(ui, &snap, part(second, left, left + left_w));
+                }
+                let from = if wide { left + left_w + BETWEEN } else { left };
+                self.web_and_log(ui, &snap, part(row, from, area.right()));
+                self.gear(ui, part(row, left, if simple { left + left_w } else { area.right() }));
             });
     }
 
@@ -1757,14 +1876,14 @@ impl BasaltApp {
     /// scrolling.
     fn server_column(&mut self, ui: &mut egui::Ui, snap: &Snapshot, time: f64, height: f32, room: f32) {
         self.status_card(ui, snap, time);
-        ui.add_space(10.0);
+        between(ui);
         let button = if height > 0.0 { self.button_h } else { BUTTON_H.0 };
         self.main_button(ui, snap, button);
         self.messages(ui, snap);
         let data = snap.phase == Phase::Running && self.cfg.ui.show_status;
         if height > 0.0 {
             // a message or a note of the memory card takes its room from the button
-            let memory = if self.cfg.ui.show_memory { 10.0 + ui.spacing().item_spacing.y + self.memory_h } else { 0.0 };
+            let memory = if self.cfg.ui.show_memory { BETWEEN + self.memory_h } else { 0.0 };
             let fits = button_height(ui.min_rect().height() - button + memory, room);
             if (fits - self.button_h).abs() > 0.5 {
                 self.button_h = fits;
@@ -1775,7 +1894,7 @@ impl BasaltApp {
             self.memory_card(ui, snap, if data { 0.0 } else { height });
         }
         if data {
-            ui.add_space(10.0);
+            between(ui);
             self.data_card(ui, snap);
         }
     }
@@ -1945,7 +2064,8 @@ impl BasaltApp {
         u.spacing_mut().item_spacing.x = 0.0;
         self.update_indicator(&mut u, snap);
 
-        let content = egui::Rect::from_min_max(rect.min + Vec2::new(0.0, 8.0), egui::pos2(buttons.left(), rect.bottom()));
+        // (the second line goes under the buttons of the window, when it is narrow)
+        let content = egui::Rect::from_min_max(rect.min + Vec2::new(0.0, 8.0), egui::pos2(rect.right() - 8.0, rect.bottom()));
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(content)
@@ -1978,7 +2098,7 @@ impl BasaltApp {
             if warn {
                 line = line.color(orange());
             }
-            let r = ui.label(line);
+            let r = ui.add(egui::Label::new(line).truncate());
             if warn {
                 r.on_hover_text(format!(
                     "{} ({} {})",
@@ -2233,6 +2353,15 @@ impl BasaltApp {
         if let Some(e) = &self.save_error {
             ui.label(RichText::new(e).size(12.0).color(error_color()));
         }
+        // (the detailed mode says it beside the launch settings)
+        if self.cfg.ui.simple && self.cfg.exposed_without_key() {
+            ui.add_space(6.0);
+            let text = RichText::new(self.t("exposed")).size(12.0).color(orange());
+            let r = ui.add(egui::Label::new(text).wrap().selectable(false).sense(Sense::click()));
+            if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(self.t("exposed_hint")).clicked() {
+                (self.view_settings, self.tab) = (true, SettingsTab::Basalt);
+            }
+        }
     }
 
     /// A version of Basalt that has loaded a model here is a tested one: the header no longer warns about it.
@@ -2281,8 +2410,8 @@ impl BasaltApp {
             let s = format!("{x:.1}");
             if lang == Lang::Es { s.replace('.', ",") } else { s }
         };
-        ui.add_space(10.0);
-        let missing = column_h - ui.min_rect().height();
+        between(ui);
+        let missing = ui.min_rect().top() + column_h - ui.cursor().top();
         card(self.translucent).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let source = match &usage {
@@ -2310,7 +2439,7 @@ impl BasaltApp {
                     "mem_no_gpu"
                 };
                 ui.add(egui::Label::new(RichText::new(t(lang, reason)).size(12.5).color(fg2())).wrap());
-                ui.add_space((missing - CARD_FRAME - ui.min_rect().height() - ui.spacing().item_spacing.y).max(0.0));
+                down_to(ui, missing - CARD_FRAME);
                 return;
             }
 
@@ -2334,7 +2463,7 @@ impl BasaltApp {
             // what is left to reach the height of the other column is shared out between the rows
             let ssd = usage.as_ref().is_none_or(|u| u.experts_total > 0.0);
             let gaps = 3.0 + ssd as u32 as f32 + note.is_some() as u32 as f32;
-            let gap = ((missing - self.memory_h) / gaps).clamp(0.0, 18.0);
+            let gap = ((missing - self.memory_h) / gaps).clamp(0.0, 30.0);
 
             for name in ["VRAM", "RAM"] {
                 ui.add_space(gap);
@@ -2408,6 +2537,8 @@ impl BasaltApp {
                 self.memory_h = natural;
                 ui.ctx().request_repaint();
             }
+            // down to its place, whatever is left over
+            down_to(ui, missing - CARD_FRAME);
         });
     }
 
@@ -2450,7 +2581,7 @@ impl BasaltApp {
                 self.cfg.options[**i].in_main() && !top.contains(i) && !left.contains(i) && !of(config::MAIN_RIGHT).contains(i)
             }));
             // (with less, the two columns would be wider than the window and push the gear out of it)
-            let two = ui.available_width() >= 565.0;
+            let two = ui.available_width() >= 550.0;
             let rows = (top.len() + if two { left.len().max(right.len()) } else { left.len() + right.len() }) as f32;
             changed |= self.option_rows(ui, snap, &top, self.row_gap);
             if two {
@@ -2467,16 +2598,23 @@ impl BasaltApp {
             }
             let natural = ui.min_rect().height() + CARD_FRAME - self.row_gap * rows;
             // when the other column is taller, the rows spread out to end at the same height
-            let gap = ((min_height - natural) / rows).clamp(0.0, 16.0);
+            let gap = ((min_height - natural) / rows).clamp(0.0, 30.0);
             if (natural - self.settings_h).abs() > 0.5 || (gap - self.row_gap).abs() > 0.1 {
                 self.settings_h = natural;
                 self.row_gap = gap;
                 ui.ctx().request_repaint();
             }
+            down_to(ui, min_height - CARD_FRAME);
         });
         if changed {
             self.save();
         }
+    }
+
+    /// Width of the longest name of some options.
+    fn widest_label(&self, ui: &egui::Ui, options: impl Iterator<Item = usize>) -> f32 {
+        let width = |i: usize| ui.painter().layout_no_wrap(option_label(self.lang, &self.cfg.options[i]), egui::FontId::proportional(13.0), fg2()).size().x;
+        options.map(width).fold(0.0, f32::max)
     }
 
     /// One row per option: label (width of the longest one) · control (all the remaining width) · fixed column on the
@@ -2493,7 +2631,7 @@ impl BasaltApp {
                     .size()
                     .x
             })
-            .fold(60.0f32, f32::max);
+            .fold(self.label_w.max(60.0), f32::max);
         let limits = config::Limits {
             vram_mib: snap.hw.as_ref().and_then(|h| h.vram_mib),
             ram_mib: snap.hw.as_ref().and_then(|h| h.ram_mib),
@@ -2528,79 +2666,71 @@ impl BasaltApp {
         changed
     }
 
-    fn footer(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        ui.horizontal(|ui| {
-            // in the settings view the footer only has the gear (to go back)
-            if !self.view_settings {
-                let up = matches!(snap.phase, Phase::Running | Phase::Idle);
-                if small_button(ui, self.t("open_web"), up).clicked() {
-                    platform::open(&format!("{}/", self.cfg.base_url()));
-                }
-                let log = snap.log_path.clone();
-                if small_button(ui, self.t("view_log"), log.is_some()).clicked() {
-                    if let Some(p) = log {
-                        platform::open(&p.to_string_lossy());
-                    }
-                }
-                let idle = !snap.phase.active() && !self.quitting;
-                {
-                    // Auto: the measured recommendation if there is one; otherwise the hardware estimate
-                    let (rec, source) = self.auto_values(snap);
-                    let tip = if rec.is_empty() {
-                        t(self.lang, "auto_hint_none").to_string()
-                    } else {
-                        let what = self
-                            .cfg
-                            .options
-                            .iter()
-                            .filter_map(|o| rec.get(&o.key).map(|v| (o, v)))
-                            .map(|(o, v)| {
-                                let shown = self.value_label(o, v);
-                                format!("{}: {shown}", option_label(self.lang, o))
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        format!("{}\n\n{what}", source)
-                    };
-                    if small_button(ui, "Auto", idle && !rec.is_empty())
-                        .on_hover_text(&tip)
-                        .on_disabled_hover_text(&tip)
-                        .clicked()
-                    {
-                        self.apply_values(&rec);
-                    }
-                }
-                // Test
-                let can_test = idle && !snap.probing && snap.problems.is_empty();
-                let hint = if snap.phase.active() {
-                    t(self.lang, "test_needs_stop")
-                } else {
-                    t(self.lang, "test_hint")
-                };
-                if small_button(ui, "Test", can_test)
-                    .on_hover_text(hint)
-                    .on_disabled_hover_text(hint)
-                    .clicked()
-                {
-                    self.ctrl.send(Cmd::Test);
-                }
+    /// Auto: the measured recommendation if there is one; otherwise the hardware estimate. `button` draws it, enabled or not.
+    fn auto_button(&mut self, ui: &mut egui::Ui, snap: &Snapshot, button: impl FnOnce(&mut egui::Ui, bool) -> egui::Response) {
+        let idle = !snap.phase.active() && !self.quitting;
+        let (rec, source) = self.auto_values(snap);
+        let tip = if rec.is_empty() {
+            self.t("auto_hint_none").to_string()
+        } else {
+            let values = self.cfg.options.iter().filter_map(|o| rec.get(&o.key).map(|v| (o, v)));
+            let what: Vec<String> = values.map(|(o, v)| format!("{}: {}", option_label(self.lang, o), self.value_label(o, v))).collect();
+            format!("{source}\n\n{}", what.join("\n"))
+        };
+        if button(ui, idle && !rec.is_empty()).on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
+            self.apply_values(&rec);
+        }
+    }
+
+    fn test_button(&mut self, ui: &mut egui::Ui, snap: &Snapshot, button: impl FnOnce(&mut egui::Ui, bool) -> egui::Response) {
+        let can = !snap.phase.active() && !self.quitting && !snap.probing && snap.problems.is_empty();
+        let hint = self.t(if snap.phase.active() { "test_needs_stop" } else { "test_hint" });
+        if button(ui, can).on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
+            self.ctrl.send(Cmd::Test);
+        }
+    }
+
+    /// The two of them under the memory, as wide as the ones that stop Basalt and open the chat, and quieter.
+    fn auto_and_test(&mut self, ui: &mut egui::Ui, snap: &Snapshot, row: egui::Rect) {
+        let middle = row.right() - self.button_h.max(56.0) - 8.0;
+        let text = self.t("auto_long");
+        let auto = egui::Rect::from_min_max(row.min, egui::pos2(middle, row.bottom()));
+        self.auto_button(ui, snap, |ui, on| quiet_button(ui, auto, text, on));
+        let test = egui::Rect::from_min_max(egui::pos2(middle + 8.0, row.top()), row.max);
+        self.test_button(ui, snap, |ui, on| quiet_button(ui, test, "Test", on));
+    }
+
+    /// As wide as their texts, at the left of `row` or, in the detailed mode, beside the gear: at the left there are already the
+    /// two under the memory.
+    fn web_and_log(&mut self, ui: &mut egui::Ui, snap: &Snapshot, row: egui::Rect) {
+        let width_of = |ui: &egui::Ui, text: &str| (ui.painter().layout_no_wrap(text.into(), semibold(13.0), fg()).size().x + 28.0).round();
+        let both = width_of(ui, self.t("open_web")) + width_of(ui, self.t("view_log")) + 2.0 * 8.0;
+        let mut x = if self.cfg.ui.simple { row.left() } else { row.right() - GEAR_W - both };
+        let mut button = |ui: &mut egui::Ui, text: &str, enabled: bool| {
+            let width = width_of(ui, text);
+            let rect = egui::Rect::from_min_size(egui::pos2(x, row.top()), Vec2::new(width, row.height()));
+            x = rect.right() + 8.0;
+            quiet_button(ui, rect, text, enabled).clicked()
+        };
+        if button(ui, self.t("open_web"), matches!(snap.phase, Phase::Running | Phase::Idle)) {
+            platform::open(&format!("{}/", self.cfg.base_url()));
+        }
+        let log = snap.log_path.clone();
+        if button(ui, self.t("view_log"), log.is_some()) {
+            if let Some(p) = log {
+                platform::open(&p.to_string_lossy());
             }
-            // gear: toggles between the normal view and the settings view
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let tip = if self.view_settings {
-                    t(self.lang, "settings_back")
-                } else {
-                    t(self.lang, "settings_open")
-                };
-                if gear_button(ui, self.view_settings)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    self.view_settings = !self.view_settings;
-                    self.edit = None;
-                }
-            });
-        });
+        }
+    }
+
+    /// At the right end of `row`: to the settings and back.
+    fn gear(&mut self, ui: &mut egui::Ui, row: egui::Rect) {
+        let tip = self.t(if self.view_settings { "settings_back" } else { "settings_open" });
+        let rect = egui::Rect::from_min_max(egui::pos2(row.right() - GEAR_W, row.top()), row.max);
+        if gear_button(ui, rect, self.view_settings).on_hover_text(tip).clicked() {
+            self.view_settings = !self.view_settings;
+            self.edit = None;
+        }
     }
 
     fn apply_values(&mut self, values: &std::collections::BTreeMap<String, String>) {
@@ -2786,14 +2916,14 @@ mod tests {
             self.button(x, false);
         }
 
-        /// x of a point of the bar (0 to 1): after the label (60 + 12), before the box (84 + 8) and the "?" (44).
+        /// x of a point of the bar (0 to 1): after the label (60 + 12), before the box (84 + 8) and the "?" (32).
         fn bar(t: f32) -> f32 {
-            let (left, right) = (72.0 + 8.0, WIDTH - 44.0 - 84.0 - 8.0 - 8.0);
+            let (left, right) = (72.0 + 8.0, WIDTH - 32.0 - 84.0 - 8.0 - 8.0);
             left + (right - left) * t
         }
 
         fn type_amount(&mut self, text: &str) {
-            self.click(WIDTH - 44.0 - 42.0);
+            self.click(WIDTH - 32.0 - 42.0);
             self.frame(vec![]);
             let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
             self.frame(vec![if text.is_empty() { key(Key::Backspace) } else { Event::Text(text.into()) }]);

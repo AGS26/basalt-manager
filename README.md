@@ -94,7 +94,7 @@ With Basalt running, the **Chat** button opens a small window to talk to the mod
   without asking each time. You see the differences beside the chat, and can undo them. It has no tool to delete files or run
   programs, paths outside those folders are refused, and a copy of each file is kept before its first change.
 - **Git** of the workspace, if it is installed: the branch, in orange with uncommitted changes, and from there a commit, another
-  branch or starting git in the folder. You do it, not the model.
+  branch or starting git in the folder (with *main* or *master*, as set in Settings → Chat). You do it, not the model.
 - **Another model or context** without leaving: click the name of the model. Basalt restarts, and you choose whether to keep the
   chat, knowing how much of the new context it takes.
 - **When the context is almost full**, the model can sum up the chat to continue in a new one.
@@ -104,6 +104,10 @@ With Basalt running, the **Chat** button opens a small window to talk to the mod
   `magma.json`. Turn that off in Settings → Chat, or use an incognito chat, which Magma does not save.
 
 ## The main window
+
+It has two modes, chosen in the first installation or in Settings → Application. **Simple** is a small window with what is needed to
+use it: the model, the main button, the memory and the automatic settings; the launch settings are in Settings → Launch. **Detailed** adds the launch settings, and is the one
+described here.
 
 - **Model**: change it next to the status, among the ones on your disk. Each one keeps its own settings and test result, and
   starts with the recommended ones the first time. If Basalt is running, it restarts after asking.
@@ -264,7 +268,7 @@ The configuration is saved as `magma.json` next to the executable if that file o
 | `models` | Settings of the models used before, which come back with them (written by the app) |
 | `context_shared`, `context_wanted` | The same context with every model, and which one, instead of the one each had |
 | `setup` | Folder chosen in the first installation, and the model it was getting if it did not finish (written by the app) |
-| `ui` | `language` (`auto`/`es`/`en`), `backdrop` (`acrylic`/`mica`/`none`), `close_action` (`tray`/`stop`/`leave`), `check_updates`, `theme` (`dark`/`light`/`auto`), `color_blind`, `chat_history` (keep the chats), `chat_instructions`, `chat_effort` (last level of thinking), … |
+| `ui` | `language` (`auto`/`es`/`en`), `backdrop` (`acrylic`/`mica`/`none`), `close_action` (`tray`/`stop`/`leave`), `check_updates`, `theme` (`dark`/`light`/`auto`), `color_blind`, `chat_history` (keep the chats), `git_branch` (first branch of new repositories; empty: the one git has set), `simple` (the main window without the launch settings), `chat_instructions`, `chat_effort` (last level of thinking), … |
 
 ## Command line
 

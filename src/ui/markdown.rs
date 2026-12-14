@@ -41,7 +41,7 @@ fn job(spans: &Spans, size: f32, color: Color32, strong: bool, width: f32) -> La
         job.append(text, 0.0, format);
     }
     job.wrap.max_width = width;
-    job
+    raise_marks(job)
 }
 
 /// The web page under a point of the text. What a model writes is not to be trusted: nothing else is opened.

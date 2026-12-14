@@ -161,7 +161,7 @@ fn written(text: &str, font: FontId, color: Color32, width: f32) -> egui::text::
     let line_height = Some((font.size * 1.45).round());
     let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat { font_id: font, color, line_height, ..Default::default() });
     job.wrap.max_width = width;
-    job
+    raise_marks(job)
 }
 
 #[derive(Default)]
@@ -389,7 +389,7 @@ fn history_row(ui: &mut Ui, chat: &Entry, open: bool, asking: bool, now: &str, t
     }
     let mut title = egui::text::LayoutJob::simple_singleline(chat.title.clone(), FontId::proportional(13.5), fg());
     title.wrap = egui::text::TextWrapping::truncate_at_width(end - rect.left() - 12.0);
-    let title = ui.painter().layout_job(title);
+    let title = ui.painter().layout_job(raise_marks(title));
     ui.painter().galley(Pos2::new(rect.left() + 12.0, rect.center().y - title.size().y / 2.0), title, fg());
     let mut about = vec![chat.title.clone(), chat.model.clone()];
     if chat.used > 0 {
@@ -2202,7 +2202,9 @@ impl ChatView {
                     egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
                         let edit = egui::TextEdit::multiline(&mut self.input).id(id).frame(false).desired_rows(1).desired_width(width);
                         let hint = RichText::new(t(self.server.lang, "chat_write")).color(fg3());
-                        let field = ui.add(edit.margin(Vec2::new(0.0, 4.0)).hint_text(hint).font(FontId::proportional(self.server.size)));
+                        let (font, color) = (FontId::proportional(self.server.size), fg());
+                        let mut layout = |ui: &Ui, text: &str, width: f32| ui.fonts(|f| f.layout_job(raise_marks(egui::text::LayoutJob::simple(text.into(), font.clone(), color, width))));
+                        let field = ui.add(edit.layouter(&mut layout).margin(Vec2::new(0.0, 4.0)).hint_text(hint).font(FontId::proportional(self.server.size)));
                         if field.changed() {
                             self.refused = None;
                             fonts_for(&ctx, &self.input);

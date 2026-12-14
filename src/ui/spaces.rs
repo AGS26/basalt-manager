@@ -549,6 +549,11 @@ impl ChatView {
         format!("Git: {}", lines[lines.len().saturating_sub(4)..].join("\n"))
     }
 
+    fn start_git(&mut self, ctx: &egui::Context) {
+        let branch = self.ctrl.config().ui.git_branch;
+        self.git_do(ctx, move |dir| git::init(dir, &branch).map(|_| Done::Started));
+    }
+
     fn git_do(&mut self, ctx: &egui::Context, work: impl FnOnce(&std::path::Path) -> Result<Done, String> + Send + 'static) {
         (self.refused, self.tip) = (None, None);
         if let Some(repo) = &mut self.repo {
@@ -642,7 +647,7 @@ impl ChatView {
         if resp.clicked() {
             match &state.kind {
                 Kind::None if !several => {
-                    self.git_do(&ctx, |dir| git::init(dir).map(|_| Done::Started));
+                    self.start_git(&ctx);
                 }
                 Kind::Missing => self.refused = Some(t(lang, "git_missing").into()),
                 Kind::Broken(why) if !several => self.refused = Some(self.git_says(why)),
@@ -696,7 +701,7 @@ impl ChatView {
             (self.repo_at, self.commit) = (i, Commit::default());
             ctx.request_repaint();
         } else if start {
-            self.git_do(&ctx, |dir| git::init(dir).map(|_| Done::Started));
+            self.start_git(&ctx);
         } else if commit {
             self.close_panels();
             (self.commit.open, self.commit.focus) = (true, true);
