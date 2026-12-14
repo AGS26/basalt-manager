@@ -13,6 +13,7 @@ mod download;
 mod export;
 mod family;
 mod folder;
+mod git;
 mod github;
 mod history;
 mod i18n;
@@ -27,6 +28,7 @@ mod setup;
 mod ui;
 mod updater;
 mod versions;
+mod workspace;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

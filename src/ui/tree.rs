@@ -86,7 +86,7 @@ impl Tree {
         name.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 56.0);
         let name = ui.painter().layout_job(name);
         let at = Pos2::new(rect.left() + 16.0, head.center().y - name.size().y / 2.0);
-        ui.interact(Rect::from_min_size(at, name.size()), egui::Id::new("chat-tree-name"), Sense::hover()).on_hover_text(folder.path());
+        ui.interact(Rect::from_min_size(at, name.size()), egui::Id::new("chat-tree-name"), Sense::hover()).on_hover_text(folder.paths().join("\n"));
         ui.painter().galley(at, name, fg());
         let cross = Rect::from_center_size(Pos2::new(rect.right() - 20.0, head.center().y), Vec2::splat(24.0));
         let resp = ui.interact(cross, egui::Id::new("chat-tree-close"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);

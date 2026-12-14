@@ -5,6 +5,8 @@
 mod markdown;
 #[path = "changes.rs"]
 mod changes;
+#[path = "spaces.rs"]
+mod spaces;
 #[path = "tree.rs"]
 mod tree;
 
@@ -16,6 +18,7 @@ use crate::export;
 use crate::folder::{self, Folder, Step};
 use crate::history::{self, Entry, Saved};
 use crate::markdown::Doc;
+use crate::workspace::{self, Workspace};
 use eframe::egui::{Align2, FontId, Pos2, Rect, Ui};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -483,6 +486,7 @@ struct Conversation {
     used_before: u64,
     speed: Option<f64>,
     folder: Option<Folder>,
+    space: Option<Workspace>,
 }
 
 /// The list of saved chats, over the conversation.
@@ -543,7 +547,20 @@ pub(super) struct ChatView {
     behind: Option<Conversation>,
     panel: Option<Panel>,
     models: Option<Models>,
+    /// The folders the model works in, and the workspace they are of.
     folder: Option<Folder>,
+    space: Option<Workspace>,
+    spaces: workspace::List,
+    spaces_panel: Option<spaces::Spaces>,
+    /// The git of one of those folders, which one, and whether it has to be asked again.
+    repo: Option<spaces::Repo>,
+    repo_at: usize,
+    repo_stale: bool,
+    had_focus: bool,
+    commit: spaces::Commit,
+    /// Something that has to be answered, and the imported chats that wait for their question.
+    question: Option<spaces::Question>,
+    waiting: Vec<spaces::Imported>,
     tree: tree::Tree,
     /// The changes of a file, between the folder and the chat, and the width they have there.
     changes: Option<changes::Shown>,
@@ -557,8 +574,9 @@ pub(super) struct ChatView {
     undone: BTreeSet<String>,
     pub wants: Option<Want>,
     summary: Option<Summary>,
-    /// Something to say that is not a problem.
+    /// Something to say that is not a problem, and since when it is seen.
     tip: Option<&'static str>,
+    tip_since: Option<(&'static str, Instant)>,
     /// Basalt said that the conversation does not fit any more.
     full: bool,
     ctrl: Controller,
@@ -574,8 +592,10 @@ pub(super) struct ChatView {
     choosing: Arc<AtomicBool>,
     /// How the last export went: the reason if it could not be written.
     exported: Arc<Mutex<Option<Result<(), String>>>>,
-    /// Files chosen to import.
-    imports: Arc<Mutex<Vec<PathBuf>>>,
+    /// Files chosen to import, already read.
+    imports: Arc<Mutex<Vec<spaces::Imported>>>,
+    /// Folders chosen for the workspace that is being changed.
+    to_space: Arc<Mutex<Vec<PathBuf>>>,
     /// Waiting for a photo; true: not any more.
     photo: Option<Arc<AtomicBool>>,
     /// Ctrl+V was pressed in the previous frame.
@@ -685,12 +705,22 @@ fn send_button(ui: &mut Ui, running: bool, enabled: bool) -> egui::Response {
 impl ChatView {
     pub fn new(ctrl: Controller, server: Server, dir: PathBuf) -> Self {
         ChatView {
+            spaces: Self::spaces_list(&dir),
             dir,
             id: None,
             behind: None,
             panel: None,
             models: None,
             folder: None,
+            space: None,
+            spaces_panel: None,
+            repo: None,
+            repo_at: 0,
+            repo_stale: false,
+            had_focus: false,
+            commit: Default::default(),
+            question: None,
+            waiting: vec![],
             tree: Default::default(),
             changes: None,
             changes_width: 0.0,
@@ -701,6 +731,7 @@ impl ChatView {
             wants: None,
             summary: None,
             tip: None,
+            tip_since: None,
             full: false,
             effort: ctrl.config().ui.chat_effort,
             effort_changed: false,
@@ -719,6 +750,7 @@ impl ChatView {
             choosing: Default::default(),
             exported: Default::default(),
             imports: Default::default(),
+            to_space: Default::default(),
             photo: None,
             pasting: false,
             running: None,
@@ -919,26 +951,8 @@ impl ChatView {
 
     /// The model can work in this folder from now on.
     fn open_folder(&mut self, path: &std::path::Path, write: bool) {
-        let name = path.file_name().map_or_else(|| path.to_string_lossy().to_string(), |n| n.to_string_lossy().to_string());
-        if self.known && !self.abilities.tools {
-            self.refused = Some(self.t("folder_no_tools").into());
-            return;
-        }
-        let basalt = PathBuf::from(self.ctrl.config().basalt_dir.trim());
-        let mut own = vec![self.dir.clone(), self.dir.with_file_name("magma.json"), config::config_path()];
-        own.extend(std::env::current_exe());
-        own.extend((!basalt.as_os_str().is_empty()).then_some(basalt));
-        let copies = self.copies();
-        match Folder::open(path, write, copies, &own) {
-            Ok(f) => {
-                self.folder = Some(f);
-                self.tree = Default::default();
-            }
-            Err(r) => {
-                let key = if r == folder::Refusal::TooWide { "folder_too_wide" } else { "folder_missing" };
-                self.refused = Some(self.t(key).replace("{file}", &name));
-            }
-        }
+        let known = self.spaces.of_folder(&path.to_string_lossy()).cloned();
+        self.open_space(known.unwrap_or_else(|| Workspace::of(path, write)), write);
     }
 
     /// Puts back a file as it was before a change. Returns whether it could.
@@ -956,6 +970,7 @@ impl ChatView {
             self.refused = Some(self.t("folder_not_undone").replace("{file}", file));
         }
         self.tree.stale();
+        self.repo_stale = true;
         done
     }
 
@@ -1083,7 +1098,7 @@ impl ChatView {
 
     fn attach(&mut self, path: &std::path::Path) {
         if path.is_dir() {
-            return self.open_folder(path, true);
+            return self.add_folder(path);
         }
         let all = Abilities { images: true, documents: true, ..Default::default() };
         match attach::look(path, if self.known { &self.abilities } else { &all }) {
@@ -1122,8 +1137,10 @@ impl ChatView {
         }
         let imports = std::mem::take(&mut *self.imports.lock().unwrap_or_else(|e| e.into_inner()));
         if !imports.is_empty() {
-            self.import(ctx, &imports);
+            self.import(ctx, imports);
         }
+        let to_space = std::mem::take(&mut *self.to_space.lock().unwrap_or_else(|e| e.into_inner()));
+        to_space.iter().for_each(|f| self.add_to_edited(f));
         let pasting = ctx.input(|i| i.focused) && platform::pasting();
         if pasting && !std::mem::replace(&mut self.pasting, pasting) {
             self.refused = None;
@@ -1137,10 +1154,19 @@ impl ChatView {
 
     /// The window of the system to choose files, in a thread of its own: this one goes on drawing.
     fn choose_files(&mut self, ctx: &egui::Context, folder: bool) {
+        self.choose_for(ctx, folder, self.inbox.clone());
+    }
+
+    /// A folder for the workspace that is being changed.
+    fn choose_folder_to_add(&mut self, ctx: &egui::Context) {
+        self.choose_for(ctx, true, self.to_space.clone());
+    }
+
+    fn choose_for(&mut self, ctx: &egui::Context, folder: bool, inbox: Arc<Mutex<Vec<PathBuf>>>) {
         if self.choosing.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (inbox, choosing, ctx, id) = (self.inbox.clone(), self.choosing.clone(), ctx.clone(), ctx.viewport_id());
+        let (choosing, ctx, id) = (self.choosing.clone(), ctx.clone(), ctx.viewport_id());
         let choose = move || {
             let window = rfd::FileDialog::new();
             let files = if folder { window.pick_folder().into_iter().collect() } else { window.pick_files().unwrap_or_default() };
@@ -1157,36 +1183,15 @@ impl ChatView {
             return;
         }
         let (imports, choosing, ctx, id, lang) = (self.imports.clone(), self.choosing.clone(), ctx.clone(), ctx.viewport_id(), self.server.lang);
+        let (cfg, model) = (self.ctrl.config(), self.server.model.clone());
         let choose = move || {
             let window = rfd::FileDialog::new().set_title(t(lang, "chat_import_hint")).add_filter(t(lang, "chat_import_files"), &["html", "htm", "md"]);
-            imports.lock().unwrap_or_else(|e| e.into_inner()).extend(window.pick_files().unwrap_or_default());
+            let files = spaces::read_imports(&window.pick_files().unwrap_or_default(), &cfg, &model);
+            imports.lock().unwrap_or_else(|e| e.into_inner()).extend(files);
             choosing.store(false, Ordering::SeqCst);
             ctx.request_repaint_of(id);
         };
         let _ = std::thread::Builder::new().name("chat-import".into()).spawn(choose);
-    }
-
-    /// Each one becomes a new chat, saved like any other; the last one stays open.
-    fn import(&mut self, ctx: &egui::Context, files: &[PathBuf]) {
-        let (mut done, mut wrong) = (false, vec![]);
-        for path in files {
-            let Some((saved, used)) = export::read(path) else {
-                wrong.push(path.file_name().unwrap_or_default().to_string_lossy().to_string());
-                continue;
-            };
-            self.leave_incognito();
-            self.folder = None;
-            self.new_chat();
-            self.show_saved(ctx, saved);
-            (self.used, self.used_before) = (used, used);
-            self.store();
-            done = true;
-        }
-        self.panel = None;
-        self.tip = done.then_some("chat_imported");
-        if !wrong.is_empty() {
-            self.refused = Some(self.t("chat_not_imported").replace("{file}", &wrong.join(", ")));
-        }
     }
 
     /// Asks where, and writes the whole chat there (see `export.rs`), in a thread of its own.
@@ -1327,6 +1332,7 @@ impl ChatView {
     fn finish(&mut self) {
         let was_running = self.running.take().is_some();
         self.rest = true;
+        self.repo_stale = true;
         if self.messages.last().is_some_and(|m| !m.mine && m.is_empty()) {
             self.messages.pop();
             (self.used, self.speed) = (self.used_before, None);
@@ -1357,7 +1363,8 @@ impl ChatView {
             used: self.used,
             used_before: self.used_before,
             model: self.server.name.clone(),
-            folder: self.folder.as_ref().map(Folder::path).unwrap_or_default(),
+            workspace: self.space.as_ref().map(|s| s.id.clone()).unwrap_or_default(),
+            folder: self.folder.as_ref().and_then(|f| f.paths().into_iter().next()).unwrap_or_default(),
             folder_write: self.folder.as_ref().is_some_and(Folder::can_write),
         };
         match history::save(&self.dir, &entry, &mut saved) {
@@ -1393,12 +1400,16 @@ impl ChatView {
             self.refused = Some(self.t("chat_not_opened").into());
             return;
         };
-        self.folder = None;
+        (self.folder, self.space) = (None, None);
         self.new_chat();
         self.show_saved(ctx, saved);
         (self.id, self.used, self.used_before) = (Some(entry.id), entry.used, entry.used_before);
-        if !entry.folder.is_empty() {
-            self.open_folder(std::path::Path::new(&entry.folder), entry.folder_write);
+        match self.spaces.get(&entry.workspace).cloned() {
+            Some(space) => {
+                self.open_space(space, entry.folder_write);
+            }
+            None if !entry.folder.is_empty() => self.open_folder(std::path::Path::new(&entry.folder), entry.folder_write),
+            None => {}
         }
     }
 
@@ -1430,7 +1441,8 @@ impl ChatView {
     pub fn show_models(&mut self, rows: Vec<ModelRow>) {
         let chosen = rows.iter().position(|r| r.current).unwrap_or(0);
         let context = rows.get(chosen).map_or(0, |r| r.context);
-        (self.models, self.panel) = (Some(Models { rows, chosen, context }), None);
+        self.close_panels();
+        self.models = Some(Models { rows, chosen, context });
     }
 
     fn saved_chats(&self) -> Panel {
@@ -1482,6 +1494,7 @@ impl ChatView {
             used_before: std::mem::replace(&mut self.used_before, new.used_before),
             speed: std::mem::replace(&mut self.speed, new.speed),
             folder: std::mem::replace(&mut self.folder, new.folder),
+            space: std::mem::replace(&mut self.space, new.space),
         }
     }
 
@@ -1501,6 +1514,7 @@ impl ChatView {
         self.collect_files(ctx);
         self.receive(ctx);
         self.receive_summary(ctx);
+        self.follow_git(ctx);
         self.fit_the_sides(ctx);
         if class == egui::ViewportClass::Embedded {
             // a system without several windows
@@ -1533,7 +1547,9 @@ impl ChatView {
             self.finish();
             self.summary = None;
             self.leave_incognito();
-            (self.panel, self.models) = (None, None);
+            self.close_panels();
+            self.question = None;
+            self.waiting.clear();
             self.stop_photo();
             self.closed = true;
             ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -1548,14 +1564,8 @@ impl ChatView {
             let marks = folder::marks(self.messages.iter().flat_map(|m| &m.steps));
             let busy = self.busy();
             match self.tree.show(ui, side, &folder, &marks, busy, self.server.lang) {
-                Some(tree::Clicked::Close) => {
-                    // a reply on its way would go on changing it
-                    if self.running.is_some() {
-                        self.finish();
-                    }
-                    self.folder = None;
-                }
-                Some(tree::Clicked::Write(on)) => folder.set_write(on),
+                Some(tree::Clicked::Close) => self.leave_space(),
+                Some(tree::Clicked::Write(on)) => self.let_write(on),
                 Some(tree::Clicked::File(path)) => {
                     if !self.input.is_empty() && !self.input.ends_with([' ', '\n']) {
                         self.input.push(' ');
@@ -1592,6 +1602,9 @@ impl ChatView {
             }
             self.history_panel(ui.ctx(), ui.max_rect());
             self.models_panel(ui.ctx(), ui.max_rect());
+            self.show_spaces(ui.ctx(), ui.max_rect());
+            self.show_commit(ui.ctx(), ui.max_rect());
+            self.show_question(ui.ctx(), ui.max_rect());
         });
     }
 
@@ -1868,19 +1881,13 @@ impl ChatView {
             ui.painter().rect(rect, 10.0, panel(), Stroke::new(1.0f32, rule()), egui::StrokeKind::Inside);
             let title = Pos2::new(rect.left() + 18.0, rect.top() + 30.0);
             ui.painter().text(title, Align2::LEFT_CENTER, t(lang, "chat_history"), semibold(15.0), fg());
-            let new = Rect::from_min_size(Pos2::new(rect.right() - 118.0, rect.top() + 14.0), Vec2::new(104.0, 32.0));
-            let resp = ui.interact(new, egui::Id::new("chat-new"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Ctrl+N");
-            ui.painter().rect_filled(new, 7.0, if resp.hovered() { mix(accent_fill(), Color32::WHITE, 0.15) } else { accent_fill() });
-            ui.painter().text(new.center(), Align2::CENTER_CENTER, t(lang, "chat_new"), semibold(13.0), on_flame());
-            if resp.clicked() {
+            let (new, import) = (t(lang, "chat_new"), t(lang, "chat_import"));
+            let (w, at) = (spaces::button_width(ui, new), Pos2::new(rect.right() - 14.0, rect.top() + 14.0));
+            if spaces::panel_button(ui, at, w, "chat-new", new, true, true).on_hover_text("Ctrl+N").clicked() {
                 choice = Some(Choice::New);
             }
-            let import = Rect::from_min_size(Pos2::new(new.left() - 96.0, new.top()), Vec2::new(88.0, 32.0));
-            let resp = ui.interact(import, egui::Id::new("chat-import"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t(lang, "chat_import_hint"));
-            let (back, edge) = if resp.hovered() { (alpha(accent(), 30), accent()) } else { (Color32::TRANSPARENT, alpha(accent(), 115)) };
-            ui.painter().rect(import, 7.0, back, Stroke::new(1.0f32, edge), egui::StrokeKind::Inside);
-            ui.painter().text(import.center(), Align2::CENTER_CENTER, t(lang, "chat_import"), semibold(13.0), fg());
-            if resp.clicked() {
+            let at = at - Vec2::new(w + 8.0, 0.0);
+            if spaces::panel_button(ui, at, spaces::button_width(ui, import), "chat-import", import, false, true).on_hover_text(t(lang, "chat_import_hint")).clicked() {
                 choice = Some(Choice::Import);
             }
             let middle = Pos2::new(rect.center().x, rect.top() + HEAD + extra + ROW / 2.0 - 4.0);
@@ -2018,12 +2025,8 @@ impl ChatView {
             });
         });
         if start {
-            let path = models.rows[chosen].path.clone();
-            self.finish();
-            self.summary = None;
-            self.models = None;
-            self.wants = Some(Want::Use(path, context));
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            let (path, another) = (models.rows[chosen].path.clone(), !models.rows[chosen].current);
+            self.use_model(ctx, path, context, another);
         } else if outside.inner {
             self.models = None;
         } else if let Some(m) = &mut self.models {
@@ -2040,6 +2043,16 @@ impl ChatView {
         if let Some(text) = &self.refused {
             ui.add(egui::Label::new(RichText::new(text).size(12.5).color(error_color())).wrap());
             ui.add_space(2.0);
+        }
+        // (what is already done is said for a while; what there is to do, until it is done)
+        let now = Instant::now();
+        self.tip_since = self.tip.map(|tip| self.tip_since.filter(|s| s.0 == tip).unwrap_or((tip, now)));
+        if let Some((tip, since)) = self.tip_since.filter(|s| s.0 != "chat_summed_up") {
+            let left = Duration::from_secs(6).saturating_sub(now - since);
+            if left.is_zero() {
+                self.tip = self.tip.filter(|t| *t != tip);
+            }
+            ui.ctx().request_repaint_after(left);
         }
         if let Some(tip) = self.tip {
             ui.label(RichText::new(self.t(tip)).size(12.5).color(accent()));
@@ -2132,8 +2145,11 @@ impl ChatView {
         let focused = ctx.memory(|m| m.has_focus(id));
         // Enter sends; with Shift it is a new line
         let enter = focused && ctx.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        if (self.panel.is_some() || self.models.is_some()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            (self.panel, self.models) = (None, None);
+        let open = self.panel.is_some() || self.models.is_some() || self.spaces_panel.is_some() || self.commit.open || self.question.is_some();
+        if open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.close_panels();
+            self.question = None;
+            self.waiting.clear();
             ctx.request_repaint();
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
@@ -2196,26 +2212,7 @@ impl ChatView {
                 clicked = send_button(ui, running, can_send).clicked();
             });
         });
-        ui.horizontal(|ui| {
-            ui.set_height(26.0);
-            let row = ui.max_rect();
-            ui.add_space(4.0); // in line with the text above
-            self.effort_menu(ui);
-            let name = self.t("chat_history");
-            let width = ui.painter().layout_no_wrap(name.into(), FontId::proportional(12.5), fg2()).size().x;
-            let place = Rect::from_center_size(row.center(), Vec2::new(width, 22.0));
-            let mut middle = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(Layout::left_to_right(Align::Center)));
-            if text_button(&mut middle, name, if self.panel.is_some() { accent() } else { fg2() }).clicked() {
-                self.panel = if self.panel.is_some() { None } else { Some(self.saved_chats()) };
-                self.models = None;
-            }
-            if let Some(speed) = self.speed {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let text = RichText::new(format!("{speed:.0} tok/s")).size(12.5).color(if self.running.is_some() { accent() } else { fg3() });
-                    ui.add(egui::Label::new(text).selectable(false));
-                });
-            }
-        });
+        self.bottom_line(ui);
         if escape {
             ctx.request_repaint(); // egui takes the keyboard away from the field, and it comes back
         }
@@ -2278,7 +2275,6 @@ impl ChatView {
         // in orange while it thinks
         let color = if now == "none" { fg2() } else { accent() };
         let mut chosen = None;
-        ui.add_space(10.0); // in line with the text of the field
         let resp = text_button(ui, &shown, color).on_hover_text(t(lang, "chat_effort_hint"));
         let menu = egui::Id::new("chat-effort");
         if resp.clicked() {
@@ -2316,6 +2312,10 @@ impl ChatView {
         self.abilities = Abilities { efforts: ["none", "low", "high", "max"].map(String::from).to_vec(), answer_now: true, images: true, documents: true, tools: true };
         self.behind = None;
         self.open_folder(&dir, true);
+        let at = self.folder.as_ref().map(|f| f.paths()[0].clone()).unwrap_or_default();
+        let changes = [('M', "src/prices.ts"), ('N', "src/components/Total.tsx")].map(|c| (c.0, c.1.to_string())).to_vec();
+        let state = crate::git::State { kind: crate::git::Kind::Ready, branch: "main".into(), changes, branches: vec!["main".into(), "checkout".into()], ..Default::default() };
+        self.repo = Some(spaces::Repo::demo(at.into(), state));
         self.tree.open_all(["src", "src/components", "tests"]);
         let question = if es { "El total del carrito no tiene en cuenta la cantidad. Arréglalo y saca el total a su componente." } else { "The total of the cart ignores the amount. Fix it, and move the total to its own component." };
         self.messages.push(Message::new(true, question.into()));
@@ -2391,6 +2391,31 @@ impl ChatView {
                 row("Qwen4-35B-A3B-NVFP4", m1, 131_072, 131_072, true),
                 row("Inkling-2-Mini-NVFP4", k256, k256, 131_072, false),
             ]);
+        }
+        if demo.starts_with("space") || demo == "commit" {
+            self.demo_folder(false, es);
+            let home = |p: &str| format!("C:\\Users\\me\\code\\{p}");
+            let of = |id: &str, name: &str, folders: &[&str]| Workspace { id: id.into(), name: name.into(), folders: folders.iter().map(|f| home(f)).collect(), write: true };
+            let all = vec![of("", if es { "Tienda" } else { "Shop" }, &["web-shop", "shop-api"]), of("2", "Magma", &["magma"]), of("3", if es { "Apuntes" } else { "Notes" }, &["notes"])];
+            self.space = Some(all[0].clone());
+            match demo.as_str() {
+                "commit" => (self.commit.open, self.commit.text) = (true, if es { "Total del carrito con cantidades" } else { "Cart total with amounts" }.into()),
+                "space-edit" => self.spaces_panel = Some(spaces::Spaces::editing(all[0].clone())),
+                _ => self.spaces_panel = Some(Default::default()),
+            }
+            self.spaces.all = all;
+            self.spaces.all[0].id = "1".into();
+            self.space = Some(self.spaces.all[0].clone());
+            self.messages.iter().for_each(|m| fonts_for(ctx, &m.text));
+            return;
+        }
+        if demo.starts_with("keep") {
+            self.question = Some(spaces::Question::Model { path: "b".into(), context: if demo == "keep-over" { 2048 } else { 32_768 }, used: 3_310 });
+            demo = "talk".into();
+        }
+        if demo.starts_with("import") {
+            self.question = Some(spaces::Question::Import(spaces::Imported { file: "receta.html".into(), messages: None, used: 121_000 }));
+            demo = "talk".into();
         }
         if demo.starts_with("folder") {
             self.demo_folder(demo == "folder-live", es);
@@ -2511,7 +2536,7 @@ mod tests {
 
     impl Drop for Window {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.view.dir);
+            let _ = self.view.dir.parent().map(std::fs::remove_dir_all);
         }
     }
 
@@ -2526,7 +2551,7 @@ mod tests {
             let server = Server { phase, restarting: false, percent: None, model: model.into(), name: "Model".into(), context: Some(131_072), lang: Lang::En, percent_used: false, size: 14.0 };
             let ctrl = Controller::new(cfg, Lang::En, std::sync::Arc::new(|| {}));
             static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!("magma-test-chats-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::SeqCst)));
+            let dir = std::env::temp_dir().join(format!("magma-test-chats-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::SeqCst))).join("chats");
             let mut w = Window { ctx: egui::Context::default(), view: ChatView::new(ctrl, server, dir), time: 0.0 };
             load_fonts(&w.ctx, 0);
             w.frame(vec![], Modifiers::NONE);
@@ -2774,8 +2799,37 @@ mod tests {
             assert_eq!(context(&w), Some(taken), "{typed}");
         }
         click(&mut w, start);
+        assert!(w.view.wants.is_none() && w.view.models.is_none() && w.view.question.is_some(), "first, what to do with the chat");
+        w.frame(vec![], Modifiers::NONE);
+        w.frame(vec![], Modifiers::NONE);
+        let rect = w.ctx.memory(|m| m.area_rect(egui::Id::new("chat-question"))).unwrap();
+        let keep = Pos2::new(rect.right() - 40.0, rect.bottom() - 30.0);
+        click(&mut w, keep);
         assert!(matches!(w.view.wants.take(), Some(Want::Use(path, 131_072)) if path == "b"));
-        assert!(w.view.models.is_none() && w.view.messages.len() == 2, "the conversation is still there");
+        assert!(w.view.question.is_none() && w.view.messages.len() == 2, "the conversation is still there");
+        // it does not fit: it cannot be kept, only left for a new one or thought again
+        let ctx = w.ctx.clone();
+        w.view.used = 50_000;
+        w.view.use_model(&ctx, "b".into(), 32_768, true);
+        w.frame(vec![], Modifiers::NONE);
+        w.frame(vec![], Modifiers::NONE);
+        click(&mut w, keep);
+        assert!(w.view.question.is_some() && w.view.wants.is_none());
+        w.key(Key::Escape, Modifiers::NONE);
+        assert!(w.view.question.is_none() && w.view.messages.len() == 2);
+        w.view.use_model(&ctx, "b".into(), 32_768, true);
+        w.frame(vec![], Modifiers::NONE);
+        w.frame(vec![], Modifiers::NONE);
+        let rect = w.ctx.memory(|m| m.area_rect(egui::Id::new("chat-question"))).unwrap();
+        click(&mut w, Pos2::new(rect.right() - 14.0 - 130.0 - 8.0 - 60.0, rect.bottom() - 30.0));
+        assert!(w.view.messages.is_empty() && w.view.wants.take().is_some(), "a new one, with the other model");
+        // the same model with a context where it all fits well, or nothing to keep: no questions
+        w.view.use_model(&ctx, "b".into(), 32_768, true);
+        assert!(w.view.question.is_none() && w.view.wants.take().is_some());
+        talk(&mut w, "q", "a");
+        w.view.used = 1000;
+        w.view.use_model(&ctx, "b".into(), 65_536, false);
+        assert!(w.view.question.is_none() && w.view.wants.take().is_some());
     }
 
     #[test]
@@ -2947,11 +3001,185 @@ mod tests {
         w.view.new_chat();
         let ctx = w.ctx.clone();
         w.view.enter_incognito();
-        w.view.import(&ctx, &[file.clone(), w.view.dir.join("none.md")]);
+        let files = spaces::read_imports(&[file.clone(), w.view.dir.join("none.md")], &w.view.ctrl.config(), "m");
+        w.view.import(&ctx, files);
         assert_eq!(texts(&w), ["First", "One"]);
         assert!(w.view.behind.is_none() && w.view.used == 900 && w.view.tip.is_some() && w.view.refused.is_some());
         assert_eq!(titles(&w), ["First", "First"], "a new one, beside the one it came from");
         let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn an_imported_chat_has_to_fit() {
+        let mut w = Window::new(Phase::Running);
+        let ctx = w.ctx.clone();
+        w.view.server.context = Some(1000);
+        let chat = |file: &str, used| spaces::Imported {
+            file: file.into(),
+            messages: Some(vec![Saved { mine: true, text: file.into(), ..Default::default() }, Saved { text: "a".into(), ..Default::default() }]),
+            used,
+        };
+        w.view.import(&ctx, vec![chat("over", 1001), chat("tight", 900), chat("well", 500), chat("full", 1000)]);
+        assert!(w.view.refused.as_ref().is_some_and(|r| r.contains("over") && !r.contains("tight")));
+        assert_eq!(texts(&w), ["well", "a"]);
+        assert!(matches!(&w.view.question, Some(spaces::Question::Import(f)) if f.file == "tight"));
+        // no to the first one, yes to the other
+        let button = |w: &mut Window, x: f32| {
+            w.frame(vec![], Modifiers::NONE);
+            w.frame(vec![], Modifiers::NONE);
+            let rect = w.ctx.memory(|m| m.area_rect(egui::Id::new("chat-question"))).unwrap();
+            let pos = Pos2::new(rect.right() - x, rect.bottom() - 30.0);
+            w.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+            for pressed in [true, false] {
+                let button = egui::PointerButton::Primary;
+                w.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }], Modifiers::NONE);
+            }
+        };
+        button(&mut w, 110.0);
+        assert!(matches!(&w.view.question, Some(spaces::Question::Import(f)) if f.file == "full"));
+        button(&mut w, 40.0);
+        assert!(w.view.question.is_none() && w.view.used == 1000);
+        assert_eq!(texts(&w), ["full", "a"]);
+        assert_eq!(titles(&w).len(), 2);
+    }
+
+    #[test]
+    fn workspaces() {
+        let mut w = Window::new(Phase::Running);
+        let ctx = w.ctx.clone();
+        let top = w.view.dir.with_file_name("folders");
+        for f in ["web", "api"] {
+            std::fs::create_dir_all(top.join(f)).unwrap();
+            std::fs::write(top.join(f).join("a.txt"), f).unwrap();
+        }
+        // a folder that is dropped becomes one, only once
+        w.view.attach(&top.join("web"));
+        w.view.attach(&top.join("web"));
+        assert_eq!(w.view.spaces.all.len(), 1);
+        let web = w.view.space.clone().unwrap();
+        assert!(web.name == "web" && !web.id.is_empty() && w.view.folder.as_ref().is_some_and(Folder::can_write));
+        // what it may do is remembered
+        w.view.let_write(false);
+        assert!(!w.view.spaces.get(&web.id).unwrap().write && !w.view.folder.as_ref().unwrap().can_write());
+        // another name and another folder, chosen in the editor
+        w.view.spaces_panel = Some(Default::default());
+        w.frame(vec![], Modifiers::NONE);
+        w.frame(vec![], Modifiers::NONE);
+        let click = |w: &mut Window, x: f32, y: f32| {
+            w.frame(vec![], Modifiers::NONE);
+            w.frame(vec![], Modifiers::NONE);
+            let rect = w.ctx.memory(|m| m.area_rect(egui::Id::new("chat-spaces"))).unwrap();
+            let pos = Pos2::new(if x < 0.0 { rect.right() + x } else { rect.left() + x }, if y < 0.0 { rect.bottom() + y } else { rect.top() + y });
+            w.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+            for pressed in [true, false] {
+                let button = egui::PointerButton::Primary;
+                w.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }], Modifiers::NONE);
+            }
+        };
+        click(&mut w, -70.0, 60.0 + 25.0);
+        w.time += 1.0; // (or it would be a double click)
+        click(&mut w, 150.0, 62.0);
+        w.write(" shop");
+        w.view.add_to_edited(&top.join("web"));
+        assert!(w.view.refused.take().is_some(), "it is there already");
+        w.view.add_to_edited(&top.join("api"));
+        click(&mut w, -50.0, -30.0);
+        let shop = w.view.space.clone().unwrap();
+        assert_eq!((shop.name.as_str(), shop.folders.len(), shop.id == web.id), ("web shop", 2, true));
+        assert_eq!(w.view.folder.as_ref().unwrap().labels(), ["web", "api"]);
+        // the chat remembers it, and it goes to a new one but not to an incognito one
+        talk(&mut w, "q", "a");
+        w.view.store();
+        let id = w.view.id.clone().unwrap();
+        w.view.enter_incognito();
+        assert!(w.view.space.is_none() && w.view.folder.is_none());
+        w.view.attach(&top.join("api"));
+        assert!(w.view.folder.is_some() && w.view.spaces.all.len() == 1, "nothing is written of it");
+        w.view.leave_incognito();
+        w.view.new_chat();
+        assert_eq!(w.view.space.as_ref().map(|s| s.name.as_str()), Some("web shop"));
+        w.view.leave_space();
+        w.view.open_saved(&ctx, &id);
+        assert_eq!(w.view.space.as_ref().map(|s| s.name.as_str()), Some("web shop"));
+        // removed from the list, the chat goes on with its first folder and the folders stay
+        w.view.leave_space();
+        w.view.spaces.remove(&shop.id).unwrap();
+        w.view.new_chat();
+        w.view.open_saved(&ctx, &id);
+        assert!(w.view.space.as_ref().is_some_and(|s| s.id.is_empty() && s.name == "web") && w.view.spaces.all.is_empty());
+        assert!(top.join("api/a.txt").exists());
+    }
+
+    /// With the git of this computer.
+    #[test]
+    fn the_git_of_a_workspace() {
+        let mut w = Window::new(Phase::Running);
+        let dir = w.view.dir.with_file_name("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        w.view.attach(&dir);
+        let until = |w: &mut Window, what: &dyn Fn(&ChatView) -> bool| {
+            for _ in 0..200 {
+                w.frame(vec![], Modifiers::NONE);
+                if what(&w.view) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            false
+        };
+        let kind = |v: &ChatView| v.repo.as_ref().map(|r| r.state.kind.clone());
+        assert!(until(&mut w, &|v| v.repo.as_ref().is_some_and(|r| r.seen())));
+        if kind(&w.view) == Some(crate::git::Kind::Missing) {
+            return;
+        }
+        // the button that says "git" starts it
+        let row = 720.0 - 8.0 - 13.0;
+        let size = |w: &Window, text: &str| w.ctx.fonts(|f| f.layout_no_wrap(text.into(), FontId::proportional(12.5), fg()).size().x);
+        let x = 16.0 + 14.0 + size(&w, "History") + 16.0 + size(&w, "repo") + 16.0 + 6.0;
+        let left = tree::WIDTH.min(SIZE.x / 2.0);
+        let pos = Pos2::new(left + x, row);
+        w.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            w.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }], Modifiers::NONE);
+        }
+        assert!(until(&mut w, &|v| kind(v) == Some(crate::git::Kind::Ready)), "{:?}", w.view.refused);
+        // a commit that git does not take says why, and its text is not lost
+        std::fs::write(dir.join("a.txt"), "1").unwrap();
+        w.view.repo_stale = true;
+        assert!(until(&mut w, &|v| v.repo.as_ref().is_some_and(|r| r.state.changes.len() == 1)));
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "{args:?}");
+        git(&["config", "user.name", ""]);
+        git(&["config", "user.email", ""]);
+        git(&["config", "user.useConfigOnly", "true"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        let commit = |w: &mut Window, text: &str| {
+            w.view.commit.open = true;
+            w.time += 1.0;
+            w.frame(vec![], Modifiers::NONE);
+            w.frame(vec![], Modifiers::NONE);
+            let rect = w.ctx.memory(|m| m.area_rect(egui::Id::new("chat-commit"))).unwrap();
+            for pos in [Pos2::new(rect.right() - 40.0, rect.bottom() - 73.0), Pos2::new(rect.right() - 50.0, rect.bottom() - 30.0)] {
+                w.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+                for pressed in [true, false] {
+                    let button = egui::PointerButton::Primary;
+                    w.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }], Modifiers::NONE);
+                }
+                if !text.is_empty() && w.view.commit.text.is_empty() {
+                    w.write(text);
+                }
+            }
+        };
+        commit(&mut w, "first one");
+        assert!(!w.view.commit.open);
+        assert!(until(&mut w, &|v| v.refused.is_some()), "nobody signs it");
+        assert!(w.view.commit.text == "first one" && w.view.input.is_empty());
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        commit(&mut w, "");
+        assert!(until(&mut w, &|v| v.tip == Some("git_committed")), "{:?}", w.view.refused);
+        let state = w.view.repo.as_ref().unwrap().state.clone();
+        assert!(state.changes.is_empty() && state.branches.len() == 1 && w.view.commit.text.is_empty());
     }
 
     #[test]

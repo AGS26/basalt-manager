@@ -1736,7 +1736,8 @@ impl BasaltApp {
                                     .rect
                                     .height()
                                 };
-                                let settings_h = self.settings_h; // without stretching, in the previous frame
+                                // without stretching, in the previous frame; if there is a bit of room left, down to the footer
+                                let settings_h = self.settings_h + (room - 1.0 - self.settings_h).clamp(0.0, 40.0);
                                 let h = column(ui, left_w, &mut |ui| self.server_column(ui, &snap, time, settings_h, room));
                                 column(ui, total - left_w - gap, &mut |ui| self.settings_card(ui, &snap, h));
                             });

@@ -98,6 +98,16 @@ pub fn status(cfg: &Config) -> Option<Value> {
         .map(body_json)
 }
 
+/// Tokens that some messages (whether it is of the user, and its text) take with the loaded model.
+pub fn count_tokens(cfg: &Config, model: &str, messages: &[(bool, &str)]) -> Option<u64> {
+    let of = |(mine, text): &(bool, &str)| serde_json::json!({"role": if *mine { "user" } else { "assistant" }, "content": text});
+    let body = serde_json::json!({"model": model, "messages": messages.iter().map(of).collect::<Vec<_>>()});
+    let a = agent(Duration::from_secs(20));
+    let request = with_key(cfg, a.post(&format!("{}/v1/messages/count_tokens", cfg.base_url())));
+    let answer = body_json(request.set("Content-Type", "application/json").send_string(&body.to_string()).ok()?);
+    answer.get("input_tokens")?.as_u64().filter(|n| *n > 0)
+}
+
 /// What the chat can ask of the loaded model.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Abilities {

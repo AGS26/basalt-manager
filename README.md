@@ -89,13 +89,17 @@ With Basalt running, the **Chat** button opens a small window to talk to the mod
 - **Thinking**: choose how much the model thinks, read what it thought, or ask it to answer now.
 - **Files**: images, PDF, Word, Excel, PowerPoint and text. Drop them, paste them, or take a photo with the Windows Camera app.
   Images need a model with vision, and *Vision* turned on. Audio and video are not supported.
-- **A folder** (choose it, or drop it on the chat): the model can list, search and read its files and, if you choose *Read and write*, create and change them
+- **Workspaces**: one or more folders under a name of your choice. Choose a folder, or drop it on the chat, and it becomes one;
+  *Edit* renames it or adds more folders. The model can list, search and read its files and, if you choose *Read and write*, create and change them
   without asking each time. You see the differences beside the chat, and can undo them. It has no tool to delete files or run
-  programs, paths outside the folder are refused, and a copy of each file is kept before its first change.
-- **Another model or context** without leaving: click the name of the model. Basalt restarts and the chat is kept.
+  programs, paths outside those folders are refused, and a copy of each file is kept before its first change.
+- **Git** of the workspace, if it is installed: the branch, in orange with uncommitted changes, and from there a commit, another
+  branch or starting git in the folder. You do it, not the model.
+- **Another model or context** without leaving: click the name of the model. Basalt restarts, and you choose whether to keep the
+  chat, knowing how much of the new context it takes.
 - **When the context is almost full**, the model can sum up the chat to continue in a new one.
 - **Export** a chat as a web page or as Markdown, without the thinking and with only the names of the files, and **import** it
-  from the history, also on another computer.
+  from the history, also on another computer. Its tokens are counted first: it is refused if it does not fit in the context.
 - **Privacy**: the chat only talks to your Basalt. Chats are saved on your disk, without encryption, in the folder `chats` beside
   `magma.json`. Turn that off in Settings → Chat, or use an incognito chat, which Magma does not save.
 
@@ -323,7 +327,9 @@ src/
   chat.rs         the chat's requests to Basalt, read as they arrive
   markdown.rs     a reply as blocks (math.rs: formulas as symbols)
   attach.rs       files that go with a message
-  folder.rs       the folder of a chat: the tools of the model and what keeps them safe
+  folder.rs       the folders of a chat: the tools of the model and what keeps them safe
+  workspace.rs    the list of workspaces (workspaces.json, beside the settings)
+  git.rs          branch, changes, commit and switch, through the git program
   history.rs      the saved chats
   export.rs       a chat as a web page or Markdown, and back
   launcher.rs     build the command line, start, stop safely, logs

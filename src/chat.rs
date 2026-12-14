@@ -721,4 +721,67 @@ mod tests {
         std::fs::remove_dir_all(&top).unwrap();
         assert!(failed.is_empty(), "{failed:?}");
     }
+
+    /// With Basalt running (MAGMA_TEST_PORT): the same with two folders at once, and the tokens it counts.
+    #[test]
+    #[ignore]
+    fn real_folders() {
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = std::env::var("MAGMA_TEST_PORT").unwrap();
+        let model = api::health(&cfg).model.expect("Basalt is not running");
+        let long = "The quick brown fox jumps over the lazy dog. ".repeat(400);
+        let count = |messages: &[(bool, &str)]| api::count_tokens(&cfg, &model, messages);
+        let (little, much) = (count(&[(true, "Hi"), (false, "Hello")]), count(&[(true, &long), (false, "Hello"), (true, "more")]));
+        println!("tokens: {little:?} {much:?}");
+        assert!(little.is_some_and(|n| n < 60) && much.is_some_and(|n| (3800..4400).contains(&n)));
+        let top = std::env::temp_dir().join(format!("magma-real-folders-{}", std::process::id()));
+        let files = [
+            ("web/src/api.js", "export async function getPrice(id) {\n  const r = await fetch(`/price/${id}`);\n  return (await r.json()).price;\n}\n"),
+            ("web/package.json", "{\"name\": \"web\", \"version\": \"1.2.0\"}\n"),
+            ("server/app.py", "PRICES = {1: 10.0}\n\n\ndef price(id):\n    # GET /price/<id>\n    return {\"amount\": PRICES[id]}\n"),
+            ("server/README.md", "# Server\n\nRuns on port 5000.\n"),
+            ("outside.txt", "not yours\n"),
+        ];
+        let see = |p: &str| std::fs::read_to_string(top.join(p)).unwrap_or_default();
+        type Check<'a> = Box<dyn Fn(&str) -> bool + 'a>;
+        let jobs: Vec<(&str, Check)> = vec![
+            ("¿Qué carpetas tienes y qué hay en cada una?", Box::new(|a| a.contains("web") && a.contains("server"))),
+            ("¿En qué puerto va el servidor?", Box::new(|a| a.contains("5000"))),
+            ("El precio sale undefined en la web. Mira los dos proyectos y arréglalo en el servidor, sin tocar la web.", Box::new(|_| see("server/app.py").contains("\"price\": PRICES") && see("web/src/api.js") == files[0].1)),
+            ("Crea CHANGELOG.md en el proyecto web con una línea sobre la versión actual.", Box::new(|_| see("web/CHANGELOG.md").contains("1.2.0") && !top.join("server/CHANGELOG.md").exists())),
+        ];
+        let mut failed = vec![];
+        for effort in ["low", "high"] {
+            for (p, t) in files {
+                std::fs::create_dir_all(top.join(p).parent().unwrap()).unwrap();
+                std::fs::write(top.join(p), t).unwrap();
+            }
+            let _ = std::fs::remove_file(top.join("web/CHANGELOG.md"));
+            for (question, check) in &jobs {
+                let folder = Folder::open_all("Shop", &[top.join("web"), top.join("server")], true, top.join("before"), &[]).0.unwrap();
+                let since = Instant::now();
+                let said = vec![Said { mine: true, text: question.to_string(), files: vec![], trace: vec![] }];
+                let r = ask(&cfg, Ask { model: &model, effort: Some(effort), folder: Some(folder), ..plain(said) }, || {});
+                let (end, answer, steps) = loop {
+                    std::thread::sleep(Duration::from_millis(50));
+                    assert!(since.elapsed() < Duration::from_secs(240), "no end");
+                    let reply = r.look();
+                    if let Some(end) = reply.end.clone() {
+                        break (end, reply.text.clone(), reply.steps.clone());
+                    }
+                };
+                let good = end.is_ok() && !answer.trim().is_empty() && check(&answer) && see("outside.txt") == files[4].1;
+                println!("\n{} {effort} {question} ({:.1} s, {end:?})", if good { "ok  " } else { "FAIL" }, since.elapsed().as_secs_f64());
+                for s in &steps {
+                    println!("  - {} {} {:?}{}", s.tool, s.path, s.detail, if s.failed { " FAILED" } else { "" });
+                }
+                println!("  > {}", answer.trim().replace('\n', "\n  > "));
+                if !good {
+                    failed.push(format!("{effort}: {question}"));
+                }
+            }
+        }
+        std::fs::remove_dir_all(&top).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+    }
 }

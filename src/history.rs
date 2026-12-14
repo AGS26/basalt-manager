@@ -20,7 +20,10 @@ pub struct Entry {
     pub used_before: u64,
     /// The last one it was used with: any model can go on with any chat.
     pub model: String,
-    /// The folder it works in, if any, and whether it can write there.
+    /// The workspace it works in, if it is one of the list.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub workspace: String,
+    /// The folder it works in, if any (the first one), and whether it can write there.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub folder: String,
     pub folder_write: bool,
@@ -170,7 +173,7 @@ mod tests {
     fn saved_and_back() {
         let dir = folder("history");
         assert!(list(&dir).is_empty());
-        let entry = |id: &str, title: &str, updated: &str| Entry { id: id.into(), title: title.into(), updated: updated.into(), used: 10, used_before: 4, model: "m".into(), folder: "C:/x".into(), folder_write: true };
+        let entry = |id: &str, title: &str, updated: &str| Entry { id: id.into(), title: title.into(), updated: updated.into(), used: 10, used_before: 4, model: "m".into(), folder: "C:/x".into(), workspace: "w1".into(), folder_write: true };
         let mut messages = vec![said(true, "línea 1\nlínea 2 \"ñ\""), Saved { thoughts: "mm".into(), thought_for: 2.5, note: "n".into(), ..said(false, "# a\n") }];
         let a = entry("20261213-100000", "a", "2026-12-13 10:00:00");
         save(&dir, &a, &mut messages).unwrap();
