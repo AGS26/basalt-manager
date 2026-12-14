@@ -30,7 +30,7 @@ Install it, get a model that fits your computer, find its fastest settings and c
 - **Finds good settings for you.** *Auto* works them out from your hardware; *Test* measures them. [More](#the-performance-test)
 - **Chats with the model**, also about your files or inside a folder of yours. [More](#the-chat)
 - **Updates Basalt and itself**, and lets you go back to an earlier version of Basalt. [More](#versions-of-basalt)
-- **Stays out of the way.** About 20 MB of RAM with the window open and 5 MB in the tray, so that the memory is left for the
+- **Stays out of the way.** About 35 MB of RAM with the window open and 5 MB in the tray, so that the memory is left for the
   model (measured on one computer, with Intel graphics; Windows keeps more memory reserved).
 
 In English and Spanish, dark or light, with other colors for color blindness. Up to 0.3.0 it was called *Basalt Manager*, and the
