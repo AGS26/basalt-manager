@@ -1,10 +1,12 @@
 //! A chat as a file to keep or to give to someone: a web page, which opens anywhere as it was seen, or Markdown, which is
-//! what the model writes. It has the questions and the replies; the thinking stays out.
+//! what the model writes. It has the questions and the replies; the thinking stays out. Both can be read back: the page
+//! carries the messages as data that is not shown, and the Markdown, comments that say where each one begins.
 
 use crate::history::Saved;
 use crate::i18n::{t, Lang};
 use crate::math;
 use pulldown_cmark::{html, CowStr, Event, Options, Parser, Tag, TagEnd};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub struct Chat {
@@ -12,8 +14,84 @@ pub struct Chat {
     /// "2026-12-14 13:07:20"
     pub at: String,
     pub model: String,
+    /// Tokens of the context it takes.
+    pub used: u64,
     pub messages: Vec<Saved>,
     pub lang: Lang,
+}
+
+/// What can be read back.
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct Portable {
+    pub used: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<Line>,
+}
+
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct Line {
+    pub mine: bool,
+    pub text: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
+}
+
+const DATA: (&str, &str) = ("<script type=\"application/json\" id=\"magma-chat\">", "</script>");
+const END: (&str, &str) = ("<!-- magma-chat ", " -->");
+const QUESTION: &str = "<!-- magma: question -->";
+const REPLY: &str = "<!-- magma: reply -->";
+/// More than any chat, so that a wrong file does not fill the memory.
+const MAX_SIZE: u64 = 64 << 20;
+
+/// The chat of a file written by `write`, and the context it took. None if it is not one.
+pub fn read(path: &Path) -> Option<(Vec<Saved>, u64)> {
+    if std::fs::metadata(path).ok()?.len() > MAX_SIZE {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).replace("\r\n", "\n");
+    let chat = parse(&text)?;
+    let saved = |l: Line| Saved { mine: l.mine, text: l.text, model: l.model, ..Default::default() };
+    Some((chat.messages.into_iter().map(saved).collect(), chat.used))
+}
+
+fn parse(text: &str) -> Option<Portable> {
+    let mut chat = match text.split_once(DATA.0) {
+        Some((_, rest)) => serde_json::from_str(rest.split_once(DATA.1)?.0).ok()?,
+        None => from_markdown(text),
+    };
+    chat.messages.retain(|m| !m.text.trim().is_empty());
+    chat.messages.iter().any(|m| m.mine).then_some(chat)
+}
+
+fn from_markdown(text: &str) -> Portable {
+    let mut chat = Portable::default();
+    let mut body: Vec<&str> = vec![];
+    let close = |chat: &mut Portable, body: &mut Vec<&str>| {
+        let Some(m) = chat.messages.last_mut() else { return body.clear() };
+        let who = body.first().map_or("", |l| l.trim().trim_matches('*'));
+        let all = body.get(1..).unwrap_or_default().join("\n");
+        let all = all.trim();
+        // (the line between two messages)
+        m.text = all.strip_suffix("---").filter(|t| t.ends_with("\n\n")).unwrap_or(all).trim().to_string();
+        m.model = if m.mine { String::new() } else { who.to_string() };
+        body.clear();
+    };
+    for line in text.lines() {
+        let mark = line.trim_end();
+        if mark == QUESTION || mark == REPLY {
+            close(&mut chat, &mut body);
+            chat.messages.push(Line { mine: mark == QUESTION, ..Default::default() });
+        } else if let Some(end) = mark.strip_prefix(END.0).and_then(|x| x.strip_suffix(END.1)) {
+            chat.used = serde_json::from_str::<Portable>(end).unwrap_or_default().used;
+            break;
+        } else {
+            body.push(line);
+        }
+    }
+    close(&mut chat, &mut body);
+    chat
 }
 
 /// Writes it with the format its name asks for.
@@ -92,14 +170,27 @@ impl Chat {
     pub fn markdown(&self) -> String {
         let mut out = format!("# {}\n\n{} · Magma\n", self.title, self.date());
         for m in &self.messages {
-            out += &format!("\n---\n\n**{}**\n\n", self.who(m));
+            let mark = if m.mine { QUESTION } else { REPLY };
+            out += &format!("\n---\n\n{mark}\n**{}**\n\n", self.who(m));
             if let Some(files) = self.files(m) {
                 out += &format!("*{files}*\n\n");
             }
             out += m.text.trim();
             out.push('\n');
         }
-        out
+        out + &format!("\n{}{}{}\n", END.0, self.data(false), END.1)
+    }
+
+    /// The chat to read it back, as JSON that cannot close what it is inside of. The files of a message are only a line of
+    /// its text: they may not be in the other computer.
+    fn data(&self, whole: bool) -> String {
+        let line = |m: &Saved| {
+            let files = self.files(m).map(|f| format!("*{f}*\n\n")).unwrap_or_default();
+            Line { mine: m.mine, text: files + m.text.trim(), model: if m.mine { String::new() } else { self.who(m).into() } }
+        };
+        let messages = if whole { self.messages.iter().map(line).collect() } else { vec![] };
+        let json = serde_json::to_string(&Portable { used: self.used, messages }).unwrap_or_default();
+        json.replace('<', "\\u003c").replace('>', "\\u003e")
     }
 
     pub fn page(&self) -> String {
@@ -118,8 +209,11 @@ impl Chat {
         let title = escape(&self.title);
         format!(
             "<!DOCTYPE html>\n<html lang=\"{lang}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-             <title>{title}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n<header>\n<h1>{title}</h1>\n<p>{} · Magma</p>\n</header>\n{body}</body>\n</html>\n",
-            escape(self.date())
+             <title>{title}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n<header>\n<h1>{title}</h1>\n<p>{} · Magma</p>\n</header>\n{body}{}{}{}\n</body>\n</html>\n",
+            escape(self.date()),
+            DATA.0,
+            self.data(true),
+            DATA.1
         )
     }
 }
@@ -148,7 +242,7 @@ mod tests {
         let file = Attached { path: "C:/secret/budget.pdf".into(), name: "budget.pdf".into(), size: 1, kind: Kind::Document };
         let mine = Saved { mine: true, text: question.into(), files: vec![file], ..Default::default() };
         let reply = Saved { text: reply.into(), thoughts: "hidden thinking".into(), model: "Qwen4".into(), ..Default::default() };
-        Chat { title: "A <title>".into(), at: "2026-12-14 13:07:20".into(), model: "Other".into(), messages: vec![mine, reply], lang: Lang::En }
+        Chat { title: "A <title>".into(), at: "2026-12-14 13:07:20".into(), model: "Other".into(), used: 1234, messages: vec![mine, reply], lang: Lang::En }
     }
 
     #[test]
@@ -169,7 +263,37 @@ mod tests {
     #[test]
     fn a_reply_cannot_change_the_page() {
         let page = chat("<script>a()</script>", "<script>b()</script>\n\nHi <img src=x onerror=c()> [x](javascript:d()) ![y](file:///e)").page();
-        assert!(!page.contains("<script") && !page.contains("<img") && !page.contains("javascript:") && !page.contains("file:///"), "{page}");
+        assert_eq!(page.matches("<script").count(), 1, "the data of the chat");
+        assert_eq!(page.matches("</script").count(), 1);
+        let page = page.split_once(DATA.0).unwrap().0;
+        assert!( !page.contains("<img") && !page.contains("javascript:") && !page.contains("file:///"), "{page}");
+    }
+
+    #[test]
+    fn back_from_a_file() {
+        let dir = std::env::temp_dir().join(format!("magma-test-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reply = "**Yes** </script> -->\n\n---\n\nand `<b>`\n\n---";
+        let mut c = chat("1 < 2?\n\n# not a title", reply);
+        c.messages.push(Saved { mine: true, text: "¿Más?".into(), ..Default::default() });
+        for name in ["a.html", "a.md"] {
+            let path = dir.join(name);
+            write(&path, &c).unwrap();
+            // (another program may have changed the ends of the lines)
+            std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace('\n', "\r\n")).unwrap();
+            let (back, used) = read(&path).unwrap();
+            assert_eq!((back.len(), used), (3, 1234), "{name}");
+            assert_eq!((back[0].mine, back[0].text.as_str()), (true, "*Files: budget.pdf*\n\n1 < 2?\n\n# not a title"));
+            assert_eq!((back[1].mine, back[1].model.as_str(), back[1].text.as_str()), (false, "Qwen4", reply), "{name}");
+            assert_eq!((back[2].mine, back[2].text.as_str()), (true, "¿Más?"));
+            assert!(back.iter().all(|m| m.files.is_empty() && m.thoughts.is_empty()));
+        }
+        for text in ["", "# Notes\n\nhello", "<html></html>", "<script type=\"application/json\" id=\"magma-chat\">{", "<!-- magma: reply -->\n**x**\n\nalone"] {
+            std::fs::write(dir.join("b.md"), text).unwrap();
+            assert!(read(&dir.join("b.md")).is_none(), "{text}");
+        }
+        assert!(read(&dir.join("missing.md")).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

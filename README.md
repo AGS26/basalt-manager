@@ -94,7 +94,8 @@ With Basalt running, the **Chat** button opens a small window to talk to the mod
   programs, paths outside the folder are refused, and a copy of each file is kept before its first change.
 - **Another model or context** without leaving: click the name of the model. Basalt restarts and the chat is kept.
 - **When the context is almost full**, the model can sum up the chat to continue in a new one.
-- **Export** a chat as a web page or as Markdown, without the thinking and with only the names of the files.
+- **Export** a chat as a web page or as Markdown, without the thinking and with only the names of the files, and **import** it
+  from the history, also on another computer.
 - **Privacy**: the chat only talks to your Basalt. Chats are saved on your disk, without encryption, in the folder `chats` beside
   `magma.json`. Turn that off in Settings → Chat, or use an incognito chat, which Magma does not save.
 
@@ -324,7 +325,7 @@ src/
   attach.rs       files that go with a message
   folder.rs       the folder of a chat: the tools of the model and what keeps them safe
   history.rs      the saved chats
-  export.rs       a chat as a web page or Markdown
+  export.rs       a chat as a web page or Markdown, and back
   launcher.rs     build the command line, start, stop safely, logs
   controller.rs   background thread: polling, start/stop/test commands, state snapshot
   memory.rs       VRAM/RAM estimate from the model file header, corrected with Basalt's own log

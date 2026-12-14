@@ -218,44 +218,28 @@ impl BasaltApp {
         }
     }
 
-    /// Limit of each slider (context: 128K…1M; the real ceiling depends on the model and the memory).
+    /// Limit of each slider: another one with its value beside it and, for the context, a button for the recommended one (the
+    /// real ceiling depends on the model and the memory).
     fn slider_limits(&mut self, ui: &mut egui::Ui) -> bool {
         let lang = self.lang;
         let mut changed = false;
         let max = self.cfg.model_max_context();
         let best = self.best_context;
         for o in self.cfg.options.iter_mut().filter(|o| o.widget == "slider") {
-            let limits: Vec<u64> = o.limit_choices().into_iter().filter(|l| o.key != "context" || *l <= max).collect();
-            if limits.is_empty() {
+            let is_context = o.key == "context";
+            let stops = o.limit_stops(if is_context { max } else { u64::MAX });
+            if stops.len() < 2 {
                 continue;
             }
             let name = option_label(lang, o);
             section(ui, &t(lang, "menu_limit").replace("{}", if lang == Lang::Es { name.to_lowercase() } else { name }.as_str()));
-            let current: u64 = o.limit.trim().parse().unwrap_or(*limits.last().unwrap());
-            let auto = o.key == "context" && !o.fixed_limit;
-            ui.horizontal_wrapped(|ui| {
-                if o.key == "context" {
-                    let text = if auto { format!("Auto ({})", short_tokens(&o.limit)) } else { "Auto".into() };
-                    if chip(ui, &text, auto).clicked() && !auto {
-                        o.fixed_limit = false;
-                        self.limit_for.clear(); // calculated again
-                        changed = true;
-                    }
-                }
-                for l in limits {
-                    let chosen = current == l && !auto;
-                    if chip(ui, &short_tokens(&l.to_string()), chosen).clicked() && !chosen {
-                        o.limit = l.to_string();
-                        o.fixed_limit = true;
-                        if o.value.trim().parse::<u64>().map_or(false, |v| v > l) {
-                            o.value = l.to_string();
-                        }
-                        changed = true;
-                    }
-                }
-            });
+            let rest = if is_context { best } else { None };
+            if limit_row(ui, lang, o, &stops, is_context, rest) {
+                self.limit_for.clear(); // calculated again
+                changed = true;
+            }
             let note = match best {
-                _ if o.key != "context" => String::new(),
+                _ if !is_context => String::new(),
                 Some(b) if b < max => t(lang, "limit_note").replace("{best}", &short_tokens(&b.to_string())),
                 Some(_) => t(lang, "limit_note_all").into(),
                 None => t(lang, "limit_note_model").into(), // still finding out
@@ -722,4 +706,93 @@ fn path_field(ui: &mut egui::Ui, lang: Lang, label: &str, value: &mut String, fo
         ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
     });
     clicked
+}
+
+/// Slider, value and, if the limit can be calculated (`can_auto`), the button that goes back to the recommended one, `best`.
+/// Returns whether it changed.
+fn limit_row(ui: &mut egui::Ui, lang: Lang, o: &mut config::LaunchOption, stops: &[u64], can_auto: bool, best: Option<u64>) -> bool {
+    const BOX: f32 = 84.0;
+    const AUTO: f32 = 104.0;
+    let auto = can_auto && !o.fixed_limit;
+    let now = o.limit.trim().parse().unwrap_or(stops[stops.len() - 1]);
+    let rest = can_auto.then(|| best.unwrap_or(now));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        // empty: the recommended one, where the knob rests
+        let set = if auto { String::new() } else { now.to_string() };
+        // (what is being dragged is only set when it is released)
+        let dragging = ui.make_persistent_id(("limit", &o.key));
+        let mut limit = ui.data_mut(|d| d.remove_temp(dragging)).unwrap_or_else(|| set.clone());
+        let width = ui.available_width() - BOX - 8.0 - if can_auto { AUTO + 8.0 } else { 0.0 };
+        let key = format!("limit-{}", o.key);
+        let mut new = slider(ui, &key, &mut limit, &Scale::Stops(stops), rest, width, true);
+        new |= amount_box(ui, lang, &key, &mut limit, "tokens", can_auto.then_some("Auto"), Vec2::new(BOX, 26.0), true);
+        if can_auto {
+            let text = match rest {
+                Some(r) if auto => format!("Auto ({})", short_tokens(&r.to_string())),
+                _ => "Auto".into(),
+            };
+            let place = ui.allocate_ui_with_layout(Vec2::new(AUTO, 26.0), Layout::right_to_left(Align::Center), |ui| chip(ui, &text, auto));
+            if place.inner.clicked() && !auto {
+                limit.clear();
+                new = true;
+            }
+        }
+        if new {
+            o.set_limit(&limit, stops);
+        } else if limit != set {
+            ui.data_mut(|d| d.insert_temp(dragging, limit));
+        }
+        new
+    })
+    .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers, PointerButton};
+
+    #[test]
+    fn the_limit_with_the_mouse_and_the_keyboard() {
+        const WIDTH: f32 = 520.0;
+        let ctx = egui::Context::default();
+        crate::ui::load_fonts(&ctx, 0);
+        let mut o = Config::default().option("context").unwrap().clone();
+        (o.value, o.limit, o.fixed_limit) = ("65536".into(), "131072".into(), false);
+        let stops = o.limit_stops(1_048_576);
+        let mut time = 0.0;
+        let mut frame = |o: &mut config::LaunchOption, events: Vec<Event>| {
+            time += 0.05;
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(WIDTH, 60.0)));
+            let input = egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() };
+            let mut changed = false;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| changed |= limit_row(ui, Lang::En, o, &stops, true, Some(131_072)));
+            });
+            changed
+        };
+        let at = |x: f32| egui::pos2(x, 14.0);
+        let button = |x: f32, pressed: bool| vec![Event::PointerMoved(at(x)), Event::PointerButton { pos: at(x), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }];
+        // the bar: from 8 to the box, the button and their gaps
+        let bar = |t: f32| 8.0 + (WIDTH - 84.0 - 8.0 - 104.0 - 8.0 - 16.0) * t;
+        frame(&mut o, vec![]);
+        // dragged: set when it is released, also if the last movement came before
+        frame(&mut o, button(bar(0.25), true));
+        assert!(!frame(&mut o, vec![Event::PointerMoved(at(bar(0.4)))]));
+        assert!(!frame(&mut o, vec![Event::PointerMoved(at(bar(0.5)))]) && !o.fixed_limit);
+        assert!(frame(&mut o, button(bar(0.5), false)));
+        assert_eq!((o.limit.as_str(), o.fixed_limit), ("262144", true));
+        // typed
+        frame(&mut o, button(WIDTH - 104.0 - 8.0 - 42.0, true));
+        frame(&mut o, button(WIDTH - 104.0 - 8.0 - 42.0, false));
+        frame(&mut o, vec![]);
+        frame(&mut o, vec![Event::Text("200K".into())]);
+        let enter = Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let changed = frame(&mut o, vec![enter]) | frame(&mut o, vec![]);
+        assert!(changed && o.limit == "204800" && o.fixed_limit, "{}", o.limit);
+        // and back to the recommended one
+        frame(&mut o, button(WIDTH - 20.0, true));
+        assert!(frame(&mut o, button(WIDTH - 20.0, false)) && !o.fixed_limit);
+    }
 }

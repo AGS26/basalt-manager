@@ -529,6 +529,7 @@ pub(super) enum Want {
 
 enum Choice {
     New,
+    Import,
     Open(String),
     Ask(Option<String>),
     Delete(String),
@@ -573,6 +574,8 @@ pub(super) struct ChatView {
     choosing: Arc<AtomicBool>,
     /// How the last export went: the reason if it could not be written.
     exported: Arc<Mutex<Option<Result<(), String>>>>,
+    /// Files chosen to import.
+    imports: Arc<Mutex<Vec<PathBuf>>>,
     /// Waiting for a photo; true: not any more.
     photo: Option<Arc<AtomicBool>>,
     /// Ctrl+V was pressed in the previous frame.
@@ -715,6 +718,7 @@ impl ChatView {
             inbox: Default::default(),
             choosing: Default::default(),
             exported: Default::default(),
+            imports: Default::default(),
             photo: None,
             pasting: false,
             running: None,
@@ -1116,6 +1120,10 @@ impl ChatView {
             Some(Err(e)) => self.refused = Some(self.t("chat_not_exported").replace("{error}", &e)),
             None => {}
         }
+        let imports = std::mem::take(&mut *self.imports.lock().unwrap_or_else(|e| e.into_inner()));
+        if !imports.is_empty() {
+            self.import(ctx, &imports);
+        }
         let pasting = ctx.input(|i| i.focused) && platform::pasting();
         if pasting && !std::mem::replace(&mut self.pasting, pasting) {
             self.refused = None;
@@ -1143,6 +1151,44 @@ impl ChatView {
         let _ = std::thread::Builder::new().name("chat-files".into()).spawn(choose);
     }
 
+    /// Asks for exported chats, in a thread of its own.
+    fn choose_imports(&mut self, ctx: &egui::Context) {
+        if self.choosing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (imports, choosing, ctx, id, lang) = (self.imports.clone(), self.choosing.clone(), ctx.clone(), ctx.viewport_id(), self.server.lang);
+        let choose = move || {
+            let window = rfd::FileDialog::new().set_title(t(lang, "chat_import_hint")).add_filter(t(lang, "chat_import_files"), &["html", "htm", "md"]);
+            imports.lock().unwrap_or_else(|e| e.into_inner()).extend(window.pick_files().unwrap_or_default());
+            choosing.store(false, Ordering::SeqCst);
+            ctx.request_repaint_of(id);
+        };
+        let _ = std::thread::Builder::new().name("chat-import".into()).spawn(choose);
+    }
+
+    /// Each one becomes a new chat, saved like any other; the last one stays open.
+    fn import(&mut self, ctx: &egui::Context, files: &[PathBuf]) {
+        let (mut done, mut wrong) = (false, vec![]);
+        for path in files {
+            let Some((saved, used)) = export::read(path) else {
+                wrong.push(path.file_name().unwrap_or_default().to_string_lossy().to_string());
+                continue;
+            };
+            self.leave_incognito();
+            self.folder = None;
+            self.new_chat();
+            self.show_saved(ctx, saved);
+            (self.used, self.used_before) = (used, used);
+            self.store();
+            done = true;
+        }
+        self.panel = None;
+        self.tip = done.then_some("chat_imported");
+        if !wrong.is_empty() {
+            self.refused = Some(self.t("chat_not_imported").replace("{file}", &wrong.join(", ")));
+        }
+    }
+
     /// Asks where, and writes the whole chat there (see `export.rs`), in a thread of its own.
     fn export(&mut self, ctx: &egui::Context) {
         let messages: Vec<Saved> = self.messages.iter().filter(|m| m.mine || !m.is_empty()).map(Message::to_saved).collect();
@@ -1152,7 +1198,7 @@ impl ChatView {
         (self.refused, self.tip) = (None, None);
         let lang = self.server.lang;
         let (title, at, model) = (history::title(&messages), platform::local_timestamp().1, self.server.name.clone());
-        let chat = export::Chat { title, at, model, messages, lang };
+        let chat = export::Chat { title, at, model, used: self.used, messages, lang };
         let (exported, choosing, ctx, id) = (self.exported.clone(), self.choosing.clone(), ctx.clone(), ctx.viewport_id());
         let save = move || {
             let window = rfd::FileDialog::new().add_filter(t(lang, "export_page"), &["html"]).add_filter("Markdown", &["md"]);
@@ -1349,16 +1395,20 @@ impl ChatView {
         };
         self.folder = None;
         self.new_chat();
+        self.show_saved(ctx, saved);
+        (self.id, self.used, self.used_before) = (Some(entry.id), entry.used, entry.used_before);
+        if !entry.folder.is_empty() {
+            self.open_folder(std::path::Path::new(&entry.folder), entry.folder_write);
+        }
+    }
+
+    fn show_saved(&mut self, ctx: &egui::Context, saved: Vec<Saved>) {
         self.messages = saved.into_iter().map(Message::from_saved).collect();
         for m in &self.messages {
             fonts_for(ctx, &m.text);
             if m.doc.formulas {
                 fonts_for(ctx, SYMBOLS);
             }
-        }
-        (self.id, self.used, self.used_before) = (Some(entry.id), entry.used, entry.used_before);
-        if !entry.folder.is_empty() {
-            self.open_folder(std::path::Path::new(&entry.folder), entry.folder_write);
         }
     }
 
@@ -1825,6 +1875,14 @@ impl ChatView {
             if resp.clicked() {
                 choice = Some(Choice::New);
             }
+            let import = Rect::from_min_size(Pos2::new(new.left() - 96.0, new.top()), Vec2::new(88.0, 32.0));
+            let resp = ui.interact(import, egui::Id::new("chat-import"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t(lang, "chat_import_hint"));
+            let (back, edge) = if resp.hovered() { (alpha(accent(), 30), accent()) } else { (Color32::TRANSPARENT, alpha(accent(), 115)) };
+            ui.painter().rect(import, 7.0, back, Stroke::new(1.0f32, edge), egui::StrokeKind::Inside);
+            ui.painter().text(import.center(), Align2::CENTER_CENTER, t(lang, "chat_import"), semibold(13.0), fg());
+            if resp.clicked() {
+                choice = Some(Choice::Import);
+            }
             let middle = Pos2::new(rect.center().x, rect.top() + HEAD + extra + ROW / 2.0 - 4.0);
             if !saving {
                 let at = Pos2::new(rect.left() + 18.0, rect.top() + HEAD + 8.0);
@@ -1849,6 +1907,7 @@ impl ChatView {
         });
         match choice {
             Some(Choice::New) => self.new_chat(),
+            Some(Choice::Import) => self.choose_imports(ctx),
             Some(Choice::Open(id)) => self.open_saved(ctx, &id),
             Some(Choice::Delete(id)) => self.delete_saved(&id),
             Some(Choice::Ask(id)) => {
@@ -2874,6 +2933,25 @@ mod tests {
         assert!(w.view.panel.is_none());
         w.view.open_saved(&ctx, "nothing");
         assert!(w.view.refused.is_some());
+    }
+
+    #[test]
+    fn an_exported_chat_comes_back() {
+        let mut w = Window::new(Phase::Running);
+        talk(&mut w, "First", "One");
+        w.view.used = 900;
+        let messages = w.view.messages.iter().map(Message::to_saved).collect();
+        let file = w.view.dir.with_extension("html");
+        let chat = export::Chat { title: "First".into(), at: "2026-12-14 10:00:00".into(), model: "M".into(), used: 900, messages, lang: Lang::En };
+        export::write(&file, &chat).unwrap();
+        w.view.new_chat();
+        let ctx = w.ctx.clone();
+        w.view.enter_incognito();
+        w.view.import(&ctx, &[file.clone(), w.view.dir.join("none.md")]);
+        assert_eq!(texts(&w), ["First", "One"]);
+        assert!(w.view.behind.is_none() && w.view.used == 900 && w.view.tip.is_some() && w.view.refused.is_some());
+        assert_eq!(titles(&w), ["First", "First"], "a new one, beside the one it came from");
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

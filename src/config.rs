@@ -272,7 +272,7 @@ impl LaunchOption {
             || !more_options().iter().any(|o| o.key == self.key)
     }
 
-    /// Numeric slider values that do not exceed the limit.
+    /// Numeric slider values that do not exceed the limit. A limit set by hand between two of them is one more.
     pub fn slider_stops(&self) -> Vec<u64> {
         let limit: u64 = self.limit.trim().parse().unwrap_or(u64::MAX);
         let all: Vec<u64> = self
@@ -283,12 +283,30 @@ impl LaunchOption {
         if all.len() != self.choices.len() {
             return vec![];
         }
-        all.into_iter().filter(|v| *v <= limit).collect()
+        let mut stops: Vec<u64> = all.iter().copied().filter(|v| *v <= limit).collect();
+        if !stops.is_empty() && !stops.contains(&limit) && all.iter().any(|v| *v > limit) {
+            stops.push(limit);
+        }
+        stops
     }
 
-    /// Selectable limits: every value except the two smallest (with 32K…1M: 128K…1M).
-    pub fn limit_choices(&self) -> Vec<u64> {
-        self.all_stops().into_iter().skip(2).collect()
+    /// Where the slider of the limit stops, up to `max`: every value but the smallest (with 32K…1M: 64K…1M), as the slider
+    /// of the value needs some room.
+    pub fn limit_stops(&self, max: u64) -> Vec<u64> {
+        self.all_stops().into_iter().skip(1).filter(|l| *l <= max).collect()
+    }
+
+    /// The limit chosen by hand, or "" for the recommended one, which is calculated later.
+    pub fn set_limit(&mut self, limit: &str, stops: &[u64]) {
+        let (Some(least), Some(most)) = (stops.first(), stops.last()) else { return };
+        self.fixed_limit = false;
+        if let Ok(l) = limit.trim().parse::<u64>() {
+            let l = l.clamp(*least, *most);
+            (self.limit, self.fixed_limit) = (l.to_string(), true);
+            if self.value.trim().parse::<u64>().is_ok_and(|v| v > l) {
+                self.value = l.to_string();
+            }
+        }
     }
 
     /// The numeric choices, whatever the limit.
@@ -1412,6 +1430,23 @@ mod tests {
         for o in more_options() {
             assert!(!args.contains(&o.flag) || o.flag == "--alias", "{}", o.flag);
         }
+    }
+
+    #[test]
+    fn a_limit_set_by_hand() {
+        let mut o = cfg().option("context").unwrap().clone();
+        o.value = "131072".into();
+        let stops = o.limit_stops(262_144);
+        assert_eq!(stops, [65_536, 131_072, 262_144]);
+        o.set_limit("100000", &stops);
+        assert_eq!((o.limit.as_str(), o.fixed_limit, o.value.as_str()), ("100000", true, "100000"));
+        assert_eq!(o.slider_stops(), [32_768, 65_536, 100_000]);
+        o.set_limit("9000000", &stops);
+        assert_eq!((o.limit.as_str(), o.value.as_str()), ("262144", "100000"));
+        o.set_limit("1", &stops);
+        assert_eq!(o.limit, "65536");
+        o.set_limit("", &stops);
+        assert!(!o.fixed_limit && o.limit == "65536", "until it is calculated");
     }
 
     #[test]
