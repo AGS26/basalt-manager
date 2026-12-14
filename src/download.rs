@@ -43,8 +43,7 @@ pub struct Job<'a> {
     pub sha256: &'a str,
 }
 
-/// HTTP agent for the Internet (api.rs has its own for the local server). On Linux there is no TLS backend yet:
-/// https URLs return an error.
+/// HTTP agent for the Internet (api.rs has its own for the local server). On Linux ureq uses rustls by itself.
 pub fn agent() -> Result<ureq::Agent, String> {
     let b = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
@@ -395,7 +394,6 @@ pub mod tests {
     }
 
     /// Real HTTPS, redirect and resume against GitHub (82 MB): `cargo test -- --ignored`
-    #[cfg(windows)]
     #[test]
     #[ignore = "needs the Internet"]
     fn github_release_asset() {

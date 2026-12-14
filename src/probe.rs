@@ -16,7 +16,7 @@ pub struct ProbeResult {
     pub flags: Option<HashSet<String>>,
 }
 
-/// Prepares a Command for the Basalt executable with the extended PATH (child only) and no window.
+/// Prepares a Command for the Basalt executable with no window and the folders of its libraries (for the child only).
 pub fn basalt_command(cfg: &Config, exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
     let dir = Path::new(&cfg.basalt_dir);
@@ -31,11 +31,12 @@ pub fn basalt_command(cfg: &Config, exe: &Path) -> Command {
         .collect();
     if !extra.is_empty() {
         let mut paths = extra;
-        if let Some(old) = std::env::var_os("PATH") {
-            paths.extend(std::env::split_paths(&old));
+        if let Some(old) = std::env::var_os(platform::LIBRARY_PATH) {
+            // (an empty one would be the current folder for the loader of Linux)
+            paths.extend(std::env::split_paths(&old).filter(|p| !p.as_os_str().is_empty()));
         }
         if let Ok(joined) = std::env::join_paths(paths) {
-            cmd.env("PATH", joined);
+            cmd.env(platform::LIBRARY_PATH, joined);
         }
     }
     platform::no_window(&mut cmd);

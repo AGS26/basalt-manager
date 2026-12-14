@@ -582,7 +582,6 @@ pub mod tests {
     }
 
     /// The real list and headers (a few MB): `cargo test -- --ignored`
-    #[cfg(windows)]
     #[test]
     #[ignore = "needs the Internet"]
     fn real_catalog() {

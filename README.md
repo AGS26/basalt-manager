@@ -37,7 +37,8 @@ In English and Spanish, dark or light, with other colors for color blindness. Up
 repository keeps that name.
 
 **You need** Windows 10 (1903) or 11, an NVIDIA Blackwell card (the RTX 50 series or the professional ones of its generation)
-with driver 580 or later, and a processor with AVX2. Linux is planned: the code compiles there, but it cannot be used yet.
+with driver 580 or later, and a processor with AVX2. Linux is on its way: there it already starts,
+stops and chats with a Basalt that is installed, but it cannot install one yet and there is nothing to download.
 
 ## Getting started
 
@@ -317,9 +318,11 @@ linker, the Windows SDK and `rc.exe`, which embeds the icon).
 
 ```
 cargo test
-cargo check --target x86_64-unknown-linux-gnu   # the Linux side compiles
-cargo build --release                           # target/release/Magma.exe
+cargo build --release    # target/release/Magma.exe
 ```
+
+On Linux the same commands need a C compiler (`gcc`), for the cryptography of HTTPS. Because of it the Linux side cannot be checked
+from Windows with `--target`: WSL does.
 
 ## Project layout
 

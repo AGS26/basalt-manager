@@ -47,13 +47,13 @@ pub fn path_in(child: &Path, dir: &Path) -> bool {
     !d.is_empty() && (c == d || c.starts_with(&(d + "/")))
 }
 
-/// The highest process in the parent chain of `pid` whose executable is inside `dir`.
+/// The highest process in the parent chain of `pid` that runs something inside `dir` (see `runs_from`).
 pub fn top_owned_ancestor(pid: u32, dir: &Path, procs: &[ProcInfo]) -> Option<u32> {
     let mut top = None;
     let mut cur = Some(pid);
     for _ in 0..16 {
         let Some(p) = cur else { break };
-        if exe_path(p).map_or(false, |e| path_in(&e, dir)) {
+        if runs_from(p, dir) {
             top = Some(p);
         }
         cur = procs

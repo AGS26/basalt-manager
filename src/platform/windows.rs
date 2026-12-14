@@ -83,6 +83,19 @@ pub fn exe_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
+/// Is its executable inside `dir`?
+pub fn runs_from(pid: u32, dir: &std::path::Path) -> bool {
+    exe_path(pid).is_some_and(|e| super::path_in(&e, dir))
+}
+
+/// What finds the libraries of a program besides its own folder.
+pub const LIBRARY_PATH: &str = "PATH";
+
+/// Where a font of the system is.
+pub fn font_file(name: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts").join(name))
+}
+
 pub fn process_alive(pid: u32) -> bool {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -194,6 +207,11 @@ pub fn map_file(path: &std::path::Path) -> Option<&'static [u8]> {
         CloseHandle(map); // the view keeps it
         (!view.Value.is_null()).then(|| std::slice::from_raw_parts(view.Value as *const u8, len))
     }
+}
+
+/// The rows of the fonts of Windows are good as they are.
+pub fn map_font(path: &std::path::Path, _row: (f32, f32)) -> Option<&'static [u8]> {
+    map_file(path)
 }
 
 /// Build of Windows: 18362 is 10 1903, 22000 the first 11.

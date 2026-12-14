@@ -59,6 +59,8 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# HTTPS with rustls: no OpenSSL, whose version changes from one distribution to another; the certificates are those of the system
+ureq = { version = "2", default-features = false, features = ["json", "tls", "native-certs"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 
 [build-dependencies]

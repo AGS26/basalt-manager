@@ -2665,6 +2665,12 @@ mod tests {
             }
         }
 
+        /// Enter, in one frame: on Linux the port refuses at once, and in the next one the reply would already have failed.
+        fn send(&mut self) {
+            let key = Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            self.frame(vec![key], Modifiers::NONE);
+        }
+
         fn write(&mut self, text: &str) {
             self.frame(vec![Event::Text(text.into())], Modifiers::NONE);
         }
@@ -2829,7 +2835,7 @@ mod tests {
         assert!(w.view.editing() && w.view.problem.is_some());
         assert_eq!((texts(&w), w.view.input.contains('!')), (vec!["q1", "a1"], true));
         // and with one, the old ones are gone
-        w.key(Key::Enter, Modifiers::NONE);
+        w.send();
         w.view.running = Some(Request::demo("", "a3", None));
         w.frame(vec![], Modifiers::NONE);
         w.view.finish();
@@ -3652,7 +3658,7 @@ mod tests {
         drop(&mut w, vec![file("c.mp3", b"ID3")]);
         assert!(w.view.files.len() == 2 && w.view.refused.as_ref().unwrap().contains("c.mp3"));
         // without a word, and as nobody answers they come back
-        w.key(Key::Enter, Modifiers::NONE);
+        w.send();
         assert!(w.view.running.is_some() && w.view.files.is_empty() && w.view.refused.is_none());
         for _ in 0..200 {
             if w.view.running.is_none() {

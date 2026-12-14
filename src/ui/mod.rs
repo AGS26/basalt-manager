@@ -35,22 +35,51 @@ pub fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((rgba, info.width, info.height))
 }
 
-/// Scripts the usual fonts do not have: (first and last characters, fonts of Windows that do, the first one found is used).
+/// Letters of the app: those of Windows or the usual ones of Linux, the first one found, and their semibold (the first one found).
+/// Without any, those of egui. The number is their size: the windows were measured with Segoe UI, and Noto and Open Sans are wider.
+const LETTERS: [(&str, &[&str], f32); 7] = [
+    ("segoeui.ttf", &["seguisb.ttf", "segoeuib.ttf"], 1.0),
+    ("NotoSans-Regular.ttf", &["NotoSans-SemiBold.ttf", "NotoSans-Medium.ttf", "NotoSans-Bold.ttf"], 0.965),
+    ("NotoSans[wght].ttf", &[], 0.965),
+    ("OpenSans-Regular.ttf", &["OpenSans-SemiBold.ttf", "OpenSans-Semibold.ttf", "OpenSans-Bold.ttf"], 0.965),
+    ("Ubuntu-R.ttf", &["Ubuntu-M.ttf"], 1.0),
+    ("Ubuntu[wdth,wght].ttf", &[], 1.0),
+    ("LiberationSans-Regular.ttf", &["LiberationSans-Bold.ttf"], 1.0),
+];
+/// Rows of those of Linux, over and under the line: as tall as with Segoe UI, or a scroll bar would appear in the main window.
+const ROW: (f32, f32) = (1.079, 0.251);
+/// Letters of the code, with their size: those of Linux are wider than Consolas.
+const CODE: [(&str, f32); 7] = [
+    ("CascadiaMono.ttf", 1.0),
+    ("consola.ttf", 1.0),
+    ("NotoSansMono-Regular.ttf", 0.92),
+    ("NotoSansMono[wght].ttf", 0.92),
+    ("Hack-Regular.ttf", 0.92),
+    ("DejaVuSansMono.ttf", 0.92),
+    ("LiberationMono-Regular.ttf", 0.92),
+];
+
+/// Their rows on Linux, as tall as those of Consolas.
+const CODE_ROW: (f32, f32) = (0.93, 0.24);
+
+/// Scripts the usual fonts do not have: (first and last characters, fonts of Windows and Linux that do, the first one found is used).
 /// Those of the last ones go before the fonts of egui, that also have some, less clear. They are large, so each one is loaded when a text needs it.
 const SCRIPTS: [(&[(char, char)], &[&str]); 6] = [
     // Chinese and Japanese
-    (&[('\u{2e80}', '\u{312f}'), ('\u{31a0}', '\u{9fff}'), ('\u{f900}', '\u{faff}'), ('\u{ff00}', '\u{ffef}')], &["msyh.ttc", "YuGothR.ttc", "msgothic.ttc"]),
+    (&[('\u{2e80}', '\u{312f}'), ('\u{31a0}', '\u{9fff}'), ('\u{f900}', '\u{faff}'), ('\u{ff00}', '\u{ffef}')], &["msyh.ttc", "YuGothR.ttc", "msgothic.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJKsc-Regular.otf", "wqy-microhei.ttc", "wqy-zenhei.ttc", "DroidSansFallbackFull.ttf"]),
     // Korean
-    (&[('\u{1100}', '\u{11ff}'), ('\u{3130}', '\u{318f}'), ('\u{ac00}', '\u{d7af}')], &["malgun.ttf"]),
+    (&[('\u{1100}', '\u{11ff}'), ('\u{3130}', '\u{318f}'), ('\u{ac00}', '\u{d7af}')], &["malgun.ttf", "NotoSansCJK-Regular.ttc", "NotoSansCJKkr-Regular.otf", "NanumGothic.ttf"]),
     // arrows, mathematics and other symbols
-    (&[('\u{2100}', '\u{214f}'), ('\u{2190}', '\u{2bff}'), ('\u{1d400}', '\u{1d7ff}')], &["seguisym.ttf"]),
+    (&[('\u{2100}', '\u{214f}'), ('\u{2190}', '\u{2bff}'), ('\u{1d400}', '\u{1d7ff}')], &["seguisym.ttf", "DejaVuSans.ttf", "NotoSansMath-Regular.ttf", "NotoSansSymbols2-Regular.ttf"]),
     // emojis (in one colour: egui does not draw the others)
-    (&[('\u{2600}', '\u{27bf}'), ('\u{1f000}', '\u{1faff}')], &["seguiemj.ttf"]),
+    (&[('\u{2600}', '\u{27bf}'), ('\u{1f000}', '\u{1faff}')], &["seguiemj.ttf", "NotoEmoji-Regular.ttf", "NotoEmoji[wght].ttf", "Symbola.ttf"]),
     // Thai and Lao
-    (&[('\u{0e00}', '\u{0eff}')], &["LeelawUI.ttf", "tahoma.ttf"]),
+    (&[('\u{0e00}', '\u{0eff}')], &["LeelawUI.ttf", "tahoma.ttf", "NotoSansThai-Regular.ttf", "NotoSansThai[wdth,wght].ttf", "Loma.ttf"]),
     // Amharic and the other languages of Ethiopia
-    (&[('\u{1200}', '\u{139f}'), ('\u{2d80}', '\u{2ddf}'), ('\u{ab00}', '\u{ab2f}')], &["ebrima.ttf"]),
+    (&[('\u{1200}', '\u{139f}'), ('\u{2d80}', '\u{2ddf}'), ('\u{ab00}', '\u{ab2f}')], &["ebrima.ttf", "NotoSansEthiopic-Regular.ttf", "NotoSansEthiopic[wdth,wght].ttf", "AbyssinicaSIL-Regular.ttf"]),
 ];
+/// Position of the symbols in `SCRIPTS`. On Linux they are always loaded: the app has arrows, and only the letters of Windows have them.
+const SIGNS: usize = 2;
 /// Position of Thai in `SCRIPTS`.
 const THAI: usize = 4;
 
@@ -144,33 +173,30 @@ pub(crate) fn fonts_for(ctx: &egui::Context, text: &str) {
 /// `scripts`: those wanted besides the usual ones (see `SCRIPTS`).
 fn load_fonts(ctx: &egui::Context, scripts: u8) {
     let mut fonts = FontDefinitions::default();
-    let dir = if cfg!(windows) {
-        std::env::var("WINDIR")
-            .map(|w| std::path::PathBuf::from(w).join("Fonts"))
-            .unwrap_or_default()
-    } else {
-        std::path::PathBuf::new()
-    };
-    let try_load = |names: &[&str]| names.iter().find_map(|n| crate::platform::map_file(&dir.join(n)));
-    if let Some(b) = try_load(&["segoeui.ttf"]) {
+    let scripts = if cfg!(windows) { scripts } else { scripts | 1 << SIGNS };
+    let load = |name: &str| crate::platform::map_file(&crate::platform::font_file(name)?);
+    let with_row = |name: &str, row| crate::platform::map_font(&crate::platform::font_file(name)?, row);
+    let sized = |bytes, scale| Arc::new(FontData::from_static(bytes).tweak(egui::FontTweak { scale, ..Default::default() }));
+    let letters = LETTERS.iter().find_map(|(name, semibold, size)| Some((with_row(name, ROW)?, *semibold, *size)));
+    if let Some((b, _, size)) = letters {
         fonts
             .font_data
-            .insert("ui".into(), Arc::new(FontData::from_static(b)));
+            .insert("ui".into(), sized(b, size));
         fonts
             .families
             .entry(FontFamily::Proportional)
             .or_default()
             .insert(0, "ui".into());
     }
-    if let Some(b) = try_load(&["seguisb.ttf", "segoeuib.ttf"]) {
+    if let Some((b, size)) = letters.and_then(|l| Some((l.1.iter().find_map(|n| with_row(n, ROW))?, l.2))) {
         fonts
             .font_data
-            .insert("ui-semibold".into(), Arc::new(FontData::from_static(b)));
+            .insert("ui-semibold".into(), sized(b, size));
     }
-    if let Some(b) = try_load(&["CascadiaMono.ttf", "consola.ttf"]) {
+    if let Some((b, size)) = CODE.iter().find_map(|(name, size)| Some((with_row(name, CODE_ROW)?, *size))) {
         fonts
             .font_data
-            .insert("mono".into(), Arc::new(FontData::from_static(b)));
+            .insert("mono".into(), sized(b, size));
         fonts
             .families
             .entry(FontFamily::Monospace)
@@ -178,8 +204,11 @@ fn load_fonts(ctx: &egui::Context, scripts: u8) {
             .insert(0, "mono".into());
     }
     for (i, (_, files)) in SCRIPTS.iter().enumerate().filter(|(i, _)| scripts & (1 << i) != 0) {
-        let Some((name, bytes)) = files.iter().find_map(|f| Some((*f, crate::platform::map_file(&dir.join(f))?))) else { continue };
+        let Some((name, bytes)) = files.iter().find_map(|f| Some((*f, load(f)?))) else { continue };
         let mut font = FontData::from_static(bytes);
+        if name == "NotoSansCJK-Regular.ttc" {
+            font.index = 2; // it has five fonts, with the shapes of each country: those of China, as on Windows
+        }
         if i == 3 {
             // the emojis are larger than the letters
             font = font.tweak(egui::FontTweak { scale: 0.88, y_offset_factor: 0.08, ..Default::default() });
@@ -200,10 +229,11 @@ fn load_fonts(ctx: &egui::Context, scripts: u8) {
         high.iter_mut().filter(|n| **n == name).for_each(|n| *n = up.clone());
     }
     fonts.families.insert(high_marks(), high);
-    // the letters of the code in the middle of their row, for the field where it is written
+    // the letters of the code in the middle of their row, for the field where it is written (on Linux they already are)
+    let down = if cfg!(windows) { 0.16 } else { 0.0 };
     let low = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default().into_iter().filter_map(|name| {
         let font = fonts.font_data.get(&name)?;
-        let tweak = egui::FontTweak { y_offset_factor: font.tweak.y_offset_factor + 0.16, ..font.tweak };
+        let tweak = egui::FontTweak { y_offset_factor: font.tweak.y_offset_factor + down, ..font.tweak };
         let low = FontData { tweak, ..(**font).clone() };
         fonts.font_data.insert(format!("{name}-low"), Arc::new(low));
         Some(format!("{name}-low"))

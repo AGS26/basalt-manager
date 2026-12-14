@@ -32,7 +32,7 @@ pub struct Config {
     /// Python Basalt runs its server with (`--python`); empty = it looks for it (`.venv` in its folder, or the PATH).
     /// Written when changing the version of Basalt (versions.rs).
     pub python: String,
-    /// Folders prepended to the PATH of the Basalt process (e.g. CUDA DLLs). For the child only.
+    /// Folders of libraries for the Basalt process (those of CUDA), put first in its PATH or, on Linux, in its LD_LIBRARY_PATH.
     pub env_path_prepend: Vec<String>,
     /// Logs folder; empty = <basalt_dir>/logs.
     pub log_dir: String,

@@ -296,6 +296,19 @@ impl BasaltApp {
             }
         }
 
+        // Wayland does not let a program put itself in front: there, its button in the taskbar asks for attention
+        #[cfg(target_os = "linux")]
+        {
+            use egui::{UserAttentionType, ViewportCommand as Do, ViewportId};
+            let ctx = cc.egui_ctx.clone();
+            platform::when_asked_to_show(move || {
+                for c in [Do::Minimized(false), Do::Focus, Do::RequestUserAttention(UserAttentionType::Informational)] {
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, c);
+                }
+                ctx.request_repaint_of(ViewportId::ROOT);
+            });
+        }
+
         // opened by Windows when the user signs in
         #[cfg(windows)]
         if let Some(h) = hwnd.filter(|_| snapshot.is_none() && std::env::args().any(|a| a == platform::TO_TRAY)) {
@@ -1413,6 +1426,7 @@ fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption
                         changed |= r.lost_focus();
                         if path {
                             ui.add_space(6.0);
+                            ui.spacing_mut().button_padding.x = 4.0; // (in some fonts the dots are wide)
                             if ui.add_sized([30.0, 26.0], egui::Button::new("…")).clicked() {
                                 let dialog = rfd::FileDialog::new();
                                 let picked = if o.widget == "save" { dialog.save_file() } else { dialog.pick_file() };
@@ -1875,6 +1889,10 @@ impl BasaltApp {
                             let mut c = column(ui, from, area.right() - from);
                             self.settings_card(&mut c, &snap, height);
                             all = all.union(c.min_rect());
+                        }
+                        // (with the rows of some fonts it is a fraction of a point taller, and that is not worth a scroll bar)
+                        if all.height() < room + 1.0 {
+                            all.max.y = all.max.y.min(all.min.y + room);
                         }
                         ui.allocate_rect(all, Sense::hover());
                     } else {
