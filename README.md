@@ -1,104 +1,45 @@
 <p align="center"><img src="assets/magma-256.png" alt="" width="112"></p>
 
-# Magma
+<h1 align="center">Magma</h1>
 
-An unofficial, lightweight desktop manager for the [Basalt](https://basaltllm.com) local inference server.
-Start and stop Basalt, see whether it is up and where, pick the launch settings, see how much memory they will take, and
-let it measure the best ones for your machine — without a terminal.
+<p align="center">
+An unofficial, lightweight desktop app for the <a href="https://basaltllm.com">Basalt</a> local inference server.<br>
+Install it, get a model that fits your computer, find its fastest settings and chat with it. No terminal, no browser.
+</p>
 
-Basalt's own web console (served by Basalt while it runs) stays the place for deep monitoring; Magma handles the process
-around it: launching, stopping, configuration and status at a glance. Up to 0.3.0 it was called *Basalt Manager*.
+<p align="center">
+<a href="https://github.com/AGS26/basalt-manager/releases/latest"><b>Download</b></a> ·
+<a href="#getting-started">Getting started</a> ·
+<a href="#the-chat">The chat</a> ·
+<a href="#the-performance-test">The performance test</a>
+</p>
 
-> Status: v0.6, Windows 10/11 x64. Linux (Fedora, Arch-based) is planned: the core is portable and
-> `cargo check --target x86_64-unknown-linux-gnu` passes, but the tray and single-instance parts are still stubs there.
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/main-light.png">
+  <img src="docs/main-dark.png" alt="Main window: the state of Basalt, the launch settings and the memory they will take">
+</picture>
 
-## Features
+## What it does
 
-- **Installs Basalt from scratch**: says whether your computer can run it, proposes a model that suits it and leaves Basalt
-  running, with its Python, its CUDA libraries and its settings, in the folder you choose. It needs no administrator and
-  installs nothing in Windows. [More about it](#first-installation).
-- **Start / stop** in one button. Stopping first unloads the model cleanly (Basalt saves its expert profile), retries
-  while Basalt is busy, then closes the process tree; while it is still loading it is closed at once. Only
-  processes whose executable lives in the configured Basalt folder are ever closed.
-- **Status**: stopped / loading / running, the server URL and the API URL with copy buttons, and optionally live data from
-  `/v1/status` (model, context, uptime, last decode/prefill speed, VRAM, GPU temperature and power, RAM). The main button
-  fills up and says what Basalt is doing while it loads, and empties as a stop gives the memory back.
-- **Chat** with the loaded model in a small window, without a browser: replies as they are written, with their code, tables and
-  formulas; how much the model thinks, what it thought, and a button to have the answer now; images, PDF, Office and text
-  files (dropped, pasted, or a photo of the camera); context used and tokens per second. Clicking the
-  name of the model changes it, or its context, without losing the chat. With hardly any
-  context left, the model can sum the chat up to carry on in a new one. Give it a **folder** and it works in it, read only
-  or also writing: its tree stays at the side, with what it has read, changed and created, and each change shows its
-  differences, also beside the chat, and can be undone. It never leaves the folder, deletes files or runs anything, and a copy of each file is kept
-  before its first change. The chats are kept on your disk,
-  unencrypted, in the folder `chats` beside `magma.json`, unless you turn it off or use an incognito one. While it is open
-  the main window waits in the tray, and nothing is drawn unless there is something new.
-- **Choose the model** next to the status, among the ones on your disk. If Basalt is running, it restarts with it after
-  asking. Each one keeps its own settings and test result.
-- **Download models**: a window (from that list, or Settings → Installation and versions) with the models published on
-  Hugging Face by Basalt's author and, marked as "community", those its documentation links to. It says which ones fit in
-  your computer and why, whether they are dense or mixtures of experts and how many parameters are active, downloads them
-  (pause and go on whenever you like), deletes them and leaves the settings ready to start with the one you choose.
-  [More about it](#downloading-models).
-- **Updates Basalt**: tells you when there is a new version, shows what it brings, installs it beside the one you have with the
-  Python and the CUDA libraries it needs, and lets you go back to the previous one. [More about it](#versions-of-basalt).
-- **Launch settings** as controls: a snapping context slider and dropdowns for KV cache, drafter, port and vision, each
-  with a "?" explaining what it does and when to pick each value.
-- **More settings when you need them**: the main window has the most useful ones (also memory reserves, experts in RAM,
-  concurrent requests, network access, unloading the model when idle); Settings → Basalt has the rest (checkpoints,
-  expert profile, conversations kept in RAM or on disk, alias, API key…). Anything else goes in "Extra arguments", checked
-  against the options your Basalt version lists.
-- **Dark or light**, in cream, or the same as the system (Settings → Application), with other colors for color blindness in both.
-- **Memory amounts are sliders** sized to your computer, with the exact value editable beside them ("700", "2 GB", "128K").
-  The dots on the bar are the default and recommended values, and it sticks to them.
-  In grey, Basalt's own default; clear the value or double-click the bar to go back to it.
-- **Memory use** before starting: VRAM and RAM by parts (fixed, experts, conversation), how many experts would be left on
-  the SSD, and a warning if the chosen context does not fit. It follows the settings as you change them, is corrected with
-  each real start and, while Basalt runs, shows the split Basalt reports.
-- **Auto**: applies recommended settings — estimated instantly from the hardware (VRAM, RAM), or measured by the test.
-  The memory options are calculated for the free memory of the moment: all of the conversation in VRAM if it fits, part of
-  it in RAM only if it does not, and the n-gram table in RAM only with plenty to spare.
-- **Test**: starts Basalt with several drafter × KV-cache combinations, measures the generation speed of each with fixed
-  prompts and keeps the best as Auto's recommendation (~5 min). With RAM to spare it also compares the n-gram table there
-  and on the SSD. A window then shows the figures and what would change, to apply it or not. [How it works](#the-performance-test). Click the progress bar to stop it.
-- **System tray**: closing the window while Basalt runs can minimize to the tray, quit and stop Basalt, or quit and leave
-  Basalt running (Settings → Application). A click on the icon opens the window; the right button, the menu to start or stop
-  Basalt, open the chat or the web console, copy the API address or quit.
-- **Light**: about 20 MB of RAM with the window open and 5 MB in the tray, where it uses about 1 % of a CPU core, so that the
-  memory and the processor are left for the model (measured on one computer, with Intel graphics; Windows keeps more memory
-  reserved).
-- **Settings view** (gear), in four tabs by what each thing is about. *Basalt*: the other launch settings, the context limit
-  (automatic for the model and your VRAM, or fixed: 128K…1M) and the extra arguments. *Chat*: history, size of
-  the text, instructions for the model. *Application*: language, what closing
-  does, what the main window shows, looking for updates,
-  colors for color blindness. *Installation and versions*: Magma and Basalt, and the folders.
-- **One place for updates**: Magma and Basalt are checked at startup (can be turned off in Settings → Application), and an
-  arrow next to the window buttons names what is new. It opens a window with what each one brings. Magma is downloaded there,
-  a bar in the header shows the progress, and "Update" restarts the app into it; Basalt keeps running meanwhile.
-- **Command line** in the same executable: `Magma.exe start | stop | status | args | test | versions | install | use`.
-- Dark, frameless window in the style of Basalt's website, with Windows 11 acrylic and rounded corners.
-- English and Spanish UI: automatic (Spanish systems get Spanish, everything else English) or chosen in
-  Settings → Application, applied at once.
+- **Installs Basalt from scratch.** It checks whether your computer can run it, suggests a model and leaves Basalt running, all
+  in one folder. No administrator rights, and nothing installed in Windows. [More](#first-installation)
+- **Downloads models** from Hugging Face, and says which ones fit in your computer and why. [More](#downloading-models)
+- **Starts and stops Basalt** with one button, and shows what it is doing while it loads.
+- **Shows the memory before you start**: what goes on the GPU, in RAM and on the SSD with the settings you have chosen.
+  [More](#how-the-memory-estimate-works)
+- **Finds good settings for you.** *Auto* works them out from your hardware; *Test* measures them. [More](#the-performance-test)
+- **Chats with the model**, also about your files or inside a folder of yours. [More](#the-chat)
+- **Updates Basalt and itself**, and lets you go back to an earlier version of Basalt. [More](#versions-of-basalt)
+- **Stays out of the way.** About 20 MB of RAM with the window open and 5 MB in the tray, so that the memory is left for the
+  model (measured on one computer, with Intel graphics; Windows keeps more memory reserved).
 
-## Designed to survive Basalt updates
+In English and Spanish, dark or light, with other colors for color blindness. Up to 0.3.0 it was called *Basalt Manager*, and the
+repository keeps that name.
 
-The app hard-codes as little as possible about Basalt beyond its most stable surface:
+**You need** Windows 10 (1903) or 11, an NVIDIA Blackwell card (the RTX 50 series or the professional ones of its generation)
+with driver 580 or later, and a processor with AVX2. Linux is planned: the code compiles there, but it cannot be used yet.
 
-- **Launch flags are data, not code**: every setting in `magma.json` names its flag and values. A renamed flag
-  is a JSON edit, not a new build.
-- At run time the app reads `basalt --help` and `basalt serve --help`. A setting whose flag the installed Basalt does not
-  list is skipped and marked "not supported". If the help cannot be read, nothing is filtered.
-- What each known model accepts (KV formats, longest context, drafters) is built in, from Basalt's documentation. It only
-  narrows the lists and what Auto proposes: a model the app does not know starts with Basalt's own defaults.
-- "Is it up?" uses `/health` and falls back to the OpenAI-standard `/v1/models`.
-- `/v1/status` is read as generic JSON through dotted paths that are also in the JSON; anything missing shows "—".
-- Stopping tries `/unload`, then `/v1/unload`, then closes the processes (with a warning that the profile may not have
-  been saved).
-- Before a new version of Basalt takes its place, it is started to check that it answers, and the settings you use that it
-  does not take are named.
-- `Magma.exe args` prints what the app detects and the exact command line it would run, without starting anything.
-
-## Getting started (Windows)
+## Getting started
 
 1. Download the portable zip of the [latest release](https://github.com/AGS26/basalt-manager/releases/latest) and unzip it
    wherever you like (a folder you can write to, so that it can update itself), or build it (below). The executable is not
@@ -112,8 +53,7 @@ that is not on your `PATH`, add it to `env_path_prepend` in `magma.json`.
 
 ### First installation
 
-Basalt needs an NVIDIA Blackwell card (the RTX 50 series or the professional ones of its generation) with driver 580 or later,
-Windows 10 1903 or later and a processor with AVX2. The window checks it first and says what is missing.
+The window first checks the graphics card, its driver, Windows and the processor, and says what is missing.
 With an RTX 40 card it points to [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada), an unofficial version for them that the app
 does not install yet.
 
@@ -134,51 +74,45 @@ not repeated. *Cancel…* deletes what it downloaded, and nothing else in the fo
 If port 8080 is taken, the next free one is used. If Windows may run short of virtual memory with the chosen model, the window
 says so: Basalt locks RAM, which counts for the page file too. The app does not change it.
 
-The configuration is saved as `magma.json` next to the executable if that file or `portable.txt` exists there
-(portable mode; the zip includes `portable.txt`; settings saved as `basalt-manager.json` by older versions are copied), otherwise in the user configuration folder (`%APPDATA%\magma\`). See
-[`magma.example.json`](magma.example.json) for a complete example.
+## The chat
 
-### Main configuration keys
+With Basalt running, the **Chat** button opens a small window to talk to the model. It is also in the tray menu.
 
-| Key | Meaning |
-|---|---|
-| `basalt_dir` | Basalt release folder (the one that contains `bin/`) |
-| `model`, `model_flag` | Model pack, and the flag that passes it (`--model`; empty = positional) |
-| `env_path_prepend` | Folders added to `PATH` for the Basalt process only (e.g. CUDA runtime DLLs). Written when installing or changing the version; folders of your own go here too |
-| `python` | Python that runs Basalt's server, passed as `--python` (empty = the `.venv` in Basalt's folder). Written when changing the version |
-| `log_dir` | Where Basalt's output is written (`<basalt_dir>/logs` if empty) |
-| `options` | The launch settings shown in the UI: `key`, `label`, `flag`, `value` (empty = Basalt's default, nothing is passed), `choices` (each may carry its own `args`), `widget` (`slider`, `range`, `number`, `file`, `save`), `limit`, `fixed_limit` (false: the context limit follows the model), `help`, `group`, `default_hint`. An option of your own is shown in the main window |
-| `extra_args` | Fixed arguments appended to every launch |
-| `status_fields` | Data shown from `/v1/status`: `label`, dotted `path`, optional `total_path`, `format` |
-| `autotest` | What the test combines (`vary`), what it then tries one by one on the winner (`then`) and the tie margin (`tie_percent`) |
-| `auto` | The current recommendation (written by the app) |
-| `memory` | What real starts taught the memory estimate, per model (written by the app) |
-| `models_dir` | Folder for the downloaded models (empty = that of the current model) |
-| `models` | Settings of the models used before, which come back with them (written by the app) |
-| `setup` | Folder chosen in the first installation, and the model it was getting if it did not finish (written by the app) |
-| `ui` | `language` (`auto`/`es`/`en`), `backdrop` (`acrylic`/`mica`/`none`), `close_action` (`tray`/`stop`/`leave`), `check_updates`, `color_blind`, `chat_history` (keep the chats), `chat_instructions`, `chat_effort` (last level of thinking), … |
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/chat-light.png">
+  <img src="docs/chat-dark.png" alt="The chat working in a folder: its files, the changes in one of them and the conversation">
+</picture>
+<p align="center"><sub>The chat in a folder, with example content.</sub></p>
 
-## Command line
+- **Replies as they are written**, with code, tables and formulas, the context used and the tokens per second. You can stop a
+  reply, repeat it or edit your last question.
+- **Thinking**: choose how much the model thinks, read what it thought, or ask it to answer now.
+- **Files**: images, PDF, Word, Excel, PowerPoint and text. Drop them, paste them, or take a photo with the Windows Camera app.
+  Images need a model with vision, and *Vision* turned on. Audio and video are not supported.
+- **A folder**: the model can list, search and read its files and, if you choose *Read and write*, create and change them
+  without asking each time. You see the differences beside the chat, and can undo them. It has no tool to delete files or run
+  programs, paths outside the folder are refused, and a copy of each file is kept before its first change.
+- **Another model or context** without leaving: click the name of the model. Basalt restarts and the chat is kept.
+- **When the context is almost full**, the model can sum up the chat to continue in a new one.
+- **Privacy**: the chat only talks to your Basalt. Chats are saved on your disk, without encryption, in the folder `chats` beside
+  `magma.json`. Turn that off in Settings → Chat, or use an incognito chat, which Magma does not save.
 
-```
-Magma.exe                     opens the window
-Magma.exe start               starts Basalt and waits until the model is loaded
-Magma.exe stop                unloads the model and stops Basalt
-Magma.exe status              shows whether Basalt is up
-Magma.exe args                dry run: what is detected and the command line that would be used
-Magma.exe test                runs the performance test and saves Auto's recommendation
-Magma.exe versions            lists the versions of Basalt: installed (* in use) and published
-Magma.exe install [X.Y.Z]     installs that version of Basalt, or the latest one, beside the others
-Magma.exe use X.Y.Z           changes to a version that is installed
-Magma.exe --settings [tab]    opens the window on Settings (basalt | app | install)
-Magma.exe --results           opens the window with the results of the last test
-Magma.exe --models            opens the window with the models to download
-Magma.exe --setup             opens the window of the first installation
-Magma.exe --versions          opens the window with the versions of Magma and Basalt
-```
+## The main window
 
-Diagnostics: set the environment variable `MAGMA_DEBUG` to log every mouse click the window receives to
-`%TEMP%\magma-debug.log`.
+- **Model**: change it next to the status, among the ones on your disk. Each one keeps its own settings and test result. If
+  Basalt is running, it restarts after asking.
+- **Launch settings**: the most useful ones are in the main window, each with a "?" that explains it; the rest are in
+  Settings → Basalt. Anything else goes in *Extra arguments*, checked against the options your Basalt lists.
+- **Memory sliders** are sized to your computer, and you can type the exact value beside them ("700", "2 GB", "128K"). The dots
+  are the default and recommended values. In grey, Basalt's own default: clear the value or double-click the bar to go back.
+- **Auto** applies the recommended settings: estimated from your hardware, or measured by the test. The memory options are
+  worked out from the memory free at that moment.
+- **Stopping** first unloads the model, so that Basalt saves its expert profile, and then closes it. Only processes whose
+  executable is in the Basalt folder are ever closed.
+- **Closing the window** while Basalt runs can leave Magma in the tray, stop Basalt, or quit and leave Basalt running
+  (Settings → Application).
+- **Server data** (off unless you turn it on): uptime, speeds, VRAM, GPU temperature and power, RAM. For deep monitoring, *Open
+  browser* opens Basalt's own web console.
 
 ## The performance test
 
@@ -282,6 +216,72 @@ use Basalt, then the highlights.
   shared without downloading or copying them (hard links, so they stay if that version is deleted).
 - **Deleting** a version is always up to you. The one in use cannot be deleted, nor one with your models or settings inside.
 - The whole folder can be moved: set the new Basalt folder and press **Install** to make its environment again.
+
+## Designed to survive Basalt updates
+
+The app hard-codes as little as possible about Basalt beyond its most stable surface:
+
+- **Launch flags are data, not code**: every setting in `magma.json` names its flag and values. A renamed flag
+  is a JSON edit, not a new build.
+- At run time the app reads `basalt --help` and `basalt serve --help`. A setting whose flag the installed Basalt does not
+  list is skipped and marked "not supported". If the help cannot be read, nothing is filtered.
+- What each known model accepts (KV formats, longest context, drafters) is built in, from Basalt's documentation. It only
+  narrows the lists and what Auto proposes: a model the app does not know starts with Basalt's own defaults.
+- "Is it up?" uses `/health` and falls back to the OpenAI-standard `/v1/models`.
+- `/v1/status` is read as generic JSON through dotted paths that are also in the JSON; anything missing shows "—".
+- Stopping tries `/unload`, then `/v1/unload`, then closes the processes (with a warning that the profile may not have
+  been saved).
+- Before a new version of Basalt takes its place, it is started to check that it answers, and the settings you use that it
+  does not take are named.
+- `Magma.exe args` prints what the app detects and the exact command line it would run, without starting anything.
+
+## Configuration file
+
+The configuration is saved as `magma.json` next to the executable if that file or `portable.txt` exists there
+(portable mode; the zip includes `portable.txt`; settings saved as `basalt-manager.json` by older versions are copied), otherwise in the user configuration folder (`%APPDATA%\magma\`). See
+[`magma.example.json`](magma.example.json) for a complete example.
+
+| Key | Meaning |
+|---|---|
+| `basalt_dir` | Basalt release folder (the one that contains `bin/`) |
+| `model`, `model_flag` | Model pack, and the flag that passes it (`--model`; empty = positional) |
+| `env_path_prepend` | Folders added to `PATH` for the Basalt process only (e.g. CUDA runtime DLLs). Written when installing or changing the version; folders of your own go here too |
+| `python` | Python that runs Basalt's server, passed as `--python` (empty = the `.venv` in Basalt's folder). Written when changing the version |
+| `log_dir` | Where Basalt's output is written (`<basalt_dir>/logs` if empty) |
+| `options` | The launch settings shown in the UI: `key`, `label`, `flag`, `value` (empty = Basalt's default, nothing is passed), `choices` (each may carry its own `args`), `widget` (`slider`, `range`, `number`, `file`, `save`), `limit`, `fixed_limit` (false: the context limit follows the model), `help`, `group`, `default_hint`. An option of your own is shown in the main window |
+| `extra_args` | Fixed arguments appended to every launch |
+| `status_fields` | Data shown from `/v1/status`: `label`, dotted `path`, optional `total_path`, `format` |
+| `autotest` | What the test combines (`vary`), what it then tries one by one on the winner (`then`) and the tie margin (`tie_percent`) |
+| `auto` | The current recommendation (written by the app) |
+| `memory` | What real starts taught the memory estimate, per model (written by the app) |
+| `models_dir` | Folder for the downloaded models (empty = that of the current model) |
+| `models` | Settings of the models used before, which come back with them (written by the app) |
+| `context_shared`, `context_wanted` | The same context with every model, and which one, instead of the one each had |
+| `setup` | Folder chosen in the first installation, and the model it was getting if it did not finish (written by the app) |
+| `ui` | `language` (`auto`/`es`/`en`), `backdrop` (`acrylic`/`mica`/`none`), `close_action` (`tray`/`stop`/`leave`), `check_updates`, `theme` (`dark`/`light`/`auto`), `color_blind`, `chat_history` (keep the chats), `chat_instructions`, `chat_effort` (last level of thinking), … |
+
+## Command line
+
+```
+Magma.exe                     opens the window
+Magma.exe start               starts Basalt and waits until the model is loaded
+Magma.exe stop                unloads the model and stops Basalt
+Magma.exe status              shows whether Basalt is up
+Magma.exe args                dry run: what is detected and the command line that would be used
+Magma.exe test                runs the performance test and saves Auto's recommendation
+Magma.exe versions            lists the versions of Basalt: installed (* in use) and published
+Magma.exe install [X.Y.Z]     installs that version of Basalt, or the latest one, beside the others
+Magma.exe use X.Y.Z           changes to a version that is installed
+Magma.exe --settings [tab]    opens the window on Settings (basalt | chat | app | install)
+Magma.exe --chat              opens the chat as soon as Basalt is running
+Magma.exe --results           opens the window with the results of the last test
+Magma.exe --models            opens the window with the models to download
+Magma.exe --setup             opens the window of the first installation
+Magma.exe --versions          opens the window with the versions of Magma and Basalt
+```
+
+Diagnostics: set the environment variable `MAGMA_DEBUG` to log every mouse click the window receives to
+`%TEMP%\magma-debug.log`.
 
 ## Updates and network use
 

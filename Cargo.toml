@@ -2,12 +2,12 @@
 name = "magma"
 version = "0.8.0"
 edition = "2021"
-description = "Unofficial lightweight manager for the Basalt local inference server: start/stop, status and launch settings."
+description = "Unofficial lightweight desktop app for the Basalt local inference server: installs it, gets models, finds good settings and chats with them."
 license = "GPL-3.0-only"
 authors = ["Alejandro Gil Segura"]
 repository = "https://github.com/AGS26/basalt-manager"
 readme = "README.md"
-keywords = ["basalt", "llm", "inference", "egui", "tray"]
+keywords = ["basalt", "llm", "inference", "chat", "egui"]
 categories = ["gui"]
 publish = false
 
