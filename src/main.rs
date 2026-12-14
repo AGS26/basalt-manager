@@ -1,17 +1,30 @@
 // Magma: lightweight controller for the local Basalt server (start/stop, status, launch settings).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[allow(dead_code)]
 mod api;
+#[allow(dead_code)] // for the window of the chat
+mod attach;
 mod autotest;
 mod catalog;
+#[allow(dead_code)] // for the window of the chat
+mod chat;
 mod cli;
 mod config;
 mod controller;
 mod download;
 mod family;
+#[allow(dead_code)] // for the window of the chat
+mod folder;
 mod github;
+#[allow(dead_code)] // for the window of the chat
+mod history;
 mod i18n;
 mod launcher;
+#[allow(dead_code)] // for the window of the chat
+mod markdown;
+#[allow(dead_code)] // for the window of the chat
+mod math;
 mod memory;
 mod platform;
 mod probe;

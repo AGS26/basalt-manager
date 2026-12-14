@@ -30,7 +30,7 @@ fn agent(timeout: Duration) -> ureq::Agent {
 }
 
 /// Adds the API key when one is configured (with a key, Basalt refuses /v1/* requests without it).
-fn with_key(cfg: &Config, req: ureq::Request) -> ureq::Request {
+pub fn with_key(cfg: &Config, req: ureq::Request) -> ureq::Request {
     match cfg.api_key() {
         Some(k) => req.set("Authorization", &format!("Bearer {k}")),
         None => req,
@@ -96,6 +96,54 @@ pub fn status(cfg: &Config) -> Option<Value> {
         .call()
         .ok()
         .map(body_json)
+}
+
+/// What the chat can ask of the loaded model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Abilities {
+    /// Levels of thinking to choose from, the least first. Empty: it does not think, or does not say.
+    pub efforts: Vec<String>,
+    /// The thinking can be ended while it runs (`answer_now`).
+    pub answer_now: bool,
+    /// It reads images: the model can and Basalt runs with `--vision`.
+    pub images: bool,
+    /// Basalt reads PDF and Office files.
+    pub documents: bool,
+    /// The model can call tools, so it can work with a folder.
+    pub tools: bool,
+}
+
+pub fn abilities(cfg: &Config, model: &str) -> Option<Abilities> {
+    let a = agent(Duration::from_secs(5));
+    let get = |path: &str| with_key(cfg, a.get(&format!("{}{path}", cfg.base_url()))).call().ok().map(body_json);
+    Some(read_abilities(&get("/v1/models")?, &get("/props").unwrap_or_default(), model))
+}
+
+fn read_abilities(models: &Value, props: &Value, model: &str) -> Abilities {
+    let rows = lookup(models, "data").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let row = rows.iter().find(|r| r.get("id").and_then(Value::as_str) == Some(model)).or(rows.first());
+    let texts = |v: Option<&Value>| -> Vec<String> {
+        v.and_then(Value::as_array).into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
+    };
+    let efforts = texts(row.and_then(|r| lookup(r, "reasoning.supported_efforts")));
+    let images = texts(row.and_then(|r| lookup(r, "architecture.input_modalities"))).iter().any(|m| m == "image");
+    let able = texts(lookup(props, "basalt.capabilities"));
+    let able = |what: &str| able.iter().any(|c| c == what);
+    Abilities { efforts: offered(&efforts), answer_now: able("answer_now"), images, documents: able("documents"), tools: lookup(props, "chat_template_caps.supports_tool_calls") == Some(&Value::Bool(true)) }
+}
+
+/// Basalt lists every name a model takes, and several are the same level (for Qwen4, "max" is "xhigh" and "medium" is
+/// "high"): these four are enough, and different in most models.
+fn offered(efforts: &[String]) -> Vec<String> {
+    let has = |e: &&str| efforts.iter().any(|x| x == e);
+    let usual: Vec<String> = ["none", "low", "high", "max"].iter().filter(|e| has(e)).map(|e| e.to_string()).collect();
+    let others = || ["minimal", "medium", "xhigh"].iter().find(|e| has(e)).map(|e| e.to_string());
+    match usual.as_slice() {
+        [] => vec![],
+        // it only thinks or not
+        [only] if only == "none" => vec!["none".into(), others().unwrap_or_else(|| "on".into())],
+        _ => usual,
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -178,7 +226,7 @@ pub fn chat_speed(cfg: &Config, model: &str, prompt: &str, max_tokens: u32) -> R
 }
 
 /// What an error of the API says, without its JSON.
-fn error_text(body: &str) -> String {
+pub fn error_text(body: &str) -> String {
     let v: Value = serde_json::from_str(body).unwrap_or_default();
     let message = lookup(&v, "error.message").and_then(Value::as_str).unwrap_or(body);
     message.chars().take(200).collect()
@@ -290,6 +338,23 @@ mod tests {
         assert_eq!(error_text(body), "RAM low (1997 MiB free < 2048 MiB guard): request stopped");
         assert!(is_low_ram(&error_text(body)) && !is_low_ram(&error_text("<html>")));
         assert_eq!(error_text("<html>"), "<html>");
+    }
+
+    #[test]
+    fn levels_of_thinking() {
+        let models = serde_json::json!({"data": [
+            {"id": "other", "reasoning": {"supported_efforts": ["none"]}},
+            {"id": "qwen4", "architecture": {"input_modalities": ["text", "image"]}, "reasoning": {"supported_efforts": ["max", "xhigh", "high", "medium", "low", "none"]}},
+            {"id": "plain"}]});
+        let props = serde_json::json!({"basalt": {"capabilities": ["answer_now", "documents"]}, "chat_template_caps": {"supports_tool_calls": true}});
+        let a = read_abilities(&models, &props, "qwen4");
+        assert_eq!(a.efforts, ["none", "low", "high", "max"]);
+        assert!(a.answer_now && a.images && a.documents && a.tools);
+        assert_eq!(read_abilities(&models, &Value::Null, "other"), Abilities { efforts: vec!["none".into(), "on".into()], ..Default::default() });
+        assert_eq!(read_abilities(&models, &Value::Null, "plain"), Abilities::default());
+        assert_eq!(read_abilities(&Value::Null, &serde_json::json!({"basalt": 3}), "x"), Abilities::default());
+        let names = |l: &[&str]| offered(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(names(&["none", "medium"]), ["none", "medium"]);
     }
 
     #[test]
