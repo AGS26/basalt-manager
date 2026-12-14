@@ -6,7 +6,7 @@ fn main() {
         res.set_icon("assets/magma.ico");
         res.set("FileDescription", "Magma");
         res.set("ProductName", "Magma");
-        res.set("LegalCopyright", "Copyright (c) 2026 Alejandro Gil Segura, MIT license");
+        res.set("LegalCopyright", "Copyright (c) 2026 Alejandro Gil Segura, GPL-3.0 license");
         if let Err(e) = res.compile() {
             println!("cargo:warning=could not embed the icon: {e}");
         }

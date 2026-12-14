@@ -391,8 +391,8 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "open" => s!("Abrir", "Open"),
         "install_locked" => s!("Para Basalt para cambiar la instalación.", "Stop Basalt to change the installation."),
         "about_app" => s!(
-            "© 2026 Alejandro Gil Segura, licencia MIT. No oficial ni afiliada a Basalt.",
-            "© 2026 Alejandro Gil Segura, MIT license. Unofficial, not affiliated with Basalt."
+            "© 2026 Alejandro Gil Segura, licencia GPL-3.0. No oficial ni afiliada a Basalt.",
+            "© 2026 Alejandro Gil Segura, GPL-3.0 license. Unofficial, not affiliated with Basalt."
         ),
         "about_basalt" => s!(
             "Basalt, su nombre y su icono: © 2026 Jesús Gulfo, licencia MIT.",

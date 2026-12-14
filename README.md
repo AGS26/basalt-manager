@@ -322,5 +322,5 @@ release; the apps already installed see it once the draft is published.
 
 ## License
 
-MIT, © 2026 [Alejandro Gil Segura](https://github.com/AGS26) — see [LICENSE](LICENSE). Basalt's name and honeycomb icon belong to the Basalt project (MIT, © 2026 Jesús Gulfo);
+[GPL-3.0](LICENSE) (that version only), © 2026 [Alejandro Gil Segura](https://github.com/AGS26). The versions up to 0.7.0 were published under the MIT license, and keep it. Basalt's name and honeycomb icon belong to the Basalt project (MIT, © 2026 Jesús Gulfo);
 see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This project is not affiliated with Basalt.
