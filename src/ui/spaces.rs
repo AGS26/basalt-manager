@@ -16,11 +16,15 @@ pub(super) struct Repo {
     pub state: git::State,
     told: Arc<Mutex<Option<Told>>>,
     working: Arc<AtomicBool>,
+    /// What the user asked for while it was working: it comes next.
+    next: Option<Work>,
     asked: Option<Instant>,
     /// It has answered at least once.
     known: bool,
     demo: bool,
 }
+
+type Work = Box<dyn FnOnce(&std::path::Path) -> Result<Done, String> + Send>;
 
 struct Told {
     state: git::State,
@@ -37,7 +41,7 @@ enum Done {
 
 impl Repo {
     fn new(dir: PathBuf) -> Self {
-        Repo { dir, state: Default::default(), told: Default::default(), working: Default::default(), asked: None, known: false, demo: false }
+        Repo { dir, state: Default::default(), told: Default::default(), working: Default::default(), next: None, asked: None, known: false, demo: false }
     }
 
     #[cfg(debug_assertions)]
@@ -50,21 +54,38 @@ impl Repo {
         self.known
     }
 
+    #[cfg(test)]
+    pub fn busy(&self) -> bool {
+        self.working.load(Ordering::SeqCst)
+    }
+
     /// Does something, if there is something to do, and looks at how it is. Not two things at once.
-    fn ask(&mut self, ctx: &egui::Context, work: Option<Box<dyn FnOnce(&std::path::Path) -> Result<Done, String> + Send>>) -> bool {
-        if self.demo || self.working.swap(true, Ordering::SeqCst) {
+    fn ask(&mut self, ctx: &egui::Context, work: Option<Work>) -> bool {
+        if self.demo {
+            return false;
+        }
+        if self.working.swap(true, Ordering::SeqCst) {
+            self.next = work.or(self.next.take());
             return false;
         }
         self.asked = Some(Instant::now());
         let (dir, told, working, ctx, id) = (self.dir.clone(), self.told.clone(), self.working.clone(), ctx.clone(), ctx.viewport_id());
         let ask = move || {
             let result = work.map(|w| w(&dir));
-            let new = Told { state: git::look(&dir), result };
-            *told.lock().unwrap_or_else(|e| e.into_inner()) = Some(new);
+            let state = git::look(&dir);
+            let mut told = told.lock().unwrap_or_else(|e| e.into_inner());
+            // (how something ended is not lost if nobody has read it yet)
+            let result = result.or(told.take().and_then(|t| t.result));
+            *told = Some(Told { state, result });
+            drop(told);
             working.store(false, Ordering::SeqCst);
             ctx.request_repaint_of(id);
         };
-        std::thread::Builder::new().name("chat-git".into()).spawn(ask).is_ok()
+        let started = std::thread::Builder::new().name("chat-git".into()).spawn(ask).is_ok();
+        if !started {
+            self.working.store(false, Ordering::SeqCst);
+        }
+        started
     }
 }
 
@@ -491,6 +512,11 @@ impl ChatView {
         if let Some(told) = told {
             (repo.state, result, repo.known) = (told.state, told.result, true);
         }
+        if !repo.working.load(Ordering::SeqCst) {
+            if let Some(work) = repo.next.take() {
+                repo.ask(ctx, Some(work));
+            }
+        }
         let old = repo.asked.is_none_or(|t| t.elapsed() > EVERY);
         if (repo.asked.is_none() || self.repo_stale || came_back || (old && focused)) && repo.ask(ctx, None) {
             self.repo_stale = false;
@@ -523,9 +549,11 @@ impl ChatView {
         format!("Git: {}", lines[lines.len().saturating_sub(4)..].join("\n"))
     }
 
-    fn git_do(&mut self, ctx: &egui::Context, work: impl FnOnce(&std::path::Path) -> Result<Done, String> + Send + 'static) -> bool {
+    fn git_do(&mut self, ctx: &egui::Context, work: impl FnOnce(&std::path::Path) -> Result<Done, String> + Send + 'static) {
         (self.refused, self.tip) = (None, None);
-        self.repo.as_mut().is_some_and(|r| r.ask(ctx, Some(Box::new(work))))
+        if let Some(repo) = &mut self.repo {
+            repo.ask(ctx, Some(Box::new(work)));
+        }
     }
 
     /// What will be in the commit, and its message.

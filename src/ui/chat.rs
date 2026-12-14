@@ -2903,7 +2903,9 @@ mod tests {
         assert!(w.view.folder.is_none());
         w.view.leave_incognito();
         assert!(w.view.folder.is_some());
-        std::fs::remove_dir_all(dir).unwrap();
+        // (git may still be looking at it)
+        let gone = (0..100).any(|_| std::fs::remove_dir_all(&dir).is_ok() || { std::thread::sleep(Duration::from_millis(50)); false });
+        assert!(gone);
     }
 
     #[test]
@@ -3118,7 +3120,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         w.view.attach(&dir);
         let until = |w: &mut Window, what: &dyn Fn(&ChatView) -> bool| {
-            for _ in 0..200 {
+            for _ in 0..1200 {
                 w.frame(vec![], Modifiers::NONE);
                 if what(&w.view) {
                     return true;
@@ -3148,7 +3150,9 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "1").unwrap();
         w.view.repo_stale = true;
         assert!(until(&mut w, &|v| v.repo.as_ref().is_some_and(|r| r.state.changes.len() == 1)));
-        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "{args:?}");
+        // (while the chat looks at it, its settings cannot be changed)
+        let once = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success();
+        let git = |args: &[&str]| assert!((0..100).any(|_| once(args) || { std::thread::sleep(Duration::from_millis(50)); false }), "{args:?}");
         git(&["config", "user.name", ""]);
         git(&["config", "user.email", ""]);
         git(&["config", "user.useConfigOnly", "true"]);
@@ -3176,6 +3180,10 @@ mod tests {
         assert!(w.view.commit.text == "first one" && w.view.input.is_empty());
         git(&["config", "user.name", "Test"]);
         git(&["config", "user.email", "test@example.com"]);
+        // in the middle of looking at it: it waits for its turn
+        assert!(until(&mut w, &|v| v.repo.as_ref().is_some_and(|r| !r.busy())));
+        w.view.repo_stale = true;
+        w.frame(vec![], Modifiers::NONE);
         commit(&mut w, "");
         assert!(until(&mut w, &|v| v.tip == Some("git_committed")), "{:?}", w.view.refused);
         let state = w.view.repo.as_ref().unwrap().state.clone();
