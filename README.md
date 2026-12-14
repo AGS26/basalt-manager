@@ -89,18 +89,19 @@ With Basalt running, the **Chat** button opens a small window to talk to the mod
 - **Thinking**: choose how much the model thinks, read what it thought, or ask it to answer now.
 - **Files**: images, PDF, Word, Excel, PowerPoint and text. Drop them, paste them, or take a photo with the Windows Camera app.
   Images need a model with vision, and *Vision* turned on. Audio and video are not supported.
-- **A folder**: the model can list, search and read its files and, if you choose *Read and write*, create and change them
+- **A folder** (choose it, or drop it on the chat): the model can list, search and read its files and, if you choose *Read and write*, create and change them
   without asking each time. You see the differences beside the chat, and can undo them. It has no tool to delete files or run
   programs, paths outside the folder are refused, and a copy of each file is kept before its first change.
 - **Another model or context** without leaving: click the name of the model. Basalt restarts and the chat is kept.
 - **When the context is almost full**, the model can sum up the chat to continue in a new one.
+- **Export** a chat as a web page or as Markdown, without the thinking and with only the names of the files.
 - **Privacy**: the chat only talks to your Basalt. Chats are saved on your disk, without encryption, in the folder `chats` beside
   `magma.json`. Turn that off in Settings → Chat, or use an incognito chat, which Magma does not save.
 
 ## The main window
 
-- **Model**: change it next to the status, among the ones on your disk. Each one keeps its own settings and test result. If
-  Basalt is running, it restarts after asking.
+- **Model**: change it next to the status, among the ones on your disk. Each one keeps its own settings and test result, and
+  starts with the recommended ones the first time. If Basalt is running, it restarts after asking.
 - **Launch settings**: the most useful ones are in the main window, each with a "?" that explains it; the rest are in
   Settings → Basalt. Anything else goes in *Extra arguments*, checked against the options your Basalt lists.
 - **Memory sliders** are sized to your computer, and you can type the exact value beside them ("700", "2 GB", "128K"). The dots
@@ -164,7 +165,7 @@ Basalt fills the VRAM with as many experts as fit, so the useful question is not
 GPU (fastest), RAM or SSD (slowest). The app reads the size of each part from the header of the `.basalt` file and applies
 the rules in Basalt's documentation to the memory that is free now. On Qwen4-35B-A3B it matches real starts within about
 1 GiB; other models use the same rules with less data behind them until their first start. It is not shown with several
-GPUs.
+GPUs. While Basalt runs, the VRAM and the RAM in use are read every second.
 
 With Gemma 4 and Inkling 2, Basalt fills the RAM down to its reserve (2 GB) and then needs more for the first requests; below
 the reserve for 10 seconds it stops every request with "RAM low". When the RAM is short for that, the app adds to the start a
@@ -323,6 +324,7 @@ src/
   attach.rs       files that go with a message
   folder.rs       the folder of a chat: the tools of the model and what keeps them safe
   history.rs      the saved chats
+  export.rs       a chat as a web page or Markdown
   launcher.rs     build the command line, start, stop safely, logs
   controller.rs   background thread: polling, start/stop/test commands, state snapshot
   memory.rs       VRAM/RAM estimate from the model file header, corrected with Basalt's own log

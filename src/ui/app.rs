@@ -1139,7 +1139,9 @@ fn memory_bar(ui: &mut egui::Ui, name: &str, value: Option<&str>, parts: &[(f64,
     p.rect_filled(bar, 3.0, alpha(raised(), 150));
     let mut x = bar.left();
     for (i, (fraction, col)) in parts.iter().enumerate() {
-        let shown = ui.ctx().animate_value_with_time(egui::Id::new(("memory-bar", name, i)), *fraction as f32, 0.35);
+        // (by steps of about a point: the amounts change all the time, and each change would be drawn many times)
+        let fraction = (*fraction as f32 * 200.0).round() / 200.0;
+        let shown = ui.ctx().animate_value_with_time(egui::Id::new(("memory-bar", name, i)), fraction, 0.35);
         let w = bar.width() * shown;
         if w > GAP {
             let part = egui::Rect::from_min_max(egui::pos2(x, bar.top()), egui::pos2((x + w - GAP).min(bar.right()), bar.bottom()));
@@ -1620,18 +1622,18 @@ impl BasaltApp {
         let row = |file: &PathBuf| {
             let path = file.to_string_lossy().to_string();
             let mut cfg = self.cfg.clone();
-            cfg.use_model(&path);
             let pack = crate::memory::read_pack(file);
-            let fits = pack.as_ref().zip(machine.as_ref()).and_then(|(p, m)| crate::recommend::context_that_fits(&cfg, p, m));
-            let value = cfg.option("context").map(|o| o.value.clone()).unwrap_or_default();
+            let set = cfg.option("context").map(|o| o.value.clone()).unwrap_or_default();
+            crate::recommend::use_model(&mut cfg, &path, pack.as_ref(), snap);
+            // (the one in use is the one that is running, even if it was chosen by hand)
+            let value = if path == current { set } else { cfg.option("context").map(|o| o.value.clone()).unwrap_or_default() };
             let max = cfg.model_max_context();
             chat_window::ModelRow {
                 current: path == current,
                 name: config::file_name(&path).trim_end_matches(".basalt").to_string(),
                 max,
                 recommended: crate::recommend::context_limit(&cfg, pack.as_ref(), machine.as_ref()).filter(|_| machine.is_some()),
-                // (the one in use is the one that is running, even if it was chosen by hand)
-                context: if path == current { value.parse().unwrap_or(0) } else { fits.unwrap_or(value).parse().unwrap_or(0) },
+                context: value.parse().unwrap_or(0),
                 stops: cfg.option("context").map(|o| o.all_stops().into_iter().filter(|s| *s <= max).collect()).unwrap_or_default(),
                 path,
             }
@@ -2285,6 +2287,7 @@ impl BasaltApp {
             let source = match &usage {
                 None if !snap.memory_ready => "mem_loading",
                 None => "",
+                Some(u) if u.live => "mem_live",
                 Some(u) if u.measured => "mem_measured",
                 Some(u) if u.learned => "mem_learned",
                 Some(_) => "mem_estimate",

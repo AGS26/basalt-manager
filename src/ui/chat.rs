@@ -12,6 +12,7 @@ use super::*;
 use crate::api::{self, Abilities};
 use crate::attach::{self, Attached, Refusal};
 use crate::chat::{self, Ask, Problem, Request, Said};
+use crate::export;
 use crate::folder::{self, Folder, Step};
 use crate::history::{self, Entry, Saved};
 use crate::markdown::Doc;
@@ -78,6 +79,20 @@ fn ghost(p: &egui::Painter, c: Pos2, size: f32, color: Color32, full: bool) {
     for x in [-0.17, 0.17] {
         p.circle_filled(Pos2::new(c.x + x * size, c.y - size * 0.1), size * 0.085, eyes);
     }
+}
+
+/// Three points joined by two lines, as tall as the ghost beside it: share.
+fn share(p: &egui::Painter, c: Pos2, size: f32, color: Color32) {
+    const R: f32 = 2.3;
+    let s = Stroke::new(1.3f32, color);
+    let at = |x: f32, y: f32| c + Vec2::new(x, y) * size;
+    let from = at(-0.33, 0.0);
+    for to in [at(0.33, -0.36), at(0.33, 0.36)] {
+        let way = (to - from).normalized() * R;
+        p.line_segment([from + way, to - way], s);
+        p.circle_stroke(to, R, s);
+    }
+    p.circle_stroke(from, R, s);
 }
 
 /// Between a drawing and the next while the reply arrives.
@@ -321,7 +336,11 @@ fn chip(ui: &mut Ui, file: &Attached, lang: Lang, removable: bool) -> bool {
 }
 
 /// A saved chat: its title and when it was used, or a cross to delete it under the mouse, and then a question.
-fn history_row(ui: &mut Ui, chat: &Entry, open: bool, asking: bool, now: &str, lang: Lang) -> Option<Choice> {
+/// `total`: the context of the model in use, if it is known.
+fn history_row(ui: &mut Ui, chat: &Entry, open: bool, asking: bool, now: &str, total: Option<u64>, lang: Lang) -> Option<Choice> {
+    /// Room for the date, so that the amounts line up.
+    const WHEN: f32 = 62.0;
+    let over_total = total.filter(|t| chat.used >= *t);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
     let mut choice = None;
     let cross = Rect::from_center_size(Pos2::new(rect.right() - 18.0, rect.center().y), Vec2::splat(26.0));
@@ -354,16 +373,28 @@ fn history_row(ui: &mut Ui, chat: &Entry, open: bool, asking: bool, now: &str, l
         if x.clicked() {
             choice = Some(Choice::Ask(Some(chat.id.clone())));
         }
-        end = cross.left() - 4.0;
     } else {
         let when = history::when(&chat.updated, now, t(lang, "yesterday"), t(lang, "months"));
-        end = ui.painter().text(Pos2::new(end, rect.center().y), Align2::RIGHT_CENTER, when, FontId::proportional(12.0), fg3()).left() - 10.0;
+        ui.painter().text(Pos2::new(end, rect.center().y), Align2::RIGHT_CENTER, when, FontId::proportional(12.0), fg3());
+    }
+    if !asking {
+        end -= WHEN;
+        if chat.used > 0 {
+            let color = if over_total.is_some() { accent() } else { fg3() };
+            end = ui.painter().text(Pos2::new(end, rect.center().y), Align2::RIGHT_CENTER, tokens(chat.used, lang), FontId::proportional(12.0), color).left() - 10.0;
+        }
     }
     let mut title = egui::text::LayoutJob::simple_singleline(chat.title.clone(), FontId::proportional(13.5), fg());
     title.wrap = egui::text::TextWrapping::truncate_at_width(end - rect.left() - 12.0);
     let title = ui.painter().layout_job(title);
     ui.painter().galley(Pos2::new(rect.left() + 12.0, rect.center().y - title.size().y / 2.0), title, fg());
-    let resp = if asking { resp } else { resp.on_hover_text(format!("{}\n{}", chat.title, chat.model).trim_end()) };
+    let mut about = vec![chat.title.clone(), chat.model.clone()];
+    if chat.used > 0 {
+        about.push(t(lang, "chat_context_of").replace("{tokens}", &tokens(chat.used, lang)));
+    }
+    about.extend(over_total.map(|total| t(lang, "chat_context_over").replace("{total}", &tokens(total, lang))));
+    about.retain(|x| !x.is_empty());
+    let resp = if asking { resp } else { resp.on_hover_text(about.join("\n")) };
     if choice.is_none() && !asking && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
         choice = Some(Choice::Open(chat.id.clone()));
     }
@@ -540,6 +571,8 @@ pub(super) struct ChatView {
     inbox: Arc<Mutex<Vec<PathBuf>>>,
     /// The window to choose files is open.
     choosing: Arc<AtomicBool>,
+    /// How the last export went: the reason if it could not be written.
+    exported: Arc<Mutex<Option<Result<(), String>>>>,
     /// Waiting for a photo; true: not any more.
     photo: Option<Arc<AtomicBool>>,
     /// Ctrl+V was pressed in the previous frame.
@@ -681,6 +714,7 @@ impl ChatView {
             refused: None,
             inbox: Default::default(),
             choosing: Default::default(),
+            exported: Default::default(),
             photo: None,
             pasting: false,
             running: None,
@@ -1076,6 +1110,12 @@ impl ChatView {
         for f in dropped.iter().chain(&chosen) {
             self.attach(f);
         }
+        let exported = self.exported.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match exported {
+            Some(Ok(())) => self.tip = Some("chat_exported"),
+            Some(Err(e)) => self.refused = Some(self.t("chat_not_exported").replace("{error}", &e)),
+            None => {}
+        }
         let pasting = ctx.input(|i| i.focused) && platform::pasting();
         if pasting && !std::mem::replace(&mut self.pasting, pasting) {
             self.refused = None;
@@ -1101,6 +1141,32 @@ impl ChatView {
             ctx.request_repaint_of(id);
         };
         let _ = std::thread::Builder::new().name("chat-files".into()).spawn(choose);
+    }
+
+    /// Asks where, and writes the whole chat there (see `export.rs`), in a thread of its own.
+    fn export(&mut self, ctx: &egui::Context) {
+        let messages: Vec<Saved> = self.messages.iter().filter(|m| m.mine || !m.is_empty()).map(Message::to_saved).collect();
+        if messages.is_empty() || self.choosing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        (self.refused, self.tip) = (None, None);
+        let lang = self.server.lang;
+        let (title, at, model) = (history::title(&messages), platform::local_timestamp().1, self.server.name.clone());
+        let chat = export::Chat { title, at, model, messages, lang };
+        let (exported, choosing, ctx, id) = (self.exported.clone(), self.choosing.clone(), ctx.clone(), ctx.viewport_id());
+        let save = move || {
+            let window = rfd::FileDialog::new().add_filter(t(lang, "export_page"), &["html"]).add_filter("Markdown", &["md"]);
+            // (without an extension: Windows adds the one of the type that is chosen)
+            let name = export::file_name(&chat.title) + if cfg!(windows) { "" } else { ".html" };
+            let path = window.set_title(t(lang, "chat_export")).set_file_name(name).save_file();
+            if let Some(path) = path {
+                let result = export::write(&path, &chat).map_err(|e| e.to_string());
+                *exported.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            }
+            choosing.store(false, Ordering::SeqCst);
+            ctx.request_repaint_of(id);
+        };
+        let _ = std::thread::Builder::new().name("chat-export".into()).spawn(save);
     }
 
     /// The Camera app of Windows takes the photo: here only the new file is waited for, so nothing of this program uses
@@ -1467,11 +1533,12 @@ impl ChatView {
             });
         egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(&mut ui, |ui| {
             self.conversation(ui);
-            if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            let over = ui.input(|i| i.raw.hovered_files.first().map(|f| f.path.as_ref().is_some_and(|p| p.is_dir())));
+            if let Some(folder) = over {
                 let rect = ui.max_rect().shrink2(Vec2::new(MARGIN, 10.0));
                 ui.painter().rect_filled(ui.max_rect(), 0.0, shade());
                 ui.painter().rect_stroke(rect, 10.0, Stroke::new(1.5f32, accent()), egui::StrokeKind::Inside);
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, self.t("chat_drop"), semibold(17.0), fg());
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, self.t(if folder { "chat_drop_folder" } else { "chat_drop" }), semibold(17.0), fg());
             }
             self.history_panel(ui.ctx(), ui.max_rect());
             self.models_panel(ui.ctx(), ui.max_rect());
@@ -1508,6 +1575,18 @@ impl ChatView {
                 self.enter_incognito();
             }
             ctx.request_repaint(); // with its new look
+        }
+        let something = self.messages.iter().any(|m| !m.mine && !m.is_empty());
+        let (place, resp) = buttons.allocate_exact_size(Vec2::new(34.0, TITLE_H - 2.0), if something { Sense::click() } else { Sense::hover() });
+        let color = match (something, resp.hovered()) {
+            (false, _) => alpha(fg3(), 110),
+            (_, true) => accent(),
+            _ => fg2(),
+        };
+        share(buttons.painter(), place.center(), 15.0, color);
+        let resp = if something { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
+        if resp.on_hover_text(self.t("chat_export")).clicked() {
+            self.export(&ctx);
         }
         let end = buttons.min_rect().left() - 12.0;
 
@@ -1762,7 +1841,7 @@ impl ChatView {
                 for chat in &history.chats[rows] {
                     let open = self.id.as_deref() == Some(chat.id.as_str());
                     let asking = history.asking.as_deref() == Some(chat.id.as_str());
-                    if let Some(c) = history_row(ui, chat, open, asking, &now, lang) {
+                    if let Some(c) = history_row(ui, chat, open, asking, &now, self.server.context, lang) {
                         choice = Some(c);
                     }
                 }
@@ -2272,7 +2351,7 @@ impl ChatView {
             let today = platform::local_timestamp().1;
             let titles = [question, "Resume el presupuesto en tres puntos", "Correo para pedir cita en el taller", "Diferencia entre NVFP4 e int8", "Plan de entrenamiento de 5 km en ocho semanas, con tres días a la semana"];
             let at = [today.as_str(), "2026-12-12 10:00:00", "2026-12-11 10:00:00", "2026-12-09 10:00:00", "2025-11-30 10:00:00"];
-            let chats = titles.iter().zip(at).enumerate().map(|(i, (t, at))| Entry { id: i.to_string(), title: t.to_string(), updated: at.into(), ..Default::default() });
+            let chats = titles.iter().zip(at).enumerate().map(|(i, (t, at))| Entry { id: i.to_string(), title: t.to_string(), updated: at.into(), used: [3_310, 18_700, 940, 140_300, 7_900][i], ..Default::default() });
             self.panel = Some(Panel { chats: chats.collect(), asking: Some("2".into()) });
         }
         let thoughts = if es {

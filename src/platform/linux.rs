@@ -213,3 +213,8 @@ pub fn single_instance() -> Option<InstanceGuard> {
 pub fn show_other_instance() -> bool {
     false
 }
+
+/// There is no tray yet.
+pub fn in_tray() -> bool {
+    false
+}

@@ -273,6 +273,8 @@ pub struct Usage {
     pub missing_ram: Option<f64>,
     /// Reported by Basalt, not estimated.
     pub measured: bool,
+    /// The VRAM free is the one there is now, not the one after the load.
+    pub live: bool,
     /// Corrected with a real start.
     pub learned: bool,
 }
@@ -547,7 +549,8 @@ impl Measured {
     }
 
     /// The bars while Basalt runs: the experts it reported and the RAM free now. `est` fills in what it does not say.
-    pub fn usage(&self, est: &Usage, ram_free_now: f64) -> Usage {
+    /// `vram_free_now`: if the card can be asked; without it, what was left after the load.
+    pub fn usage(&self, est: &Usage, ram_free_now: f64, vram_free_now: Option<f64>) -> Usage {
         let mut u = est.clone();
         u.measured = true;
         u.tight = false;
@@ -556,6 +559,13 @@ impl Measured {
         u.vram.experts = (self.experts_vram - u.vram.kv).max(0.0);
         if let Some(free) = self.vram_free {
             u.vram.fixed = (u.vram.total - u.vram.others - free - u.vram.experts - u.vram.kv).max(0.0);
+        }
+        if let Some(free) = vram_free_now {
+            // the parts of Basalt were set when it loaded: what changes since then is of other programs
+            let used = (u.vram.total - free - u.vram.experts - u.vram.kv).max(0.0);
+            u.vram.others = (used - u.vram.fixed).max(0.0);
+            u.vram.fixed = used - u.vram.others;
+            u.live = true;
         }
         u.ram.experts = self.experts_ram;
         u.ram.kv = 0.0; // already in what the system reports as used
@@ -590,7 +600,7 @@ pub fn current(cfg: &Config, args: &[String], snap: &crate::controller::Snapshot
         (m.vram_total > 0.0 && m.ram_total > 0.0 && !several_gpus(args)).then(|| estimate(pack, args, m, learned))
     };
     if let (Some(real), Some(ram_free)) = (&snap.measured, snap.ram_free) {
-        return Some(real.usage(&guess(&real.args, &idle_machine(snap)?)?, ram_free));
+        return Some(real.usage(&guess(&real.args, &idle_machine(snap)?)?, ram_free, snap.vram_free));
     }
     guess(args, snap.machine.as_ref()?)
 }
@@ -831,7 +841,13 @@ pub mod tests {
         let again = m.learn(&qwen4(), None, "later".into(), Some(&l));
         assert_eq!((again.ram_base, again.vram_overhead), (l.ram_base, l.vram_overhead));
 
-        let now = m.usage(&u, 3.13);
+        // another program takes 0.2 GB of the card, and gives it back
+        let busy = m.usage(&u, 3.13, Some(0.436));
+        near(busy.vram.free(), 0.436, 0.01);
+        let now = m.usage(&u, 3.13, None);
+        near(busy.vram.others - now.vram.others, 0.2, 0.01);
+        assert!(busy.live && !now.live && busy.vram.experts == now.vram.experts);
+        near(m.usage(&u, 3.13, Some(6.0)).vram.fixed, 0.0, 2.5);
         near(now.ram.free(), 3.13, 0.01);
         near(now.vram.free(), 0.636, 0.01);
         assert!(now.measured && now.ram.experts == 9.5);

@@ -250,20 +250,7 @@ pub fn settings_for(cfg: &Config, model: &Path, pack: Option<&Pack>, snap: &Snap
         c.set("profile_save", home.join(file).to_string_lossy().to_string());
     }
     let (machine, hw) = (memory::idle_machine(snap), snap.hw.clone().unwrap_or_default());
-    // the limit of the slider depends on the format of the conversation, and what Auto chooses, on the limit
-    for _ in 0..2 {
-        if let Some(limit) = recommend::context_limit(&c, pack, machine.as_ref()) {
-            c.options.iter_mut().filter(|o| o.key == "context" && !o.fixed_limit).for_each(|o| o.limit = limit.to_string());
-        }
-        let mut values = recommend::estimate(&c, &hw);
-        values.extend(recommend::memory_options(&c, &values, pack, machine.as_ref()));
-        values.into_iter().for_each(|(key, value)| c.set(&key, value));
-    }
-    if let Some((pack, machine)) = pack.zip(machine) {
-        if let Some(context) = recommend::context_that_fits(&c, pack, &machine) {
-            c.set("context", context);
-        }
-    }
+    recommend::apply(&mut c, pack, machine.as_ref(), &hw, &[]);
     c.tidy();
     c
 }

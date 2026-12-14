@@ -345,7 +345,7 @@ impl BasaltApp {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    for (color, key) in [(error_color(), "color_error"), (good(), "color_good"), (mem_fixed(), "color_memory"), (incognito_color(), "color_incognito")] {
+                    for (color, key) in [(flame(), "color_main"), (error_color(), "color_error"), (good(), "color_good"), (mem_fixed(), "color_memory"), (incognito_color(), "color_incognito")] {
                         let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                         ui.painter().rect_filled(dot, 2.5, color);
                         ui.label(RichText::new(t(lang, key)).size(12.0).color(fg2()));
@@ -379,7 +379,10 @@ impl BasaltApp {
             },
         );
         if changed.get() {
-            COLOR_BLIND.store(self.cfg.ui.color_blind, std::sync::atomic::Ordering::Relaxed);
+            if COLOR_BLIND.swap(self.cfg.ui.color_blind, std::sync::atomic::Ordering::Relaxed) != self.cfg.ui.color_blind {
+                crate::ui::theme(ui.ctx(), self.translucent);
+                ui.ctx().request_repaint_of(chat_window::id());
+            }
             self.save();
         }
     }
@@ -505,22 +508,34 @@ impl BasaltApp {
         }
     }
 
-    /// Both programs with their versions and, under them, the folders.
+    /// Both programs with their versions, one facing the other, with the button for both in the middle; under them, the folders.
     fn tab_install(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let end = ui.cursor().top() + self.tab_h;
-        let (mut magma, mut basalt, mut models) = (false, false, false);
-        self.halves(ui, Guide::Left, |app, ui| magma = app.product_magma(ui), |app, ui| basalt = app.product_basalt(ui, snap));
+        let (mut versions, mut models, mut setup) = (false, false, false);
+        let top = ui.cursor().top();
+        let wide = ui.available_width() >= WIDE - 60.0;
+        let (middle, width) = (ui.cursor().left() + ui.available_width() / 2.0, if versions::SUPPORTED { self.versions_button_width(ui) } else { 0.0 });
+        self.halves(ui, Guide::Left, |app, ui| app.product_magma(ui, width / 2.0, false), |app, ui| app.product_basalt(ui, snap, width / 2.0, wide));
+        if versions::SUPPORTED {
+            let place = |x: f32, y: f32| egui::Rect::from_center_size(egui::pos2(x, y), Vec2::new(width, 30.0));
+            let rect = if wide {
+                place(middle, top + 15.0)
+            } else {
+                ui.add_space(6.0);
+                let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+                place(row.center().x, row.center().y)
+            };
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::centered_and_justified(egui::Direction::LeftToRight)));
+            versions = small_button(&mut ui, t(self.lang, "ver_open"), true).on_hover_text(t(self.lang, "ver_open_hint")).clicked();
+        }
         ui.add_space(8.0);
         let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
         ui.painter().rect_filled(line, 0.0, rule());
         ui.add_space(8.0);
-        self.halves(ui, Guide::Left, |app, ui| models = app.install_paths(ui), |app, ui| app.install_state(ui, snap));
-        let setup = self.install_buttons(ui, snap, end);
-        if magma && matches!(self.upd.state(), updater::State::Idle | updater::State::UpToDate | updater::State::CheckFailed(_)) {
-            self.upd.check();
-            self.versions.check(true);
-        } else if magma || basalt {
-            self.open_versions();
+        self.halves(ui, Guide::Left, |app, ui| (models, setup) = app.install_paths(ui), |app, ui| app.install_state(ui, snap));
+        self.save_paths(ui, snap, end);
+        if versions {
+            self.open_versions(); // (it looks for new ones)
         }
         if models {
             self.open_models();
@@ -530,53 +545,47 @@ impl BasaltApp {
         }
     }
 
-    /// Icon, name with its version, what there is about it and a button; then whose it is. Returns whether the button was
-    /// clicked.
-    fn product(&self, ui: &mut egui::Ui, icon: Option<&egui::TextureHandle>, name: &str, state: (String, Color32), button: &str, (about, link): (&str, &str)) -> bool {
-        let row = Vec2::new(ui.available_width(), 30.0);
-        let clicked = ui
-            .allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+    fn versions_button_width(&self, ui: &egui::Ui) -> f32 {
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        ui.painter().layout_no_wrap(t(self.lang, "ver_open").into(), font, fg()).size().x + 28.0
+    }
+
+    /// Icon, name with its version and what there is about it; then whose it is. `taken`: room at the end of the first line
+    /// for half of the button of the versions. `mirror`: everything from the right.
+    fn product(&self, ui: &mut egui::Ui, icon: Option<&egui::TextureHandle>, name: &str, state: (String, Color32), (about, link): (&str, &str), taken: f32, mirror: bool) {
+        // (the button takes its place across the gap between the columns)
+        let row = Vec2::new((ui.available_width() - taken).max(120.0), 30.0);
+        let (line, column) = if mirror { (Layout::right_to_left(Align::Center), Align::Max) } else { (Layout::left_to_right(Align::Center), Align::Min) };
+        ui.with_layout(Layout::top_down(column), |ui| {
+            ui.allocate_ui_with_layout(row, line, |ui| {
                 if let Some(icon) = icon {
                     ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(28.0)));
                 }
                 ui.label(RichText::new(name).font(semibold(16.0)).color(fg()));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let clicked = !button.is_empty() && small_button(ui, button, true).clicked();
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&state.0).size(12.5).color(state.1)).truncate());
-                    });
-                    clicked
-                })
-                .inner
-            })
-            .inner;
-        // (the columns justify their text, which would be full of gaps)
-        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.add(egui::Label::new(RichText::new(&state.0).size(12.5).color(state.1)).truncate());
+            });
             ui.label(RichText::new(about).size(12.0).color(fg2()));
             ui.hyperlink_to(RichText::new(link.trim_start_matches("https://")).size(12.0), link);
         });
-        clicked
     }
 
-    fn product_magma(&mut self, ui: &mut egui::Ui) -> bool {
+    fn product_magma(&mut self, ui: &mut egui::Ui, taken: f32, mirror: bool) {
         use updater::State;
         let lang = self.lang;
-        let (state, button) = match self.upd.state() {
-            _ if !updater::SUPPORTED => ((String::new(), fg3()), ""),
-            State::Idle => ((String::new(), fg3()), "upd_check"),
-            State::Checking => ((t(lang, "checking").into(), fg3()), ""),
-            State::UpToDate => ((t(lang, "upd_to_date").into(), fg3()), "upd_check"),
-            State::CheckFailed(_) => ((t(lang, "upd_check_failed").into(), error_color()), "upd_check"),
-            State::Available(r, None) | State::Ready(r) => ((format!("{} {}", t(lang, "upd_new"), r.version), orange()), "upd_open"),
-            State::Available(_, Some(_)) => ((t(lang, "upd_failed").into(), error_color()), "upd_open"),
-            State::Downloading(_, f) => ((format!("{} {:.0} %", t(lang, "upd_downloading"), f * 100.0), fg2()), "upd_open"),
+        let state = match self.upd.state() {
+            State::Idle => (String::new(), fg3()),
+            State::Checking => (t(lang, "checking").into(), fg3()),
+            State::UpToDate => (t(lang, "upd_to_date").into(), fg3()),
+            State::CheckFailed(_) => (t(lang, "upd_check_failed").into(), error_color()),
+            State::Available(r, None) | State::Ready(r) => (format!("{} {}", t(lang, "upd_new"), r.version), orange()),
+            State::Available(_, Some(_)) => (t(lang, "upd_failed").into(), error_color()),
+            State::Downloading(_, f) => (format!("{} {:.0} %", t(lang, "upd_downloading"), f * 100.0), fg2()),
         };
-        let button = if button.is_empty() { "" } else { t(lang, button) };
         let name = format!("Magma {}", env!("CARGO_PKG_VERSION"));
-        self.product(ui, self.icon.as_ref(), &name, state, button, (t(lang, "about_app"), updater::REPOSITORY))
+        self.product(ui, self.icon.as_ref(), &name, state, (t(lang, "about_app"), updater::REPOSITORY), taken, mirror)
     }
 
-    fn product_basalt(&mut self, ui: &mut egui::Ui, snap: &Snapshot) -> bool {
+    fn product_basalt(&mut self, ui: &mut egui::Ui, snap: &Snapshot, taken: f32, mirror: bool) {
         let lang = self.lang;
         let version = self.basalt_version(snap).map(versions::label).unwrap_or_default();
         let state = match (self.versions.active(), self.basalt_news(snap)) {
@@ -585,13 +594,13 @@ impl BasaltApp {
             _ if version.is_empty() || self.versions.state().releases.is_empty() => (String::new(), fg3()),
             _ => (t(lang, "upd_to_date").into(), fg3()),
         };
-        let button = if versions::SUPPORTED { t(lang, "ver_open") } else { "" };
         let name = format!("Basalt {version}");
-        self.product(ui, self.basalt_icon.as_ref(), name.trim_end(), state, button, (t(lang, "about_basalt"), "https://basaltllm.com"))
+        self.product(ui, self.basalt_icon.as_ref(), name.trim_end(), state, (t(lang, "about_basalt"), "https://basaltllm.com"), taken, mirror)
     }
 
-    /// Returns whether the button for the models was clicked.
-    fn install_paths(&mut self, ui: &mut egui::Ui) -> bool {
+    /// Where Basalt and the model are, and the first installation. Returns whether the buttons for the models and for that
+    /// installation were clicked.
+    fn install_paths(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
         let lang = self.lang;
         let models = match self.catalog.active() {
             Some(a) => format!("{} {:.0} %", t(lang, "upd_downloading"), a.fraction() * 100.0),
@@ -600,7 +609,14 @@ impl BasaltApp {
         let e = self.paths_being_typed();
         path_field(ui, lang, "basalt_dir", &mut e.basalt_dir, true, None);
         ui.add_space(8.0);
-        path_field(ui, lang, "model", &mut e.model, false, Some(&models))
+        let models = path_field(ui, lang, "model", &mut e.model, false, Some(&models));
+        if !versions::SUPPORTED {
+            return (models, false);
+        }
+        ui.add_space(8.0);
+        let setup = heading(ui, t(lang, "sec_setup"), Some(t(lang, "setup_open")));
+        ui.with_layout(Layout::top_down(Align::Min), |ui| ui.label(RichText::new(t(lang, "setup_open_hint")).size(12.0).color(fg3())));
+        (models, setup)
     }
 
     fn paths_being_typed(&mut self) -> &mut EditPaths {
@@ -641,28 +657,23 @@ impl BasaltApp {
         });
     }
 
-    /// The last line of the tab: the first installation and saving the paths. Returns whether the first one was clicked.
-    fn install_buttons(&mut self, ui: &mut egui::Ui, snap: &Snapshot, end: f32) -> bool {
+    /// The last line of the tab: saving the paths.
+    fn save_paths(&mut self, ui: &mut egui::Ui, snap: &Snapshot, end: f32) {
         const H: f32 = 30.0;
         let lang = self.lang;
         ui.add_space((end - H - 2.0 - ui.cursor().top()).max(8.0));
         let e = self.paths_being_typed();
         let (dir, model, logs) = (e.basalt_dir.trim().to_string(), e.model.trim().to_string(), e.log_dir.trim().to_string());
         let dirty = dir != self.cfg.basalt_dir || model != self.cfg.model || logs != self.cfg.log_dir;
-        let (mut setup, mut save) = (false, false);
+        let mut save = false;
         let row = Vec2::new(ui.available_width(), H);
-        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
-            if versions::SUPPORTED {
-                setup = small_button(ui, t(lang, "setup_open"), true).on_hover_text(t(lang, "setup_open_hint")).clicked();
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.allocate_ui(Vec2::new(140.0, H), |ui| {
-                    save = tall_button(ui, t(lang, "save"), true, dirty && !snap.phase.active(), H).clicked();
-                });
-                if snap.phase.active() {
-                    ui.label(RichText::new(t(lang, "install_locked")).size(11.5).color(fg3()));
-                }
+        ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+            ui.allocate_ui(Vec2::new(140.0, H), |ui| {
+                save = tall_button(ui, t(lang, "save"), true, dirty && !snap.phase.active(), H).clicked();
             });
+            if snap.phase.active() {
+                ui.label(RichText::new(t(lang, "install_locked")).size(11.5).color(fg3()));
+            }
         });
         if save {
             self.edit = None;
@@ -680,22 +691,26 @@ impl BasaltApp {
                 self.ctrl.send(Cmd::Probe);
             }
         }
-        setup
     }
+}
+
+/// A name with, at the other end, a button of its own. Returns whether it was clicked.
+fn heading(ui: &mut egui::Ui, name: &str, button: Option<&str>) -> bool {
+    let row = Vec2::new(ui.available_width(), 26.0);
+    ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_height(26.0);
+        ui.label(RichText::new(name).size(12.5).color(fg2()));
+        let Some(text) = button else { return false };
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| small_button(ui, text, true).clicked()).inner
+    })
+    .inner
 }
 
 /// Name of a path with, at the other end, a button of its own; under it, the path and the button to choose another.
 /// Returns whether the first button was clicked.
 fn path_field(ui: &mut egui::Ui, lang: Lang, label: &str, value: &mut String, folder: bool, button: Option<&str>) -> bool {
     let row = Vec2::new(ui.available_width(), 26.0);
-    let clicked = ui
-        .allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
-            ui.set_min_height(26.0);
-            ui.label(RichText::new(t(lang, label)).size(12.5).color(fg2()));
-            let Some(text) = button else { return false };
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| small_button(ui, text, true).clicked()).inner
-        })
-        .inner;
+    let clicked = heading(ui, t(lang, label), button);
     ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
         if small_button(ui, t(lang, "choose"), true).clicked() {
             let dialog = rfd::FileDialog::new();

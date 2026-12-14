@@ -76,6 +76,8 @@ pub struct Snapshot {
     /// The memory was looked at: if there is nothing to show by now, there will not be.
     pub memory_ready: bool,
     pub ram_free: Option<f64>,
+    /// VRAM free now, in GiB: only while Basalt runs and the window can be seen.
+    pub vram_free: Option<f64>,
     /// Split reported by the running Basalt.
     pub measured: Option<Measured>,
     /// Corrections for the estimate of a model (file name), and a counter: the UI saves them when it changes.
@@ -158,6 +160,7 @@ impl Controller {
             measure_tries: 0,
             started: None,
             loading: None,
+            polled: None,
         };
         std::thread::Builder::new()
             .name("basalt-controller".into())
@@ -236,6 +239,14 @@ pub fn machine(hw: &crate::recommend::Hw, ram: Option<(f64, f64)>) -> Option<Mac
     })
 }
 
+/// GiB of VRAM free now, from what Basalt says is in use. What the driver keeps for itself is not free either.
+fn vram_free(status: &Value, hw: &crate::recommend::Hw) -> Option<f64> {
+    let gpu = status.get("machine")?.get("gpu")?;
+    let (used, total) = (gpu.get("used_mib")?.as_f64()?, gpu.get("total_mib")?.as_f64()?);
+    let free = total - used - hw.vram_reserved_mib.unwrap_or(0) as f64;
+    (total > 0.0 && used > 0.0).then_some(free.max(0.0) / 1024.0)
+}
+
 /// Basalt opens its server some seconds before it says that it is loading the model: until then "not loaded" does not mean
 /// that it was unloaded.
 fn just_now(at: Option<Instant>) -> bool {
@@ -276,6 +287,8 @@ struct Worker {
     started: Option<Instant>,
     /// When it was last seen loading the model.
     loading: Option<Instant>,
+    /// When Basalt was last asked.
+    polled: Option<Instant>,
 }
 
 impl Worker {
@@ -314,6 +327,7 @@ impl Worker {
         loop {
             let interval = match self.phase() {
                 Phase::Starting => Duration::from_millis(500), // the progress bar
+                Phase::Running if !crate::platform::in_tray() => Duration::from_secs(1), // the memory
                 p if p.active() => Duration::from_secs(2),
                 _ => Duration::from_secs(4),
             };
@@ -342,7 +356,13 @@ impl Worker {
                         self.probe();
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    // between two questions to Basalt, only the memory is looked at
+                    if self.phase() == Phase::Running && self.polled.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) {
+                        self.live_memory();
+                        continue;
+                    }
+                }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             self.poll();
@@ -363,7 +383,25 @@ impl Worker {
         });
     }
 
+    /// The memory free now, and the data of the server. Basalt says how much of the card is in use (it takes 2 ms, and no
+    /// library of NVIDIA here, which was 20 MB). Only while someone can see it.
+    fn live_memory(&mut self) {
+        let cfg = self.cfg();
+        let wanted = self.phase() == Phase::Running && !crate::platform::in_tray();
+        let status = if wanted && (cfg.ui.show_memory || cfg.ui.show_status) { api::status(&cfg) } else { None };
+        let ram = ram_gib().map(|r| r.1);
+        self.update(|s| {
+            s.ram_free = ram;
+            // (if it does not answer in time, the last one)
+            if status.is_some() || !wanted {
+                s.vram_free = status.as_ref().zip(s.hw.as_ref()).and_then(|(status, hw)| vram_free(status, hw));
+            }
+            s.status = status.filter(|_| cfg.ui.show_status);
+        });
+    }
+
     fn poll(&mut self) {
+        self.polled = Some(Instant::now());
         let cfg = self.cfg();
         let mut h = api::health(&cfg);
         // the port is a common one: without Basalt here, what answers is usually another program
@@ -383,11 +421,6 @@ impl Worker {
         }
         let recent = just_now(self.started) || just_now(self.loading);
         let phase = phase_of(&h, prev, self.child.is_some(), exited, recent);
-        let status = if phase == Phase::Running && cfg.ui.show_status {
-            api::status(&cfg)
-        } else {
-            None
-        };
         let log_path = launcher::latest_log(&cfg);
         let log_line = match phase {
             Phase::Starting => log_path.as_deref().and_then(launcher::last_line),
@@ -411,11 +444,11 @@ impl Worker {
             }
             s.phase = phase;
             s.health = h;
-            s.status = status;
             s.log_line = log_line;
             s.log_path = log_path;
         });
         self.watch_memory(prev, phase);
+        self.live_memory();
     }
 
     /// With Basalt stopped, keeps what the machine has free (for the estimate). Once it is loaded, reads the split it
@@ -660,6 +693,16 @@ mod tests {
     }
 
     /// What is asked for is seen without waiting for the thread, and a double click does not stop it.
+    #[test]
+    fn vram_of_a_running_basalt() {
+        let hw = crate::recommend::Hw { vram_reserved_mib: Some(259), ..Default::default() };
+        let status = serde_json::json!({"machine": {"gpu": {"used_mib": 7031.0, "total_mib": 8151.0}}});
+        assert!((vram_free(&status, &hw).unwrap() - 861.0 / 1024.0).abs() < 0.001);
+        // versions that do not say it
+        assert_eq!(vram_free(&serde_json::json!({"machine": {"gpu": null}}), &hw), None);
+        assert_eq!(vram_free(&serde_json::json!({}), &hw), None);
+    }
+
     #[test]
     fn the_start_is_seen_at_once() {
         let times = Arc::new(std::sync::atomic::AtomicU32::new(0));

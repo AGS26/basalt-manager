@@ -13,10 +13,6 @@ struct Palette {
     fg: Color32,
     fg2: Color32,
     fg3: Color32,
-    /// For letters and thin lines, and for large areas.
-    orange: Color32,
-    flame: Color32,
-    flame_hover: Color32,
     on_flame: Color32,
     /// Where one writes.
     field: Color32,
@@ -25,8 +21,6 @@ struct Palette {
     /// What is beside the conversation.
     side: Color32,
     code: Color32,
-    /// Background of a line that is gone.
-    gone_line: Color32,
     /// The part of a bar that is still empty.
     empty: Color32,
     others: Color32,
@@ -36,13 +30,19 @@ struct Palette {
     shade: Color32,
     /// The columns of the header: their sides, top and edges.
     stone: [Color32; 5],
-    /// Usual, and for people who do not tell some colours apart.
+    /// From here on: the usual one, and the one for people who do not tell some colours apart.
+    /// The orange for letters and thin lines, and for large areas.
+    orange: [Color32; 2],
+    flame: [Color32; 2],
+    flame_hover: [Color32; 2],
     error: [Color32; 2],
     good: [Color32; 2],
     cyan: [Color32; 2],
     blue: [Color32; 2],
     /// Background of a line that is new.
     new_line: [Color32; 2],
+    /// Background of a line that is gone.
+    gone_line: [Color32; 2],
 }
 
 const fn c(rgb: u32) -> Color32 {
@@ -58,26 +58,26 @@ const DARK: Palette = Palette {
     fg: c(0xe9ecee),
     fg2: c(0x9aa4ad),
     fg3: c(0x6f7982),
-    orange: c(0xff7a3d),
-    flame: c(0xff7a3d),
-    flame_hover: c(0xff8d5a),
     on_flame: c(0x0e1114),
     field: c(0x0a0c0f),
     talk: c(0x0e1114),
     incognito: c(0x16171d),
     side: c(0x0a0d10),
     code: c(0x0a0c0f),
-    gone_line: c(0x402114),
     empty: c(0x222a31),
     others: c(0x56606a),
     plain: c(0x5d7a96),
     shade: Color32::from_black_alpha(170),
     stone: [c(0x1a2026), c(0x2a323a), c(0x20272e), c(0x4a5661), c(0x0b0e11)],
+    orange: [c(0xff7a3d), c(0xf08800)],
+    flame: [c(0xff7a3d), c(0xf08800)],
+    flame_hover: [c(0xff8d5a), c(0xff9f2e)],
     error: [c(0xff5d5d), c(0xffd84a)],
     good: [c(0x2fae86), c(0xbfe3ff)],
     cyan: [c(0x35c3df), c(0x4aa8ff)],
     blue: [c(0x4d8fcb), c(0x2f7fd6)],
     new_line: [c(0x10343c), c(0x152d42)],
+    gone_line: [c(0x402114), c(0x40290a)],
 };
 
 /// Each cream has its place: the window, darker than its cards; what is beside the conversation, darker than it.
@@ -90,33 +90,33 @@ const LIGHT: Palette = Palette {
     fg: c(0x29231b),
     fg2: c(0x5a5043),
     fg3: c(0x74695a),
-    orange: c(0xb8450f),
-    flame: c(0xdb571c),
-    flame_hover: c(0xe86a30),
     on_flame: Color32::WHITE,
     field: c(0xffffff),
     talk: c(0xf8f2e6),
     incognito: c(0xe9eff0),
     side: c(0xe6dac5),
     code: c(0xece2cf),
-    gone_line: c(0xf0b391),
     empty: c(0xddcfb7),
     others: c(0xa3957f),
     plain: c(0x8fa3b5),
     shade: Color32::from_rgba_premultiplied(0x0c, 0x0a, 0x06, 76),
     stone: [c(0xc0ae8e), c(0xa8946f), c(0xb3a07d), c(0xd8c9ad), c(0xf3ebdc)],
+    orange: [c(0xb8450f), c(0xa84f00)],
+    flame: [c(0xdb571c), c(0xc96500)],
+    flame_hover: [c(0xe86a30), c(0xdb7610)],
     error: [c(0xa0103f), c(0x560f3a)],
     good: [c(0x1b7f5e), c(0x0e4c86)],
     cyan: [c(0x08748c), c(0x1a72ba)],
     blue: [c(0x3a78b5), c(0x6fa8dc)],
     new_line: [c(0x9bd0d6), c(0xa3c6ec)],
+    gone_line: [c(0xf0b391), c(0xf0bd7e)],
 };
 
 /// The light colours are in use.
 static IS_LIGHT: AtomicBool = AtomicBool::new(false);
 /// Set for people who do not tell red from green, or orange, apart (Settings → Application). Those of both sets were chosen
 /// with a simulation of protanopia, deuteranopia and tritanopia (OKLab distances): every pair that means something different
-/// is at least 12 apart, and the orange stays.
+/// is at least 12 apart. The orange is yellower: the usual one gets close to the greys without the red.
 pub static COLOR_BLIND: AtomicBool = AtomicBool::new(false);
 
 pub fn is_light() -> bool {
@@ -143,7 +143,11 @@ fn for_everyone(pair: [Color32; 2]) -> Color32 {
 macro_rules! colors {
     ($($name:ident)*) => { $(pub fn $name() -> Color32 { now().$name })* };
 }
-colors!(bg panel raised raised_hover rule fg fg2 fg3 orange flame flame_hover on_flame field talk incognito side code gone_line empty others plain shade);
+macro_rules! colors_for_everyone {
+    ($($name:ident)*) => { $(pub fn $name() -> Color32 { for_everyone(now().$name) })* };
+}
+colors_for_everyone!(orange flame flame_hover new_line gone_line);
+colors!(bg panel raised raised_hover rule fg fg2 fg3 on_flame field talk incognito side code empty others plain shade);
 
 pub fn stone() -> [Color32; 5] {
     now().stone
@@ -161,10 +165,6 @@ pub fn good() -> Color32 {
 /// The orange of an incognito chat, and what is new in a file.
 pub fn incognito_color() -> Color32 {
     for_everyone(now().cyan)
-}
-
-pub fn new_line() -> Color32 {
-    for_everyone(now().new_line)
 }
 
 /// The fixed part of the memory.
@@ -202,11 +202,13 @@ mod tests {
                 assert!(contrast(p.fg, back) > 10.0);
                 assert!(contrast(p.fg2, back) > 5.5);
                 assert!(contrast(p.fg3, back) > 3.8, "{:?}", contrast(p.fg3, back));
-                assert!(contrast(p.orange, back) > 3.8, "{:?}", contrast(p.orange, back));
+                for orange in p.orange {
+                    assert!(contrast(orange, back) > 3.8, "{:?}", contrast(orange, back));
+                }
                 assert!(contrast(p.error[0], back).min(contrast(p.error[1], back)) > 4.5);
             }
-            assert!(contrast(p.on_flame, p.flame) > 3.5);
-            for line in [p.new_line[0], p.new_line[1], p.gone_line] {
+            assert!(p.flame.iter().all(|f| contrast(p.on_flame, *f) > 3.5));
+            for line in p.new_line.into_iter().chain(p.gone_line) {
                 assert!(contrast(p.fg, line) > 8.0);
                 assert!(contrast(line, p.side) > 1.2, "a changed line stands out: {:?}", contrast(line, p.side));
             }

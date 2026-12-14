@@ -85,7 +85,7 @@ pub struct ModelSettings {
     pub auto: Option<AutoRec>,
 }
 
-const PER_MODEL: &[&str] = &["context", "kv", "drafter", "vision", "ple_io", "kv_resident", "profile_save", "alias"];
+pub const PER_MODEL: &[&str] = &["context", "kv", "drafter", "vision", "ple_io", "kv_resident", "profile_save", "alias"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]

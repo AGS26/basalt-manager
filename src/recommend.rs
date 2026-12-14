@@ -12,6 +12,8 @@ pub struct Hw {
     pub vram_mib: Option<u64>,
     /// Free when it was asked (Basalt may have been running).
     pub vram_free_mib: Option<u64>,
+    /// What the driver keeps for itself: neither free nor in use.
+    pub vram_reserved_mib: Option<u64>,
     /// NVIDIA cards in the computer.
     pub gpus: usize,
     pub ram_mib: Option<u64>,
@@ -25,7 +27,7 @@ pub fn detect() -> Hw {
     };
     let mut cmd = Command::new("nvidia-smi");
     cmd.args([
-        "--query-gpu=name,memory.total,memory.free",
+        "--query-gpu=name,memory.total,memory.free,memory.used",
         "--format=csv,noheader,nounits",
     ]);
     crate::platform::no_window(&mut cmd);
@@ -33,9 +35,12 @@ pub fn detect() -> Hw {
         let text = String::from_utf8_lossy(&out.stdout);
         hw.gpus = text.lines().filter(|l| l.contains(',')).count();
         if let Some(line) = text.lines().next() {
-            let mut parts = line.rsplitn(3, ',');
+            let mut parts = line.rsplitn(4, ',');
+            let used: Option<u64> = parts.next().and_then(|v| v.trim().parse().ok());
             hw.vram_free_mib = parts.next().and_then(|v| v.trim().parse().ok());
             hw.vram_mib = parts.next().and_then(|v| v.trim().parse().ok());
+            let taken = used.zip(hw.vram_free_mib).map(|(u, f)| u + f);
+            hw.vram_reserved_mib = hw.vram_mib.zip(taken).map(|(total, taken)| total.saturating_sub(taken));
             hw.gpu_name = parts.next().map(|n| n.trim().to_string());
         }
     }
@@ -133,6 +138,42 @@ pub fn context_that_fits(cfg: &Config, pack: &Pack, machine: &Machine) -> Option
     Some(fits.to_string())
 }
 
+/// Sets what Auto would choose for the configured model and, if nothing fixed it, the limit of its context. `only`: the
+/// options it may change (all of them if empty).
+pub fn apply(cfg: &mut Config, pack: Option<&Pack>, machine: Option<&Machine>, hw: &Hw, only: &[&str]) {
+    let may = |key: &str| only.is_empty() || only.contains(&key);
+    // the limit of the slider depends on the format of the conversation, and what Auto chooses, on the limit
+    for _ in 0..2 {
+        if let Some(limit) = context_limit(cfg, pack, machine) {
+            cfg.options.iter_mut().filter(|o| o.key == "context" && !o.fixed_limit).for_each(|o| o.limit = limit.to_string());
+        }
+        let mut values = estimate(cfg, hw);
+        values.extend(memory_options(cfg, &values, pack, machine));
+        values.into_iter().filter(|(key, _)| may(key)).for_each(|(key, value)| cfg.set(&key, value));
+    }
+    // Basalt does not start with a context that does not fit
+    if let Some(context) = pack.zip(machine).and_then(|(p, m)| context_that_fits(cfg, p, m)) {
+        cfg.set("context", context);
+    }
+}
+
+/// Changes the model and leaves the settings ready to start with it: the last ones it had or, the first time, what Auto
+/// would choose. Those of the computer (memory reserves, network…) stay as they are.
+pub fn use_model(cfg: &mut Config, path: &str, pack: Option<&Pack>, snap: &crate::controller::Snapshot) {
+    let new = crate::setup::is_new(cfg, &crate::config::file_name(path));
+    cfg.use_model(path);
+    let machine = memory::idle_machine(snap);
+    let hw = snap.hw.as_ref().filter(|hw| new && hw.vram_mib.is_some());
+    // (about an unknown one there is nothing to recommend)
+    if let Some(hw) = hw.filter(|_| cfg.family().is_some()) {
+        let shared = cfg.context_shared;
+        let only: Vec<&str> = crate::config::PER_MODEL.iter().copied().filter(|k| !(shared && *k == "context")).collect();
+        apply(cfg, pack, machine.as_ref(), hw, &only);
+    } else if let Some(context) = pack.zip(machine.as_ref()).and_then(|(p, m)| context_that_fits(cfg, p, m)) {
+        cfg.set("context", context);
+    }
+}
+
 /// Highest context worth offering: the largest value of the slider that the model admits and, with the other settings,
 /// fits in the VRAM of the computer when nothing else uses it.
 pub fn context_limit(cfg: &Config, pack: Option<&Pack>, machine: Option<&Machine>) -> Option<u64> {
@@ -188,6 +229,40 @@ mod tests {
         assert_eq!(r["drafter"], "mtp");
         assert_eq!(r["context"], "131072");
         assert_eq!(r["vision"], "dynamic");
+    }
+
+    #[test]
+    fn a_model_starts_with_its_own_settings() {
+        use crate::memory::tests::{machine, qwen4};
+        let hw = Hw { vram_mib: Some(8151), ram_mib: Some(32_400), ..Default::default() };
+        let snap = crate::controller::Snapshot { machine: Some(machine(19.0)), hw: Some(hw), ..Default::default() };
+        let value = |c: &Config, key: &str| c.option(key).unwrap().value.clone();
+        let (gemma, qwen) = ("Gemma-4-26B-A4B-it-NVFP4-F8.basalt", "Qwen4-35B-A3B-NVFP4.basalt");
+        let mut c = cfg();
+        c.model = gemma.into();
+        c.set("vram_reserve", "1024".into());
+        c.set("vision", "off".into());
+        // the first time, the recommended ones; not those of the computer
+        use_model(&mut c, qwen, Some(&qwen4()), &snap);
+        assert_eq!((value(&c, "kv"), value(&c, "drafter"), value(&c, "vision")), ("nvfp4".into(), "mtp".into(), "dynamic".into()));
+        assert_eq!((value(&c, "context"), value(&c, "vram_reserve")), ("131072".into(), "1024".into()));
+        // later, the last ones it had
+        c.set("kv", "int8".into());
+        c.set("context", "65536".into());
+        use_model(&mut c, gemma, None, &snap);
+        assert_eq!(value(&c, "vision"), "off");
+        use_model(&mut c, qwen, Some(&qwen4()), &snap);
+        assert_eq!((value(&c, "kv"), value(&c, "context")), ("int8".into(), "65536".into()));
+        // an unknown one keeps what is sure to work
+        use_model(&mut c, "New.basalt", None, &snap);
+        assert_eq!((value(&c, "kv"), value(&c, "drafter")), ("".into(), "".into()));
+        // one context for all the models
+        let mut c = cfg();
+        (c.model, c.context_shared) = (gemma.into(), true);
+        c.set("context", "65536".into());
+        c.remember_context();
+        use_model(&mut c, qwen, Some(&qwen4()), &snap);
+        assert_eq!((value(&c, "context"), value(&c, "kv")), ("65536".into(), "nvfp4".into()));
     }
 
     #[test]

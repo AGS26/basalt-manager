@@ -595,15 +595,9 @@ impl BasaltApp {
         }
     }
 
-    /// Changes the model and leaves the settings ready to start with it.
+    /// Changes the model and leaves the settings ready to start with it (see `recommend::use_model`).
     pub(super) fn switch_model(&mut self, path: &str, pack: Option<&crate::memory::Pack>, snap: &Snapshot) {
-        self.cfg.use_model(path);
-        if let Some((pack, machine)) = pack.zip(crate::memory::idle_machine(snap)) {
-            // Basalt does not start with a context that does not fit
-            if let Some(context) = crate::recommend::context_that_fits(&self.cfg, pack, &machine) {
-                self.cfg.options.iter_mut().filter(|o| o.key == "context").for_each(|o| o.value = context.clone());
-            }
-        }
+        crate::recommend::use_model(&mut self.cfg, path, pack, snap);
         self.edit = None;
         self.installed = None;
         self.results = None; // they were of the other model
