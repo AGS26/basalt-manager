@@ -23,6 +23,16 @@ around it: launching, stopping, configuration and status at a glance. Up to 0.3.
 - **Status**: stopped / loading / running, the server URL and the API URL with copy buttons, and optionally live data from
   `/v1/status` (model, context, uptime, last decode/prefill speed, VRAM, GPU temperature and power, RAM). The main button
   fills up and says what Basalt is doing while it loads, and empties as a stop gives the memory back.
+- **Chat** with the loaded model in a small window, without a browser: replies as they are written, with their code, tables and
+  formulas; how much the model thinks, what it thought, and a button to have the answer now; images, PDF, Office and text
+  files (dropped, pasted, or a photo of the camera); context used and tokens per second. Clicking the
+  name of the model changes it, or its context, without losing the chat. With hardly any
+  context left, the model can sum the chat up to carry on in a new one. Give it a **folder** and it works in it, read only
+  or also writing: its tree stays at the side, with what it has read, changed and created, and each change shows its
+  differences, also beside the chat, and can be undone. It never leaves the folder, deletes files or runs anything, and a copy of each file is kept
+  before its first change. The chats are kept on your disk,
+  unencrypted, in the folder `chats` beside `magma.json`, unless you turn it off or use an incognito one. While it is open
+  the main window waits in the tray, and nothing is drawn unless there is something new.
 - **Choose the model** next to the status, among the ones on your disk. If Basalt is running, it restarts with it after
   asking. Each one keeps its own settings and test result.
 - **Download models**: a window (from that list, or Settings → Installation and versions) with the models published on
@@ -38,6 +48,7 @@ around it: launching, stopping, configuration and status at a glance. Up to 0.3.
   concurrent requests, network access, unloading the model when idle); Settings → Basalt has the rest (checkpoints,
   expert profile, conversations kept in RAM or on disk, alias, API key…). Anything else goes in "Extra arguments", checked
   against the options your Basalt version lists.
+- **Dark or light**, in cream, or the same as the system (Settings → Application), with other colors for color blindness in both.
 - **Memory amounts are sliders** sized to your computer, with the exact value editable beside them ("700", "2 GB", "128K").
   The dots on the bar are the default and recommended values, and it sticks to them.
   In grey, Basalt's own default; clear the value or double-click the bar to go back to it.
@@ -52,13 +63,15 @@ around it: launching, stopping, configuration and status at a glance. Up to 0.3.
   and on the SSD. A window then shows the figures and what would change, to apply it or not. [How it works](#the-performance-test). Click the progress bar to stop it.
 - **System tray**: closing the window while Basalt runs can minimize to the tray, quit and stop Basalt, or quit and leave
   Basalt running (Settings → Application). A click on the icon opens the window; the right button, the menu to start or stop
-  Basalt, open its web console, copy the API address or quit.
+  Basalt, open the chat or the web console, copy the API address or quit.
 - **Light**: about 20 MB of RAM with the window open and 5 MB in the tray, where it uses about 1 % of a CPU core, so that the
   memory and the processor are left for the model (measured on one computer, with Intel graphics; Windows keeps more memory
   reserved).
-- **Settings view** (gear), in three tabs by what each thing is about. *Basalt*: the other launch settings, the context limit
-  (automatic for the model and your VRAM, or fixed: 128K…1M) and the extra arguments. *Application*: language, what closing
-  does, what the main window shows, looking for updates. *Installation and versions*: Magma and Basalt, and the folders.
+- **Settings view** (gear), in four tabs by what each thing is about. *Basalt*: the other launch settings, the context limit
+  (automatic for the model and your VRAM, or fixed: 128K…1M) and the extra arguments. *Chat*: history, size of
+  the text, instructions for the model. *Application*: language, what closing
+  does, what the main window shows, looking for updates,
+  colors for color blindness. *Installation and versions*: Magma and Basalt, and the folders.
 - **One place for updates**: Magma and Basalt are checked at startup (can be turned off in Settings → Application), and an
   arrow next to the window buttons names what is new. It opens a window with what each one brings. Magma is downloaded there,
   a bar in the header shows the progress, and "Update" restarts the app into it; Basalt keeps running meanwhile.
@@ -143,7 +156,7 @@ The configuration is saved as `magma.json` next to the executable if that file o
 | `models_dir` | Folder for the downloaded models (empty = that of the current model) |
 | `models` | Settings of the models used before, which come back with them (written by the app) |
 | `setup` | Folder chosen in the first installation, and the model it was getting if it did not finish (written by the app) |
-| `ui` | `language` (`auto`/`es`/`en`), `backdrop` (`acrylic`/`mica`/`none`), `close_action` (`tray`/`stop`/`leave`), `check_updates`, … |
+| `ui` | `language` (`auto`/`es`/`en`), `backdrop` (`acrylic`/`mica`/`none`), `close_action` (`tray`/`stop`/`leave`), `check_updates`, `color_blind`, `chat_history` (keep the chats), `chat_instructions`, `chat_effort` (last level of thinking), … |
 
 ## Command line
 
@@ -222,8 +235,10 @@ GPUs.
 With Gemma 4 and Inkling 2, Basalt fills the RAM down to its reserve (2 GB) and then needs more for the first requests; below
 the reserve for 10 seconds it stops every request with "RAM low". When the RAM is short for that, the app adds to the start a
 smaller `--checkpoint-pool-mib` and, with Gemma, `--resident-budget-gib`, worked out from the RAM free at that moment: part of
-the experts is read from the SSD, but it keeps answering. If you set *Experts RAM* yourself, yours is used. Inkling cannot leave
-experts on the SSD: if they do not fit in the RAM it does not start, and the app says how much is missing.
+the experts is read from the SSD, but it keeps answering. With Qwen4 that limit is only added when the RAM is tight and you
+set a *RAM reserve* under 2 GB: without it Basalt would close at the end of the load ("RAM ran out loading"). If you set
+*Experts RAM* yourself, yours is used. Inkling cannot leave experts on the SSD: if they do not fit in the RAM it does not
+start, and the app says how much is missing.
 
 ## Downloading models
 
@@ -303,13 +318,18 @@ src/
   updater.rs      updates of the app from its GitHub releases
   github.rs       what both have in common: reading a release and the hash of its file
   api.rs          tolerant HTTP client (/health, /v1/models, /v1/status, unload, chat speed)
+  chat.rs         the chat's requests to Basalt, read as they arrive
+  markdown.rs     a reply as blocks (math.rs: formulas as symbols)
+  attach.rs       files that go with a message
+  folder.rs       the folder of a chat: the tools of the model and what keeps them safe
+  history.rs      the saved chats
   launcher.rs     build the command line, start, stop safely, logs
   controller.rs   background thread: polling, start/stop/test commands, state snapshot
   memory.rs       VRAM/RAM estimate from the model file header, corrected with Basalt's own log
   recommend.rs    hardware-based recommendation for Auto
   autotest.rs     the performance test
   i18n.rs         English and Spanish texts
-  ui/             egui window (app.rs), settings (settings.rs), models (models.rs), versions and updates (versions.rs), first installation (setup.rs), test results (results.rs), theme and fonts (mod.rs), tray (tray.rs)
+  ui/             egui window (app.rs), settings (settings.rs), models (models.rs), versions and updates (versions.rs), first installation (setup.rs), test results (results.rs), chat (chat.rs, markdown.rs, tree.rs, changes.rs), theme and fonts (mod.rs), tray (tray.rs)
   platform/       OS-specific code behind the same functions (windows.rs, linux.rs)
 tests/fixtures/   real Basalt help output and /v1/status samples used by the unit tests
 ```

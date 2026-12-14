@@ -39,5 +39,5 @@ SOFTWARE.
 ## Rust crates
 
 The application links several open-source Rust crates (eframe/egui, tray-icon, window-vibrancy, ureq, native-tls, sha2, serde,
-serde_json, dirs, rfd, png, windows-sys, libc, winresource). Their licenses (mostly MIT and/or Apache-2.0) can be
+serde_json, dirs, rfd, png, pulldown-cmark, windows-sys, libc, winresource). Their licenses (mostly MIT and/or Apache-2.0) can be
 listed with `cargo license` or `cargo about`.
