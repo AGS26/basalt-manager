@@ -17,6 +17,11 @@ use std::time::Duration;
 /// What Basalt's documentation asks for (docs/platforms.md, 0.7.3).
 const COMPUTE: (u32, u32) = (12, 0);
 pub const DRIVER: u32 = 580;
+/// The same on Linux, where NVIDIA gives all its numbers, and the ones with which Basalt repeats a reply without end.
+const DRIVER_LINUX: [u32; 3] = [580, 95, 5];
+const DRIVER_LOOPS: [[u32; 3]; 2] = [[615, 0, 0], [615, 71, 9]];
+/// C library its files for Linux were built with.
+const GLIBC: (u32, u32) = (2, 38);
 /// Ada Lovelace (RTX 40): Basalt does not run there, but an unofficial version of it does.
 const ADA: (u32, u32) = (8, 9);
 const WINDOWS_BUILD: u32 = 18_362;
@@ -36,6 +41,8 @@ pub struct Computer {
     /// The one Basalt would use: the first Blackwell or, without any, the first one.
     pub gpu: Option<Gpu>,
     pub windows: Option<u32>,
+    /// Its name, and the version of its C library.
+    pub linux: Option<(String, (u32, u32))>,
     pub avx2: bool,
     pub ram_mib: Option<u64>,
     /// Memory Windows can promise: (limit, available), in MiB.
@@ -88,6 +95,7 @@ pub fn look() -> Computer {
     let mut pc = Computer {
         gpu: gpus.iter().find(|g| g.compute == COMPUTE).or(gpus.first()).cloned(),
         windows: platform::system_build(),
+        linux: platform::linux(),
         avx2,
         ram_mib: platform::ram_mib().map(|r| r.0),
         commit_mib: platform::commit_mib(),
@@ -97,7 +105,24 @@ pub fn look() -> Computer {
     pc
 }
 
-/// Debug builds: `MAGMA_SETUP_DEMO=nogpu|oldgpu|adagpu|olddriver|oldwindows|noavx2|lowcommit` (several, with commas).
+/// What is wrong with a driver: "580.95.05" on Linux, "621.47" on Windows.
+fn driver_problem(driver: &str, linux: bool) -> Option<&'static str> {
+    let mut numbers = driver.trim().split('.').map(|n| n.parse::<u32>().ok());
+    let old = if linux { "setup_old_driver_linux" } else { "setup_old_driver" };
+    let Some(first) = numbers.next().flatten() else { return Some(old) };
+    if !linux {
+        return (first < DRIVER).then_some(old);
+    }
+    let mut next = || numbers.next().flatten().unwrap_or(0);
+    let v = [first, next(), next()];
+    match v {
+        _ if v < DRIVER_LINUX => Some(old),
+        _ if DRIVER_LOOPS[0] <= v && v < DRIVER_LOOPS[1] => Some("setup_loop_driver"),
+        _ => None,
+    }
+}
+
+/// Debug builds: `MAGMA_SETUP_DEMO=nogpu|oldgpu|adagpu|olddriver|loopdriver|oldwindows|oldlinux|noavx2|lowcommit` (several, with commas).
 #[cfg(debug_assertions)]
 fn demo(pc: &mut Computer) {
     for what in std::env::var("MAGMA_SETUP_DEMO").unwrap_or_default().split(',') {
@@ -106,7 +131,9 @@ fn demo(pc: &mut Computer) {
             ("oldgpu", Some(g)) => (g.name, g.compute) = ("NVIDIA GeForce RTX 3060".into(), (8, 6)),
             ("adagpu", Some(g)) => (g.name, g.compute) = ("NVIDIA GeForce RTX 4080".into(), ADA),
             ("olddriver", Some(g)) => g.driver = "566.14".into(),
+            ("loopdriver", Some(g)) => g.driver = "615.45.02".into(),
             ("oldwindows", _) => pc.windows = Some(17_763),
+            ("oldlinux", _) => pc.linux = Some(("Ubuntu 22.04.5 LTS".into(), (2, 35))),
             ("noavx2", _) => pc.avx2 = false,
             ("lowcommit", _) => pc.commit_mib = Some((37_000, 16_000)),
             _ => {}
@@ -127,13 +154,15 @@ impl Computer {
                     _ => Some("setup_old_gpu"),
                 };
                 out.push(check(Item::Gpu, format!("{}  ·  {:.0} GB", g.name, g.vram_mib as f64 / 1024.0), bad));
-                let branch = g.driver.split('.').next().and_then(|d| d.parse::<u32>().ok());
-                out.push(check(Item::Driver, g.driver.clone(), branch.is_none_or(|b| b < DRIVER).then_some("setup_old_driver")));
+                out.push(check(Item::Driver, g.driver.clone(), driver_problem(&g.driver, self.linux.is_some())));
             }
         }
         if let Some(b) = self.windows {
             let name = if b >= WINDOWS_11 { "Windows 11" } else { "Windows 10" };
             out.push(check(Item::System, format!("{name} ({b})"), (b < WINDOWS_BUILD).then_some("setup_old_windows")));
+        }
+        if let Some((name, libc)) = &self.linux {
+            out.push(check(Item::System, format!("{name} (glibc {}.{})", libc.0, libc.1), (*libc < GLIBC).then_some("setup_old_linux")));
         }
         out.push(check(Item::Cpu, if self.avx2 { "AVX2".into() } else { String::new() }, (!self.avx2).then_some("setup_no_avx2")));
         if let Some(ram) = self.ram_mib {
@@ -357,6 +386,7 @@ mod tests {
         Computer {
             gpu: parse_gpus("NVIDIA GeForce RTX 5070 Laptop GPU, 12.0, 621.47, 8151\r\n").pop(),
             windows: Some(26_300),
+            linux: None,
             avx2: true,
             ram_mib: Some(32_397),
             commit_mib: Some((48_000, 35_000)),
@@ -381,6 +411,19 @@ mod tests {
         assert_eq!(problems(&|c| c.gpu.as_mut().unwrap().driver = "580.10".into()), [""; 0]);
         assert_eq!(problems(&|c| c.windows = Some(17_763)), ["setup_old_windows"]);
         assert_eq!(problems(&|c| c.avx2 = false), ["setup_no_avx2"]);
+        let linux = |driver: &str, libc: (u32, u32)| {
+            problems(&|c| {
+                (c.windows, c.commit_mib, c.linux) = (None, None, Some(("CachyOS".into(), libc)));
+                c.gpu.as_mut().unwrap().driver = driver.into();
+            })
+        };
+        let none: [&str; 0] = [];
+        for good in ["580.95.05", "610.43.02", "615.71.09", "620.10"] {
+            assert_eq!(linux(good, (2, 38)), none, "{good}");
+        }
+        assert_eq!([linux("580.82.07", (2, 43)), linux("570.10", (2, 43))], [["setup_old_driver_linux"]; 2]);
+        assert_eq!([linux("615.36", (2, 43)), linux("615.71.08", (2, 43))], [["setup_loop_driver"]; 2]);
+        assert_eq!(linux("620.10", (2, 35)), ["setup_old_linux"]);
         // messages instead of cards
         assert!(parse_gpus("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n").is_empty());
         assert!(parse_gpus("GeForce GT 710, [N/A], 391.35, 2048").is_empty());

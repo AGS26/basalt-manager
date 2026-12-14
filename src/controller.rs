@@ -181,7 +181,6 @@ impl Controller {
         s
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn phase(&self) -> Phase {
         self.shared.lock().map(|s| s.seen()).unwrap_or_default()
     }

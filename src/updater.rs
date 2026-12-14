@@ -1,9 +1,10 @@
 //! Updates of the app itself, from the GitHub releases of `repository` (Cargo.toml). The new executable is downloaded
 //! next to the running one, checked against the SHA-256 GitHub publishes and, when the user asks for it, swapped in:
-//! Windows allows renaming a running exe, so no helper program is needed.
+//! Windows allows renaming a running exe, so no helper program is needed. On Linux it is an AppImage, and the same is done.
 
 use crate::download::{self, Job};
 use crate::github;
+use crate::platform;
 use crate::probe::parse_version;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -12,13 +13,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Only Windows releases are published for now.
-pub const SUPPORTED: bool = cfg!(all(windows, target_arch = "x86_64"));
+/// Can this copy be updated?
+pub fn supported() -> bool {
+    platform::can_update()
+}
+
 pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// Addresses of the project: the first one, from when it was called Basalt Manager, and the one it can be renamed to
 /// (GitHub redirects the old one, but the files then come from the new one).
 const TRUSTED: [&str; 2] = ["https://github.com/AGS26/basalt-manager", "https://github.com/AGS26/magma"];
-const ASSET_SUFFIX: &str = "-windows-x64.exe";
+const ASSET_SUFFIX: &str = if cfg!(windows) { "-windows-x64.exe" } else { "-linux-x64.AppImage" };
+const LOST: &str = "the program does not know where it is";
 /// Argument of the new version's first start: the PID of the old one, to wait for it.
 pub const AFTER_UPDATE: &str = "--after-update";
 
@@ -193,7 +198,7 @@ fn sibling(exe: &Path, tag: &str) -> PathBuf {
 }
 
 fn fetch(r: &Release, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<(), download::Error> {
-    let exe = std::env::current_exe()?;
+    let exe = platform::program_file().ok_or_else(|| download::Error::Failed(LOST.into()))?;
     let new = sibling(&exe, "new");
     download::fetch(
         &Job { url: &r.file.url, dest: &new, size: r.file.size, sha256: &r.file.sha256 },
@@ -204,10 +209,11 @@ fn fetch(r: &Release, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<(),
             }
         },
     )?;
+    platform::make_runnable(&new)?;
     // it must run on this machine and be the version it claims before it replaces anything
     let mut cmd = Command::new(&new);
     cmd.arg("--version");
-    crate::platform::no_window(&mut cmd);
+    platform::no_window(&mut cmd);
     let out = crate::probe::run_capture(cmd, Duration::from_secs(30)).unwrap_or_default();
     if parse_version(&out) != parse_version(&r.version) {
         let _ = std::fs::remove_file(&new);
@@ -217,7 +223,7 @@ fn fetch(r: &Release, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<(),
 }
 
 fn install(r: &Release) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = platform::program_file().ok_or(LOST)?;
     let (new, old) = (sibling(&exe, "new"), sibling(&exe, "old"));
     if download::sha256_file(&new)? != r.file.sha256 {
         let _ = std::fs::remove_file(&new);
@@ -226,7 +232,7 @@ fn install(r: &Release) -> Result<(), String> {
     swap(&exe, &new, &old)?;
     let mut cmd = Command::new(&exe);
     cmd.args([AFTER_UPDATE, &std::process::id().to_string()]);
-    crate::platform::detach(&mut cmd);
+    platform::detach(&mut cmd);
     cmd.spawn().map(|_| ()).map_err(|e| {
         let _ = swap(&exe, &old, &new);
         e.to_string()
@@ -253,7 +259,7 @@ pub fn wait_for_old(args: &[String]) {
         return;
     };
     for _ in 0..150 {
-        if !crate::platform::process_alive(pid) {
+        if !platform::process_alive(pid) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -263,7 +269,8 @@ pub fn wait_for_old(args: &[String]) {
 /// Deletes the previous version left by an update, in the background: Windows can keep the file of a process that has
 /// just ended in use for a moment.
 pub fn clean_up() {
-    let Ok(old) = std::env::current_exe().map(|exe| sibling(&exe, "old")) else {
+    // (a copy that is not updated did not leave anything, and a file with that name is not its own)
+    let Some(old) = platform::program_file().filter(|_| supported()).map(|exe| sibling(&exe, "old")) else {
         return;
     };
     if !old.exists() {
@@ -306,12 +313,12 @@ mod tests {
         json!({
             "tag_name": tag,
             "assets": [
-                {"name": format!("magma-{tag}-windows-x64.zip"), "size": 5, "digest": "sha256:00",
+                {"name": format!("magma-{tag}-other-x64.zip"), "size": 5, "digest": "sha256:00",
                  "browser_download_url": "x"},
-                {"name": format!("magma-{tag}-windows-x64.exe"), "size": 4_000_000,
+                {"name": format!("magma-{tag}{ASSET_SUFFIX}"), "size": 4_000_000,
                  "digest": format!("sha256:{}", "Ab".repeat(32)),
                  "browser_download_url":
-                    format!("{REPOSITORY}/releases/download/{tag}/magma-{tag}-windows-x64.exe")}
+                    format!("{REPOSITORY}/releases/download/{tag}/magma-{tag}{ASSET_SUFFIX}")}
             ]
         })
     }

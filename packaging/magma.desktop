@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Magma
+Comment=Local models with Basalt
+Comment[es]=Modelos en local con Basalt
+Exec=magma
+Icon=magma
+Terminal=false
+Categories=Utility;
+StartupWMClass=magma

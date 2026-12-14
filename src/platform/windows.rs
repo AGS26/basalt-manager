@@ -91,6 +91,33 @@ pub fn runs_from(pid: u32, dir: &std::path::Path) -> bool {
 /// What finds the libraries of a program besides its own folder.
 pub const LIBRARY_PATH: &str = "PATH";
 
+/// Where the system looks for libraries.
+pub fn library_folders(_library: &str) -> Vec<PathBuf> {
+    std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default()
+}
+
+/// Before anything else in the program.
+pub fn begin() {}
+
+/// The file of this program: the one that is started, updated and has the settings beside it.
+pub fn program_file() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+}
+
+/// Can a new version take the place of this one?
+pub fn can_update() -> bool {
+    cfg!(target_arch = "x86_64")
+}
+
+pub fn make_runnable(_file: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Name of a Linux, and version of its C library.
+pub fn linux() -> Option<(String, (u32, u32))> {
+    None
+}
+
 /// Where a font of the system is.
 pub fn font_file(name: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts").join(name))
@@ -237,6 +264,11 @@ pub fn system_is_spanish() -> bool {
     (id & 0x3ff) == 0x0a
 }
 
+/// Can a window wait for the screen each time it is drawn (vsync)?
+pub fn waits_for_screen() -> bool {
+    true
+}
+
 pub fn copy_text(text: &str) -> bool {
     use windows_sys::Win32::System::DataExchange::*;
     use windows_sys::Win32::System::Memory::*;
@@ -324,6 +356,11 @@ pub fn clipboard_image() -> Option<Vec<u8>> {
     }
     clipboard_data(png_format(), |_, b| Some(b.to_vec()))
         .or_else(|| clipboard_data(windows_sys::Win32::System::Ole::CF_DIB as u32, |_, b| crate::attach::dib_to_png(b)))
+}
+
+/// Can files be dropped on a window?
+pub fn takes_drops() -> bool {
+    true
 }
 
 /// Are Ctrl and V pressed? (egui only tells about pasted texts)
@@ -487,6 +524,11 @@ pub fn asked_to_show(hwnd: isize) -> bool {
     unsafe { !RemovePropW(hwnd as HWND, wide(SHOW_NOTE).as_ptr()).is_null() }
 }
 
+/// Can the window go to the tray?
+pub fn has_tray() -> bool {
+    true
+}
+
 static IN_TRAY: AtomicBool = AtomicBool::new(false);
 
 pub fn in_tray() -> bool {
@@ -544,6 +586,35 @@ pub fn hide_window(hwnd: isize) {
         tool_window(h, true);
         ShowWindow(h, if minimized { SW_SHOWNOACTIVATE } else { SW_SHOWNA });
     }
+}
+
+/// While a menu of Windows is open, it is Windows that takes the messages of the thread, and it throws away the drawings that
+/// winit asks for (a WM_PAINT without an area: see PeekMessage). egui goes on waiting for the one it asked for, without asking
+/// again: what was chosen in the menu was not seen, with a whole core busy, until something else drew the window (in the tray,
+/// nothing). So, when a menu of `owner` closes, the windows of this thread are drawn. With an area: that one is not lost.
+pub fn draw_after_menus(owner: isize) {
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    unsafe { SetWindowSubclass(owner as HWND, Some(after_menu), 1, 0) };
+}
+
+unsafe extern "system" fn after_menu(h: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, _: usize) -> LRESULT {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    match msg {
+        WM_EXITMENULOOP => {
+            EnumThreadWindows(GetCurrentThreadId(), Some(draw), 0);
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(h, Some(after_menu), id);
+        }
+        _ => {}
+    }
+    DefSubclassProc(h, msg, w, l)
+}
+
+unsafe extern "system" fn draw(h: HWND, _: LPARAM) -> BOOL {
+    use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, RDW_INTERNALPAINT, RDW_INVALIDATE};
+    RedrawWindow(h, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_INTERNALPAINT);
+    1
 }
 
 /// Gives back the memory that is not being used. Most of it is what the graphics driver needs only to start (about 80 MB);
@@ -623,6 +694,11 @@ fn shortcut_file(place: super::Shortcut) -> Option<PathBuf> {
     Some(dir?.join("Magma.lnk"))
 }
 
+/// Can it be made here?
+pub fn offers(_: super::Shortcut) -> bool {
+    true
+}
+
 pub fn has_shortcut(place: super::Shortcut) -> bool {
     shortcut_file(place).is_some_and(|f| f.is_file())
 }
@@ -636,7 +712,7 @@ pub fn set_shortcut(place: super::Shortcut, on: bool) -> Result<(), String> {
             _ => Ok(()),
         };
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = program_file().ok_or("the program does not know where it is")?;
     let arguments = if place == super::Shortcut::SignIn { super::TO_TRAY } else { "" };
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;

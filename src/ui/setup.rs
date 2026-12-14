@@ -268,7 +268,7 @@ impl BasaltApp {
             asking: None,
             // (the first time, what most people will want; later, what there is)
             simple: self.cfg.ui.simple || self.cfg.basalt_dir.trim().is_empty(),
-            shortcuts: SHORTCUTS.map(|s| platform::has_shortcut(s.0) || (self.cfg.basalt_dir.trim().is_empty() && s.0 != Shortcut::SignIn)),
+            shortcuts: SHORTCUTS.map(|s| platform::has_shortcut(s.0) || (self.cfg.basalt_dir.trim().is_empty() && s.0 != Shortcut::SignIn && platform::offers(s.0))),
             total: 0,
             pictures: None,
         };
@@ -299,6 +299,11 @@ impl BasaltApp {
     }
 
     pub(super) fn setup_window(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        // the first time it opens by itself: after the main window is there, or on Linux that one would cover it
+        if self.setup_view.is_some() && ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT) < 5 {
+            ctx.request_repaint();
+            return;
+        }
         let Some(mut view) = self.setup_view.take() else { return };
         let mut window = std::mem::replace(&mut view.window, OwnWindow::new(WIDTH, 0.0));
         let mut closed = false;
@@ -391,7 +396,8 @@ impl BasaltApp {
                     ui.vertical(|ui| {
                         text(ui, t(lang, why), 12.0, error_color());
                         let link = match why {
-                            "setup_no_gpu" | "setup_old_driver" => Some(("setup_get_driver", DRIVERS)),
+                            // (on Linux it comes from the distribution)
+                            "setup_no_gpu" | "setup_old_driver" if cfg!(windows) => Some(("setup_get_driver", DRIVERS)),
                             "setup_ada_gpu" => Some(("setup_see_ada", BASALT_ADA)),
                             _ => None,
                         };
@@ -624,7 +630,7 @@ impl BasaltApp {
         card(false).show(ui, |ui| {
             ui.set_width(ui.available_width());
             section(ui, t(lang, "sec_shortcuts"));
-            for ((_, key), on) in SHORTCUTS.iter().zip(&mut view.shortcuts) {
+            for ((_, key), on) in SHORTCUTS.iter().zip(&mut view.shortcuts).filter(|((place, _), _)| platform::offers(*place)) {
                 ui.checkbox(on, RichText::new(t(lang, key)).size(13.5).color(fg()));
                 ui.horizontal_top(|ui| {
                     ui.add_space(22.0);

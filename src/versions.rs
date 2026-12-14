@@ -1,5 +1,5 @@
 //! Versions of Basalt: the published ones (its GitHub releases) and the ones on the disk, side by side in one folder
-//! (`basalt-vX.Y.Z-windows-x64`). Installing one never touches another: it is unpacked and tried apart, and only then gets
+//! (`basalt-vX.Y.Z-windows-x64`, or `-linux-x64`). Installing one never touches another: it is unpacked and tried apart, and only then gets
 //! its place. A release brings neither Python nor CUDA; what they need is shared by all of them, in `env` beside them:
 //!
 //! - `uv-*.exe`, the tool Basalt's documentation uses to make its Python environment, and `python`, a private one;
@@ -9,6 +9,7 @@
 use crate::catalog::{disk_free, Meter};
 use crate::config::Config;
 use crate::download::{self, Job, Step};
+use files::*;
 use crate::github;
 use crate::platform;
 use crate::probe::{self, parse_version};
@@ -25,17 +26,12 @@ use std::time::{Duration, Instant};
 pub type Version = (u32, u32, u32);
 
 /// The only archives Magma can install for now.
-pub const SUPPORTED: bool = cfg!(all(windows, target_arch = "x86_64"));
+pub const SUPPORTED: bool = cfg!(all(any(windows, target_os = "linux"), target_arch = "x86_64"));
 const REPOSITORY: &str = "https://github.com/jesdga95/basalt";
-const ASSET_SUFFIX: &str = "-windows-x64.zip";
 /// Room left on the disk besides what is installed.
 const DISK_MARGIN: u64 = 1 << 30;
 /// Python for the environment, or a later one if a version asks for it.
 const PYTHON: (u32, u32) = (3, 12);
-/// What uv downloads, that Python and the packages, and what both take.
-const PYTHON_SIZE: u64 = 22_405_108;
-const PACKAGES_SIZE: u64 = 21_100_000;
-const PYTHON_DISK: u64 = 220_000_000;
 
 /// A file that does not depend on the version of Basalt: always the same one, checked against the hash written here.
 struct Fixed {
@@ -45,41 +41,102 @@ struct Fixed {
     sha256: &'static str,
 }
 
-const UV_EXE: &str = "uv-0.13.15.exe";
-const UV: Fixed = Fixed {
-    name: "uv-x86_64-pc-windows-msvc.zip",
-    url: "https://github.com/astral-sh/uv/releases/download/0.13.15/uv-x86_64-pc-windows-msvc.zip",
-    size: 16_060_919,
-    sha256: "acd56d3aa1f34368c52f7f5d3230abdf3e17f43247c396c0096821f5219b5c6c",
-};
+/// What is downloaded for each system, besides Basalt.
+#[cfg(windows)]
+mod files {
+    use super::Fixed;
 
-/// NVIDIA's packages on PyPI (a wheel is a zip): cuBLAS, what it loads and the CUDA runtime.
-const CUDA: [Fixed; 3] = [
-    Fixed {
-        name: "nvidia_cublas-13.11.0.59-py3-none-win_amd64.whl",
-        url: "https://files.pythonhosted.org/packages/a9/c8/1cffcc871945b15f841dc38b0667cc9c47581e355765f6a334e5718bdf5f/nvidia_cublas-13.11.0.59-py3-none-win_amd64.whl",
-        size: 382_714_188,
-        sha256: "d588500dea1bbb55139862456cfb9d869c984ffd408a28f04351a47f19eec3b0",
-    },
-    Fixed {
-        name: "nvidia_cuda_nvrtc-13.5.79-py3-none-win_amd64.whl",
-        url: "https://files.pythonhosted.org/packages/9c/ee/fe8d7ad2c5b1622f468679ac61f2d45e046c93e9c53db5a22e8049ce1a02/nvidia_cuda_nvrtc-13.5.79-py3-none-win_amd64.whl",
-        size: 50_215_425,
-        sha256: "2c0103d6359b7e4cc772545e61cc0e0c7eb2cc5c20065bd6439293f20eea969f",
-    },
-    Fixed {
-        name: "nvidia_cuda_runtime-13.5.76-py3-none-win_amd64.whl",
-        url: "https://files.pythonhosted.org/packages/37/8c/a1a67a5279c74ee8c81645b7525f20fe9a7470015d5af6c6a0146a9b6977/nvidia_cuda_runtime-13.5.76-py3-none-win_amd64.whl",
-        size: 2_799_982,
-        sha256: "424d690b162ede9cfca058fb9f48a195d34cd67a424040a75fceb467b5caf9c8",
-    },
-];
-/// What those libraries take once unpacked.
-const CUDA_DISK: u64 = 630_000_000;
-/// Where the wheels have them.
-const CUDA_IN_WHEEL: [&str; 5] = ["nvidia", "cu13", "bin", "x86_64", ""];
-/// Without any of these Basalt does not start.
-const CUDA_FILES: [&str; 3] = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"];
+    /// End of the name of the folder of a version, and of its file.
+    pub const FOLDER_END: &str = "-windows-x64";
+    pub const ARCHIVE: &str = ".zip";
+    /// What uv downloads, that Python and the packages, and what both take.
+    pub const PYTHON_SIZE: u64 = 22_405_108;
+    pub const PACKAGES_SIZE: u64 = 21_100_000;
+    pub const PYTHON_DISK: u64 = 220_000_000;
+    pub const UV_EXE: &str = "uv-0.13.15.exe";
+    /// Where it is in its file.
+    pub const UV_INSIDE: &str = "uv.exe";
+    pub const UV: Fixed = Fixed {
+        name: "uv-x86_64-pc-windows-msvc.zip",
+        url: "https://github.com/astral-sh/uv/releases/download/0.13.15/uv-x86_64-pc-windows-msvc.zip",
+        size: 16_060_919,
+        sha256: "acd56d3aa1f34368c52f7f5d3230abdf3e17f43247c396c0096821f5219b5c6c",
+    };
+
+    /// NVIDIA's packages on PyPI (a wheel is a zip): cuBLAS, what it loads and the CUDA runtime.
+    pub const CUDA: [Fixed; 3] = [
+        Fixed {
+            name: "nvidia_cublas-13.11.0.59-py3-none-win_amd64.whl",
+            url: "https://files.pythonhosted.org/packages/a9/c8/1cffcc871945b15f841dc38b0667cc9c47581e355765f6a334e5718bdf5f/nvidia_cublas-13.11.0.59-py3-none-win_amd64.whl",
+            size: 382_714_188,
+            sha256: "d588500dea1bbb55139862456cfb9d869c984ffd408a28f04351a47f19eec3b0",
+        },
+        Fixed {
+            name: "nvidia_cuda_nvrtc-13.5.79-py3-none-win_amd64.whl",
+            url: "https://files.pythonhosted.org/packages/9c/ee/fe8d7ad2c5b1622f468679ac61f2d45e046c93e9c53db5a22e8049ce1a02/nvidia_cuda_nvrtc-13.5.79-py3-none-win_amd64.whl",
+            size: 50_215_425,
+            sha256: "2c0103d6359b7e4cc772545e61cc0e0c7eb2cc5c20065bd6439293f20eea969f",
+        },
+        Fixed {
+            name: "nvidia_cuda_runtime-13.5.76-py3-none-win_amd64.whl",
+            url: "https://files.pythonhosted.org/packages/37/8c/a1a67a5279c74ee8c81645b7525f20fe9a7470015d5af6c6a0146a9b6977/nvidia_cuda_runtime-13.5.76-py3-none-win_amd64.whl",
+            size: 2_799_982,
+            sha256: "424d690b162ede9cfca058fb9f48a195d34cd67a424040a75fceb467b5caf9c8",
+        },
+    ];
+    /// What those libraries take once unpacked.
+    pub const CUDA_DISK: u64 = 630_000_000;
+    /// Where the wheels have them.
+    pub const CUDA_IN_WHEEL: [&str; 5] = ["nvidia", "cu13", "bin", "x86_64", ""];
+    /// Without any of these Basalt does not start.
+    pub const CUDA_FILES: [&str; 3] = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"];
+    /// In the name of a library.
+    pub const LIBRARY: &str = ".dll";
+}
+
+#[cfg(not(windows))]
+mod files {
+    use super::Fixed;
+
+    pub const FOLDER_END: &str = "-linux-x64";
+    pub const ARCHIVE: &str = ".tar.gz";
+    pub const PYTHON_SIZE: u64 = 31_012_386;
+    pub const PACKAGES_SIZE: u64 = 27_000_000;
+    pub const PYTHON_DISK: u64 = 260_000_000;
+    pub const UV_EXE: &str = "uv-0.13.15";
+    pub const UV_INSIDE: &str = "uv-x86_64-unknown-linux-gnu/uv";
+    pub const UV: Fixed = Fixed {
+        name: "uv-x86_64-unknown-linux-gnu.tar.gz",
+        url: "https://github.com/astral-sh/uv/releases/download/0.13.15/uv-x86_64-unknown-linux-gnu.tar.gz",
+        size: 17_665_243,
+        sha256: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab",
+    };
+
+    pub const CUDA: [Fixed; 3] = [
+        Fixed {
+            name: "nvidia_cublas-13.11.0.59-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl",
+            url: "https://files.pythonhosted.org/packages/04/00/2e4c5fea10635a4c722f5d6e6b854ab6846ece521c0f78c6fe873a84e937/nvidia_cublas-13.11.0.59-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl",
+            size: 401_110_711,
+            sha256: "f174229685d908a1c98313d1ac6c9acb7e5072d6c8c3830c237deb8ea3789ad8",
+        },
+        Fixed {
+            name: "nvidia_cuda_nvrtc-13.5.79-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+            url: "https://files.pythonhosted.org/packages/8e/1d/dcba3aded6bd4a14f9dea04e701681969a2fdfe59e8e5eeb3c5559dcc294/nvidia_cuda_nvrtc-13.5.79-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+            size: 58_985_366,
+            sha256: "6aa9dc4ff34175ec50027965859672e10adeab03aecf8b1cf67ca37b2764b313",
+        },
+        Fixed {
+            name: "nvidia_cuda_runtime-13.5.76-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+            url: "https://files.pythonhosted.org/packages/88/50/3e587a53bc63b696945a9d40b61c30d4bf96d811883fd84f0b745a3981ce/nvidia_cuda_runtime-13.5.76-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+            size: 2_510_506,
+            sha256: "9b23c3a1cfd00e47ab730c5f74c5ae75521feb803bf4e65b7870e8b6bbff5f13",
+        },
+    ];
+    pub const CUDA_DISK: u64 = 720_000_000;
+    pub const CUDA_IN_WHEEL: [&str; 3] = ["nvidia", "cu13", "lib"];
+    pub const CUDA_FILES: [&str; 3] = ["libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13"];
+    pub const LIBRARY: &str = ".so";
+}
 
 /// The Visual C++ runtime. Windows does not bring it and, without it, `basalt.exe` ends without a word. Microsoft's installer
 /// asks for an administrator; this package of PyPI has the same files, signed by Microsoft (checked with this hash).
@@ -108,7 +165,7 @@ pub struct Release {
     /// Markdown.
     pub notes: String,
     pub page: String,
-    /// Folder inside the zip, and its name here: "basalt-v0.7.3-windows-x64".
+    /// Folder inside its file, and its name here: "basalt-v0.7.3-windows-x64".
     pub folder: String,
     pub size: u64,
     url: String,
@@ -141,8 +198,8 @@ fn parse_releases(v: &Value) -> Vec<Release> {
         .filter_map(|r| {
             let tag = github::text(r, "tag_name");
             let version = parse_version(&tag)?;
-            let folder = format!("basalt-v{}", label(version)) + ASSET_SUFFIX.trim_end_matches(".zip");
-            let file = github::file(r, |name| name == format!("{folder}.zip"), trusted).ok()?;
+            let folder = format!("basalt-v{}{FOLDER_END}", label(version));
+            let file = github::file(r, |name| name == format!("{folder}{ARCHIVE}"), trusted).ok()?;
             Some(Release {
                 version,
                 date: github::date(r),
@@ -466,18 +523,24 @@ impl Env {
 }
 
 fn site_packages(venv: &Path) -> PathBuf {
-    venv.join("Lib").join("site-packages")
+    if cfg!(windows) {
+        return venv.join("Lib").join("site-packages");
+    }
+    // ("lib/python3.12")
+    let version = |e: &std::fs::DirEntry| e.file_name().to_string_lossy().starts_with("python3.");
+    let lib = venv.join("lib");
+    let dir = std::fs::read_dir(&lib).into_iter().flatten().flatten().find(version).map(|e| e.path());
+    dir.unwrap_or_else(|| lib.join(format!("python{}.{}", PYTHON.0, PYTHON.1))).join("site-packages")
 }
 
-/// Are the libraries in the folders the user set or in the PATH of the system? `outside`: not counting the ones inside a
+/// Are the libraries in the folders the user set or where the system looks for them? `outside`: not counting the ones inside a
 /// version of Basalt, which would go with it.
 fn has_other_cuda(cfg: &Config, outside: Option<&Path>) -> bool {
     let set = cfg.env_path_prepend.iter().map(|p| PathBuf::from(p.trim())).filter(|p| match outside {
         Some(home) => !in_a_version(p, home, Path::new(cfg.basalt_dir.trim())),
         None => true,
     });
-    let path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
-    set.chain(path).any(|d| has_cuda(&d))
+    set.chain(platform::library_folders(CUDA_FILES[1])).any(|d| has_cuda(&d))
 }
 
 fn in_a_version(p: &Path, home: &Path, current: &Path) -> bool {
@@ -712,9 +775,17 @@ impl Work<'_> {
         if status.success() { Ok(()) } else { Err(Stop::Failed(Failure::Other(error_line(&text)))) }
     }
 
-    /// Unpacks a zip with the `tar` of Windows (10 1803 and later), not the first one of the PATH: others cannot.
+    /// Unpacks a zip with the `tar` of Windows (10 1803 and later), not the first one of the PATH: others cannot. The one of
+    /// Linux cannot either, but there only the packages of Python are a zip.
     fn unpack(&self, zip: &Path, to: &Path) -> Result<(), Stop> {
         std::fs::create_dir_all(to)?;
+        #[cfg(target_os = "linux")]
+        if zip.extension().is_some_and(|e| e == "whl") {
+            return crate::wheel::unpack(zip, to, self.cancel).map_err(|e| match e.kind() {
+                std::io::ErrorKind::Interrupted => Stop::Cancelled,
+                _ => e.into(),
+            });
+        }
         let system = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("tar.exe"));
         let mut cmd = Command::new(system.filter(|t| t.is_file()).unwrap_or_else(|| "tar".into()));
         cmd.arg("-xf").arg(zip).arg("-C").arg(to);
@@ -743,7 +814,7 @@ impl Work<'_> {
                 if place.exists() {
                     return Err(Stop::Failed(Failure::Other(format!("{} already exists", place.display()))));
                 }
-                let zip = self.fetch(&format!("{}.zip", r.folder), &r.url, r.size, &r.sha256, &|s| (Stage::Basalt(s), r.size))?;
+                let zip = self.fetch(&format!("{}{ARCHIVE}", r.folder), &r.url, r.size, &r.sha256, &|s| (Stage::Basalt(s), r.size))?;
                 (self.report)(Stage::Unpack, 0);
                 self.unpack(&zip, &tmp)?;
                 let new = tmp.join(&r.folder);
@@ -787,7 +858,7 @@ impl Work<'_> {
             let zip = self.fetch(UV.name, UV.url, UV.size, UV.sha256, &|_| (Stage::Python, 0))?;
             let to = self.env.tmp().join("uv");
             self.unpack(&zip, &to)?;
-            rename(&to.join("uv.exe"), &self.env.uv())?;
+            rename(&to.join(UV_INSIDE), &self.env.uv())?;
         }
         clear(&packages.dir)?; // one that was not finished
         let python = format!("{}.{}", packages.python.0, packages.python.1);
@@ -828,7 +899,7 @@ impl Work<'_> {
             .env("UV_PYTHON_INSTALL_REGISTRY", "0")
             .env("UV_NO_CONFIG", "1")
             .env("UV_NO_PROGRESS", "1")
-            // the certificates of Windows, like the rest of the app
+            // the certificates of the system, like the rest of the app
             .env("UV_SYSTEM_CERTS", "1");
         cmd
     }
@@ -885,7 +956,8 @@ fn share_cuda(from: &Path, to: &Path) -> Result<(), Stop> {
     std::fs::create_dir_all(&half)?;
     for e in std::fs::read_dir(from)?.flatten() {
         let p = e.path();
-        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")) {
+        // ("libcublas.so.13" has its version after)
+        if e.file_name().to_string_lossy().to_lowercase().contains(LIBRARY) {
             let dest = half.join(e.file_name());
             if std::fs::hard_link(&p, &dest).is_err() {
                 std::fs::copy(&p, &dest)?;
@@ -1146,11 +1218,11 @@ pub mod tests {
     }
 
     fn published(tag: &str) -> Value {
-        let name = format!("basalt-{tag}-windows-x64.zip");
+        let name = format!("basalt-{tag}{FOLDER_END}{ARCHIVE}");
         json!({
             "tag_name": tag, "draft": false, "prerelease": false, "published_at": "2026-12-11T01:54:08Z", "body": "# x",
             "assets": [
-                {"name": format!("basalt-{tag}-windows-arm64.zip"), "size": 5, "digest": "sha256:00", "browser_download_url": "x"},
+                {"name": format!("basalt-{tag}-other-arm64{ARCHIVE}"), "size": 5, "digest": "sha256:00", "browser_download_url": "x"},
                 {"name": name, "size": 81_687_865, "digest": format!("sha256:{}", "Ab".repeat(32)),
                  "browser_download_url": format!("{REPOSITORY}/releases/download/{tag}/{name}")}
             ]
@@ -1171,7 +1243,7 @@ pub mod tests {
 
     /// A version with its program and the packages it asks for.
     fn version(home: &Path, v: &str, requirements: &str) -> PathBuf {
-        let dir = home.join(format!("basalt-v{v}-windows-x64"));
+        let dir = home.join(format!("basalt-v{v}{FOLDER_END}"));
         touch(&dir.join("bin").join(EXE), "");
         touch(&dir.join("requirements.txt"), requirements);
         dir
@@ -1186,7 +1258,7 @@ pub mod tests {
         let mut no_hash = published("v0.9.0");
         no_hash["assets"][1]["digest"] = Value::Null;
         let mut elsewhere = published("v0.9.1");
-        elsewhere["assets"][1]["browser_download_url"] = json!("https://example.com/basalt-v0.9.1-windows-x64.zip");
+        elsewhere["assets"][1]["browser_download_url"] = json!(format!("https://example.com/basalt-v0.9.1{FOLDER_END}{ARCHIVE}"));
         let mut draft = published("v0.9.2");
         draft["draft"] = json!(true);
         let mut no_files = published("v0.1.0");
@@ -1195,7 +1267,7 @@ pub mod tests {
         let found = parse_releases(&list);
         assert_eq!(found.iter().map(|r| r.version).collect::<Vec<_>>(), [(0, 10, 0), (0, 7, 3)]);
         let r = &found[1];
-        assert_eq!((r.folder.as_str(), r.date.as_str(), r.size), ("basalt-v0.7.3-windows-x64", "2026-12-11", 81_687_865));
+        assert_eq!((r.folder.clone(), r.date.as_str(), r.size), (format!("basalt-v0.7.3{FOLDER_END}"), "2026-12-11", 81_687_865));
         assert_eq!((r.sha256.clone(), r.page.clone()), ("ab".repeat(32), format!("{REPOSITORY}/releases/tag/v0.7.3")));
         // the latest one alone comes without a list
         assert_eq!(parse_releases(&published("v0.7.3")), found[1..]);
@@ -1301,7 +1373,7 @@ pub mod tests {
     #[test]
     fn an_environment_for_each_set_of_packages() {
         let h = home("packages");
-        let cfg = Config { basalt_dir: h.join("basalt-v0.7.2-windows-x64").to_string_lossy().to_string(), ..Config::default() };
+        let cfg = Config { basalt_dir: h.join(format!("basalt-v0.7.2{FOLDER_END}")).to_string_lossy().to_string(), ..Config::default() };
         let env = Env::of(&cfg);
         let dir = |v: &Path| env.packages(v).map(|p| p.dir);
         let (a, b, c) = (version(&h, "0.7.2", "numpy==1\n"), version(&h, "0.7.3", "numpy==1\r\n"), version(&h, "0.7.4", "numpy==2\n"));
@@ -1351,7 +1423,7 @@ pub mod tests {
         std::fs::create_dir_all(h.join(&r.folder)).unwrap();
         assert!(matches!(install(&cfg, &Target::Release(r.clone()), &go, &|_| {}), Err(Some(Failure::Other(_)))));
         std::fs::remove_dir(h.join(&r.folder)).unwrap();
-        assert_eq!(here(), ["basalt-v0.7.2-windows-x64", "env"]);
+        assert_eq!(here(), [format!("basalt-v0.7.2{FOLDER_END}"), "env".into()]);
         assert!(!h.join("env").join("tmp").exists());
         let _ = std::fs::remove_dir_all(h);
     }

@@ -36,11 +36,12 @@ Install it, get a model that fits your computer, find its fastest settings and c
 In English and Spanish, dark or light, with other colors for color blindness. Up to 0.3.0 it was called *Basalt Manager*, and the
 repository keeps that name.
 
-**You need** Windows 10 (1903) or 11, an NVIDIA Blackwell card (the RTX 50 series or the professional ones of its generation)
-with driver 580 or later, and a processor with AVX2. Linux is on its way: there it already starts,
-stops and chats with a Basalt that is installed, but it cannot install one yet and there is nothing to download.
+**You need** Windows 10 (1903) or 11, or Linux (x64, beta: see [below](#linux)), an NVIDIA Blackwell card (the RTX 50 series or the
+professional ones of its generation) with driver 580 or later, and a processor with AVX2.
 
 ## Getting started
+
+(On Windows; [Linux](#linux) has its own file.)
 
 1. Download the portable zip of the [latest release](https://github.com/AGS26/basalt-manager/releases/latest) and unzip it
    wherever you like (a folder you can write to, so that it can update itself), or build it (below). The executable is not
@@ -52,9 +53,23 @@ If you already have Basalt, open Settings (gear) → **Installation and versions
 one, set its file. Then press **Automatic settings** (or run **Test**) and **Start Basalt**. If you keep the CUDA DLLs in a folder of your own
 that is not on your `PATH`, add it to `env_path_prepend` in `magma.json`.
 
+### Linux
+
+It is a beta, and does the same as on Windows. Download the `.AppImage` of the
+[latest release](https://github.com/AGS26/basalt-manager/releases/latest), leave it in a folder you can write to (so that it can
+update itself), make it executable (`chmod +x`, or in its properties) and open it.
+
+- **It has been used only on KDE Plasma 6 with Wayland** (CachyOS). On GNOME, Hyprland, other desktops and X11 **it has not been
+  tested**: it should open, install Basalt and chat, but something may fail there. If you try it, [say how it goes](https://github.com/AGS26/basalt-manager/issues).
+- The tray, and opening Magma when you sign in, are only for Plasma with Wayland. Elsewhere, closing the window closes Magma, and
+  Basalt can go on running.
+- Basalt needs glibc 2.38 or later (Ubuntu 24.04, Fedora 39, Debian 13…) and driver 580.95.05 or later. The first installation
+  checks both.
+- The chat cannot take photos with the camera on Linux.
+
 ### First installation
 
-The window first checks the graphics card, its driver, Windows and the processor, and says what is missing.
+The window first checks the graphics card, its driver, the system and the processor, and says what is missing.
 With an RTX 40 card it points to [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada), an unofficial version for them that the app
 does not install yet.
 
@@ -125,10 +140,10 @@ described here.
   are the default and recommended values. In grey, Basalt's own default: clear the value or double-click the bar to go back.
 - **Automatic settings** applies the recommended ones: estimated from your hardware, or measured by the test. The memory options are
   worked out from the memory free at that moment.
-- **Stopping** first unloads the model, so that Basalt saves its expert profile, and then closes it. Only processes whose
-  executable is in the Basalt folder are ever closed.
+- **Stopping** first unloads the model, so that Basalt saves its expert profile, and then closes it. Only processes that run
+  something of the Basalt folder are ever closed.
 - **Closing the window** while Basalt runs can leave Magma in the tray, stop Basalt, or quit and leave Basalt running
-  (Settings → Application).
+  (Settings → Application). On Linux the tray is only for Plasma with Wayland: elsewhere, closing the window closes Magma.
 - **Server data** (off unless you turn it on): uptime, speeds, VRAM, GPU temperature and power, RAM. For deep monitoring, *Open
   browser* opens Basalt's own web console.
 
@@ -322,7 +337,8 @@ cargo build --release    # target/release/Magma.exe
 ```
 
 On Linux the same commands need a C compiler (`gcc`), for the cryptography of HTTPS. Because of it the Linux side cannot be checked
-from Windows with `--target`: WSL does.
+from Windows with `--target`: WSL does. [packaging/appimage.sh](packaging/appimage.sh) makes the AppImage; build the program on an
+old distribution (Debian 12), as it only runs with the C library it was built with or a later one.
 
 ## Project layout
 
@@ -354,15 +370,17 @@ src/
   recommend.rs    hardware-based recommendation, for the automatic settings
   autotest.rs     the performance test
   i18n.rs         English and Spanish texts
-  ui/             egui window (app.rs), settings (settings.rs), models (models.rs), versions and updates (versions.rs), first installation (setup.rs), test results (results.rs), chat (chat.rs, markdown.rs, tree.rs, changes.rs), theme and fonts (mod.rs), tray (tray.rs)
-  platform/       OS-specific code behind the same functions (windows.rs, linux.rs)
+  ui/             egui window (app.rs), settings (settings.rs), models (models.rs), versions and updates (versions.rs), first installation (setup.rs), test results (results.rs), chat (chat.rs, markdown.rs, tree.rs, changes.rs), theme and fonts (mod.rs), tray (tray.rs and its folder), what Wayland needs apart (desktop.rs)
+  platform/       OS-specific code behind the same functions (windows.rs, linux.rs, wayland.rs)
+  wheel.rs        opens the CUDA packages on Linux
+packaging/        the AppImage
 tests/fixtures/   real Basalt help output and /v1/status samples used by the unit tests
 ```
 
 ### Publishing a release
 
 Set the version in `Cargo.toml`, commit, and push a tag with the same version (`v0.2.0`). The
-[release workflow](.github/workflows/release.yml) tests, builds and uploads the executable and the portable zip to a draft
+[release workflow](.github/workflows/release.yml) tests, builds and uploads the executable and the portable zip for Windows and the AppImage for Linux to a draft
 release; the apps already installed see it once the draft is published.
 
 ## License

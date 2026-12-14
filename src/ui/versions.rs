@@ -227,7 +227,7 @@ impl BasaltApp {
         self.versions.check(true);
         self.versions.look(&self.cfg, true);
         // (one that is already known stays as it is, with its download)
-        if updater::SUPPORTED && !matches!(self.upd.state(), updater::State::Available(..)) {
+        if updater::supported() && !matches!(self.upd.state(), updater::State::Available(..)) {
             self.upd.check();
         }
     }
@@ -451,7 +451,7 @@ impl BasaltApp {
         let margin = if list.len() as f32 > ROWS { 10.0 } else { 0.0 }; // clear of the scroll bar
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            if updater::SUPPORTED {
+            if updater::supported() {
                 action = self.magma_row(ui, snap);
             }
             egui::ScrollArea::vertical().id_salt("versions").max_height(height).min_scrolled_height(height).auto_shrink([false, true]).show(ui, |ui| {
@@ -565,7 +565,7 @@ impl BasaltApp {
         let mut action = None;
         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::hover());
         let p = ui.painter_at(r);
-        if i > 0 || updater::SUPPORTED {
+        if i > 0 || updater::supported() {
             // (Magma is above the first one)
             p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0f32, alpha(rule(), 160)));
         }

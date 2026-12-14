@@ -413,7 +413,7 @@ impl BasaltApp {
                 // a row, as tall as the title beside it, which has a "?"
                 ui.horizontal(|ui| ui.label(RichText::new(t(lang, "sec_start")).font(semibold(13.5)).color(fg())));
                 check(ui, &mut app.cfg.ui.check_updates, "upd_at_start");
-                if cfg!(windows) {
+                if platform::offers(Shortcut::SignIn) {
                     app.shortcut_box(ui, Shortcut::SignIn, "short_sign_in");
                 }
                 ui.add_space(GAP);
@@ -544,9 +544,11 @@ impl BasaltApp {
             help_button(ui, KEY, &title, crate::i18n::option_help(lang, KEY), 290.0);
         });
         ui.horizontal_wrapped(|ui| {
-            for value in ["tray", "stop", "leave"] {
+            // (without a tray, what chose it only quits)
+            let tray = platform::has_tray();
+            for value in ["tray", "stop", "leave"].into_iter().filter(|v| tray || *v != "tray") {
                 let label = crate::i18n::standard_choice_label(KEY, value).map(|l| pick(lang, l)).unwrap_or_default();
-                let chosen = self.cfg.ui.close_action == value;
+                let chosen = self.cfg.ui.close_action == value || (!tray && value == "leave" && self.cfg.ui.close_action == "tray");
                 if chip(ui, &label, chosen).clicked() && !chosen {
                     self.cfg.ui.close_action = value.into();
                     self.save();
@@ -742,13 +744,15 @@ impl BasaltApp {
             }
             _ => {}
         });
-        if cfg!(windows) {
+        if platform::offers(Shortcut::StartMenu) {
             // in line with the first installation, if there is room
             self.line_up(ui, 0);
             heading(ui, t(lang, "sec_shortcuts"), None);
             ui.horizontal(|ui| {
-                self.shortcut_box(ui, Shortcut::Desktop, "short_desktop");
-                ui.add_space(12.0);
+                if platform::offers(Shortcut::Desktop) {
+                    self.shortcut_box(ui, Shortcut::Desktop, "short_desktop");
+                    ui.add_space(12.0);
+                }
                 self.shortcut_box(ui, Shortcut::StartMenu, "short_start");
             });
         }

@@ -28,9 +28,12 @@ mod setup;
 mod ui;
 mod updater;
 mod versions;
+#[cfg(target_os = "linux")]
+mod wheel;
 mod workspace;
 
 fn main() {
+    platform::begin();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if cli::is_cli(args.first().map(String::as_str)) {
         platform::attach_console();

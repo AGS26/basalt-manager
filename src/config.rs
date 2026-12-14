@@ -1173,7 +1173,7 @@ pub fn flag_name(arg: &str) -> &str {
 
 /// Where the JSON lives: next to the executable (portable mode: the JSON or the marker is there) or in the user's config folder.
 pub fn config_path() -> PathBuf {
-    if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+    if let Some(dir) = crate::platform::program_file().as_deref().and_then(Path::parent) {
         let p = dir.join(CONFIG_FILE);
         adopt(&dir.join(OLD_CONFIG_FILE), &p);
         if p.is_file() || dir.join(PORTABLE_MARKER).is_file() {

@@ -239,7 +239,7 @@ impl ChatView {
         }
         let basalt = PathBuf::from(self.ctrl.config().basalt_dir.trim());
         let mut own = vec![self.dir.clone(), self.dir.with_file_name("magma.json"), self.dir.with_file_name("workspaces.json"), config::config_path()];
-        own.extend(std::env::current_exe());
+        own.extend(platform::program_file());
         own.extend((!basalt.as_os_str().is_empty()).then_some(basalt));
         let copies = self.copies();
         let paths: Vec<PathBuf> = space.folders.iter().map(PathBuf::from).collect();
@@ -706,7 +706,7 @@ impl ChatView {
             self.close_panels();
             (self.commit.open, self.commit.focus) = (true, true);
         } else if copy {
-            platform::copy_text(&state.branch);
+            crate::ui::copy(&ctx, &state.branch);
         } else if let Some(branch) = switch {
             self.git_do(&ctx, move |dir| git::switch(dir, &branch).map(|_| Done::Switched));
         }

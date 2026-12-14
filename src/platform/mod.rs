@@ -8,6 +8,8 @@ pub use self::windows::*;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+pub mod wayland;
+#[cfg(target_os = "linux")]
 pub use self::linux::*;
 
 use std::path::Path;
@@ -29,7 +31,6 @@ pub enum Shortcut {
 }
 
 /// Argument of a start that only leaves the icon of the tray.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub const TO_TRAY: &str = "--tray";
 
 /// Is `child` inside `dir`? (case-insensitive on Windows)

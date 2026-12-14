@@ -1,13 +1,15 @@
-//! Linux. To do: installing Basalt (versions.rs, setup.rs), what the chat takes from the desktop, shortcuts and the tray
-//! (`ksni`, StatusNotifierItem).
+//! Linux, with what is only for Wayland in `wayland.rs`.
 
-use super::{path_in, ProcInfo};
+use super::{path_in, wayland, ProcInfo};
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const WINDOW_TITLE: &str = "Magma";
 
@@ -94,6 +96,73 @@ pub fn process_alive(pid: u32) -> bool {
 
 /// What finds the libraries of a program besides its own folder.
 pub const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
+
+/// Where the system looks for a library: the folders of the variable and those of the loader, which has in a file where each
+/// one is.
+pub fn library_folders(library: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::env::var_os(LIBRARY_PATH).map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    out.extend(folders_of(library, &std::fs::read("/etc/ld.so.cache").unwrap_or_default()));
+    out
+}
+
+/// Among its texts, which end in a 0, there are the paths.
+fn folders_of(library: &str, cache: &[u8]) -> Vec<PathBuf> {
+    let paths = cache.split(|b| *b == 0).filter(|t| t.starts_with(b"/")).filter_map(|t| std::str::from_utf8(t).ok()).map(Path::new);
+    paths.filter(|p| p.file_name().is_some_and(|n| n == library)).filter_map(|p| p.parent().map(Path::to_path_buf)).collect()
+}
+
+/// Before anything else in the program. An AppImage tells the program about itself with these variables; those that it starts
+/// (Basalt, the browser, a file manager) would take them for their own. The same with the file it leaves open to know when the
+/// program ends: Basalt would keep the AppImage mounted after Magma, also one already replaced by an update.
+pub fn begin() {
+    image();
+    keep_token(std::env::var(TOKEN_VARIABLE).ok());
+    for name in ["APPIMAGE", "APPDIR", "ARGV0", "OWD", TOKEN_VARIABLE] {
+        std::env::remove_var(name);
+    }
+    let open: Vec<i32> = std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
+    for fd in open.into_iter().filter(|fd| *fd > 2) {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    // (without this, the lists of processes call it "AppRun")
+    unsafe { libc::prctl(libc::PR_SET_NAME, c"magma".as_ptr()) };
+}
+
+/// The AppImage this program runs from. Its own executable is in a folder that is only there while it runs. (A terminal opened
+/// by another AppImage has the variables of that one.)
+fn image() -> Option<PathBuf> {
+    static IMAGE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let look = || image_of(&std::env::current_exe().ok()?, std::env::var_os("APPIMAGE")?.into(), std::env::var_os("APPDIR")?.into());
+    IMAGE.get_or_init(look).clone()
+}
+
+fn image_of(exe: &Path, image: PathBuf, dir: PathBuf) -> Option<PathBuf> {
+    (image.is_file() && !dir.as_os_str().is_empty() && exe.starts_with(dir)).then_some(image)
+}
+
+/// The file of this program: the one that is started, updated and has the settings beside it.
+pub fn program_file() -> Option<PathBuf> {
+    image().or_else(|| std::env::current_exe().ok())
+}
+
+/// Can a new version take the place of this one? Only of an AppImage: one built or installed in another way is another file.
+pub fn can_update() -> bool {
+    cfg!(target_arch = "x86_64") && image().is_some()
+}
+
+pub fn make_runnable(file: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))
+}
+
+/// Name of this Linux, and version of its C library.
+pub fn linux() -> Option<(String, (u32, u32))> {
+    let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let name = text.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map_or("Linux", |n| n.trim_matches('"')).to_string();
+    let version = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) }.to_string_lossy();
+    let mut numbers = version.split('.').map(|n| n.parse().ok());
+    Some((name, (numbers.next()??, numbers.next()??)))
+}
 
 /// Where a font of the system is: each distribution has them in other folders, so they are all looked at, once.
 pub fn font_file(name: &str) -> Option<PathBuf> {
@@ -269,52 +338,42 @@ pub fn system_is_spanish() -> bool {
         .map_or(false, |v| v.starts_with("es"))
 }
 
-pub fn copy_text(text: &str) -> bool {
-    use std::io::Write;
-    for (prog, args) in [
-        ("wl-copy", vec![]),
-        ("xclip", vec!["-selection", "clipboard"]),
-    ] {
-        if let Ok(mut child) = Command::new(prog)
-            .args(&args)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            return child.wait().map_or(false, |s| s.success());
-        }
-    }
-    false
+/// Can a window wait for the screen each time it is drawn (vsync)? On Wayland the turn of one that is not seen (minimized, behind
+/// another) may never come, and Magma would stop there: without answering, and without closing. `ui::pace` sets the pace instead.
+pub fn waits_for_screen() -> bool {
+    // (the same that winit looks at to choose Wayland)
+    !["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
 }
 
-pub fn clipboard_files() -> Vec<PathBuf> {
-    vec![] // to do, as the rest of what the chat takes from the desktop
-}
+pub use wayland::{clipboard_files, clipboard_has_files, clipboard_has_image, clipboard_image};
 
-pub fn clipboard_has_files() -> bool {
-    false
-}
-
-pub fn clipboard_has_image() -> bool {
-    false
-}
-
-pub fn clipboard_image() -> Option<Vec<u8>> {
-    None
-}
-
-pub fn pasting() -> bool {
-    false
+/// Can files be dropped on a window? With X11, winit does it.
+pub fn takes_drops() -> bool {
+    waits_for_screen() || wayland::ready()
 }
 
 pub fn open_camera() -> Option<PathBuf> {
     None
 }
 
+/// Puts a text on the clipboard without any window: only one that is being used can do it on Wayland, and this is for the
+/// menu of the tray. The clipboard of Plasma does it. (In a window, see `ui::copy`)
+pub fn copy_text(text: &str) {
+    let text = text.to_string();
+    let copy = move || -> zbus::Result<()> {
+        let bus = zbus::blocking::Connection::session()?;
+        bus.call_method(Some("org.kde.klipper"), "/klipper", Some("org.kde.klipper.klipper"), "setClipboardContents", &(text,))?;
+        Ok(())
+    };
+    let _ = std::thread::Builder::new().name("copy".into()).spawn(copy);
+}
+
 pub fn open(target: &str) -> bool {
-    Command::new("xdg-open").arg(target).spawn().is_ok()
+    let mut cmd = Command::new("xdg-open");
+    if let Some(token) = kept_token() {
+        cmd.env(TOKEN_VARIABLE, token); // chosen in the menu of the tray: it opens in front
+    }
+    cmd.arg(target).spawn().is_ok()
 }
 
 pub fn attach_console() {}
@@ -352,30 +411,190 @@ fn lock(path: &Path) -> Option<InstanceGuard> {
     (std::io::Error::last_os_error().raw_os_error() != Some(libc::EWOULDBLOCK)).then_some(InstanceGuard(None))
 }
 
-/// Asks the other instance to show its window (see `when_asked_to_show`).
+/// Asks the other instance to show its window (see `when_asked_to_show`). It goes with the token that the menu of the desktop
+/// gave to this one. (Not if this one was only going to the tray: the session can open again what it had, besides this)
 pub fn show_other_instance() -> bool {
-    UnixStream::connect(runtime_file("magma.sock")).is_ok()
+    if std::env::args().any(|a| a == super::TO_TRAY) {
+        return false;
+    }
+    let Ok(mut other) = UnixStream::connect(runtime_file("magma.sock")) else { return false };
+    let _ = other.write_all(kept_token().unwrap_or_default().as_bytes());
+    true
 }
 
 /// `show` is called, in another thread, each time that another instance asks for this window.
 pub fn when_asked_to_show(show: impl Fn() + Send + 'static) {
-    if let Some(asked) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        std::thread::spawn(move || asked.incoming().take_while(Result::is_ok).for_each(|_| show()));
+    let Some(asked) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    std::thread::spawn(move || {
+        for other in asked.incoming().map_while(Result::ok) {
+            keep_token(token_from(other));
+            ask_to_show();
+            show();
+        }
+    });
+}
+
+fn token_from(other: UnixStream) -> Option<String> {
+    let mut token = String::new();
+    other.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+    other.take(1024).read_to_string(&mut token).ok()?;
+    Some(token).filter(|t| !t.is_empty())
+}
+
+/// How a program gives to another one the right to put a window in front: the desktop only lets that be done by what the user
+/// has just used (xdg-activation).
+const TOKEN_VARIABLE: &str = "XDG_ACTIVATION_TOKEN";
+const TOKEN_LASTS: Duration = Duration::from_secs(10);
+
+/// The last token, for the next window that has to come to the front.
+static TOKEN: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+pub fn keep_token(token: Option<String>) {
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
+        *TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((token, Instant::now()));
     }
 }
 
-/// There is no tray yet.
+fn kept_token() -> Option<String> {
+    let kept = TOKEN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    kept.filter(|(_, at)| at.elapsed() < TOKEN_LASTS).map(|t| t.0)
+}
+
+pub fn has_token() -> bool {
+    TOKEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|t| t.1.elapsed() < TOKEN_LASTS)
+}
+
+/// A window on its way to the front.
+struct Raising {
+    chat: bool,
+    /// Times it has to be drawn before: what it had is of when it was hidden.
+    drawings: u8,
+    since: Instant,
+}
+
+static RAISING: Mutex<Option<Raising>> = Mutex::new(None);
+
+/// Puts the main window or the one of the chat in front. `go_on_raising` ends it.
+pub fn raise(chat: bool) {
+    if !has_token() {
+        wayland::ask_for_token();
+    }
+    *RAISING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Raising { chat, drawings: 2, since: Instant::now() });
+}
+
+/// In each drawing of the main window. True: it needs another one.
+pub fn go_on_raising() -> bool {
+    let mut raising = RAISING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(r) = raising.as_mut() else { return false };
+    if r.drawings > 0 {
+        r.drawings -= 1;
+        return true;
+    }
+    let token = kept_token();
+    if token.is_none() && r.since.elapsed() < Duration::from_millis(300) {
+        return true;
+    }
+    wayland::raise(r.chat, token.unwrap_or_default());
+    *raising = None;
+    false
+}
+
+static TRAY: AtomicBool = AtomicBool::new(false);
+static IN_TRAY: AtomicBool = AtomicBool::new(false);
+static SHOW: AtomicBool = AtomicBool::new(false);
+
+/// There is an icon in the tray, or there is none any more.
+pub fn set_tray(there: bool) {
+    TRAY.store(there, Ordering::SeqCst);
+}
+
+/// Can the window go to the tray?
+pub fn has_tray() -> bool {
+    TRAY.load(Ordering::SeqCst)
+}
+
 pub fn in_tray() -> bool {
-    false
+    IN_TRAY.load(Ordering::SeqCst)
 }
 
-/// Not done yet.
-pub fn has_shortcut(_: super::Shortcut) -> bool {
-    false
+/// From the tray or from another instance, for the next drawing of the window.
+pub fn ask_to_show() {
+    SHOW.store(true, Ordering::SeqCst);
 }
 
-pub fn set_shortcut(_: super::Shortcut, _: bool) -> Result<(), String> {
-    Err("not supported".into())
+pub fn asked_to_show(_window: isize) -> bool {
+    SHOW.swap(false, Ordering::SeqCst)
+}
+
+/// Leaves only the tray icon. Wayland has no hidden windows: it is also minimized (the caller does it, through egui), and goes
+/// on being drawn as any minimized one.
+pub fn hide_window(_window: isize) {
+    IN_TRAY.store(true, Ordering::SeqCst);
+    *RAISING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    wayland::out_of_taskbar(true);
+}
+
+pub fn show_window(_window: isize) {
+    if IN_TRAY.swap(false, Ordering::SeqCst) {
+        wayland::out_of_taskbar(false);
+    }
+    raise(false);
+}
+
+pub fn free_memory() {}
+
+/// Can it be made here? Without a tray, opening Magma with the session would leave its window in the way.
+pub fn offers(place: super::Shortcut) -> bool {
+    shortcut_file(place).is_some() && (place != super::Shortcut::SignIn || has_tray() || has_shortcut(place))
+}
+
+fn shortcut_file(place: super::Shortcut) -> Option<PathBuf> {
+    let dir = match place {
+        super::Shortcut::Desktop => dirs::desktop_dir()?,
+        super::Shortcut::StartMenu => dirs::data_dir()?.join("applications"),
+        super::Shortcut::SignIn => dirs::config_dir()?.join("autostart"),
+    };
+    Some(dir.join("magma.desktop"))
+}
+
+pub fn has_shortcut(place: super::Shortcut) -> bool {
+    // (the settings of the desktop do not delete the ones of the session: they say there that it is not used)
+    shortcut_file(place).and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|text| !text.lines().any(|l| l.trim() == "Hidden=true"))
+}
+
+/// Makes it, or takes it away.
+pub fn set_shortcut(place: super::Shortcut, on: bool) -> Result<(), String> {
+    let file = shortcut_file(place).ok_or("there is no such folder")?;
+    let failed = |e: std::io::Error| e.to_string();
+    if !on {
+        return match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(failed(e)),
+            _ => Ok(()),
+        };
+    }
+    let exe = program_file().ok_or("the program does not know where it is")?;
+    let icon = dirs::data_dir().ok_or("there is no such folder")?.join("icons/hicolor/256x256/apps/magma.png");
+    for dir in [file.parent(), icon.parent()].into_iter().flatten() {
+        std::fs::create_dir_all(dir).map_err(failed)?;
+    }
+    std::fs::write(&icon, crate::ui::ICON_256).map_err(failed)?;
+    std::fs::write(&file, entry(&exe, &icon, place)).map_err(failed)?;
+    // (on the desktop, only one that can be run is opened; systemd complains of those of the session)
+    if place == super::Shortcut::Desktop { make_runnable(&file).map_err(failed) } else { Ok(()) }
+}
+
+/// The text of a .desktop file. Its window is known by `StartupWMClass` (see `ui::run`).
+fn entry(exe: &Path, icon: &Path, place: super::Shortcut) -> String {
+    // a path between quotes: first what the quotes need and then what every text of the file does
+    let exe = exe.to_string_lossy().replace('%', "%%");
+    let quoted: String = exe.chars().flat_map(|c| if "\"`$\\".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
+    let (quoted, icon) = (quoted.replace('\\', "\\\\"), icon.to_string_lossy().replace('\\', "\\\\"));
+    // (only Plasma has where to leave it)
+    let (arguments, only) = if place == super::Shortcut::SignIn { (format!(" {}", super::TO_TRAY), "OnlyShowIn=KDE;\n") } else { Default::default() };
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Magma\nComment=Local models with Basalt\nComment[es]=Modelos en local con Basalt\n\
+         Exec=\"{quoted}\"{arguments}\nIcon={icon}\nTerminal=false\nCategories=Utility;\nStartupWMClass=magma\n{only}"
+    )
 }
 
 #[cfg(test)]
@@ -415,6 +634,36 @@ mod tests {
     }
 
     #[test]
+    fn where_the_libraries_are() {
+        let cache = b"glibc-ld.so.cache1.1\0\x05\0libcublas.so.13\0/opt/cuda/lib/libcublas.so.13\0/usr/lib/libcublas.so.12\0/usr/lib/libm.so.6\0";
+        assert_eq!(folders_of("libcublas.so.13", cache), [PathBuf::from("/opt/cuda/lib")]);
+        assert!(folders_of("libcublas.so.13", b"").is_empty());
+    }
+
+    #[test]
+    fn the_image_it_runs_from() {
+        let file = std::env::temp_dir().join(format!("magma-image-{}", std::process::id()));
+        std::fs::write(&file, "").unwrap();
+        let of = |exe: &str, dir: &str| image_of(Path::new(exe), file.clone(), dir.into());
+        assert_eq!(of("/tmp/.mount_MagAb/usr/bin/magma", "/tmp/.mount_MagAb"), Some(file.clone()));
+        assert_eq!(of("/usr/bin/magma", "/tmp/.mount_OtherAb"), None, "the variables of another one");
+        assert_eq!(of("/usr/bin/magma", ""), None);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(of("/tmp/.mount_MagAb/usr/bin/magma", "/tmp/.mount_MagAb"), None);
+    }
+
+    #[test]
+    fn the_text_of_a_shortcut() {
+        let of = |place| entry(Path::new("/home/a b/100% $x/Magma.AppImage"), Path::new("/i/magma.png"), place);
+        let signing_in = of(super::super::Shortcut::SignIn);
+        assert!(signing_in.contains("Magma.AppImage\" --tray\n") && signing_in.ends_with("\nOnlyShowIn=KDE;\n"), "{signing_in}");
+        let text = of(super::super::Shortcut::StartMenu);
+        assert!(!text.contains("--tray") && !text.contains("OnlyShowIn"));
+        assert!(text.contains("\nExec=\"/home/a b/100%% \\\\$x/Magma.AppImage\"\n") && text.contains("\nIcon=/i/magma.png\n"), "{text}");
+        assert!(linux().is_some_and(|(name, libc)| !name.is_empty() && libc >= (2, 17)));
+    }
+
+    #[test]
     fn the_rows_of_a_font() {
         let mut font = vec![0u8; 400];
         font[5] = 3;
@@ -428,6 +677,25 @@ mod tests {
         let row = [1079i16.to_be_bytes(), (-251i16).to_be_bytes(), [0, 0]].concat();
         assert_eq!((&font[204..210], &font[368..374]), (&row[..], &row[..]));
         assert!(set_row(&mut [0; 20], (1.0, 0.2)).is_none() && set_row(&mut [], (1.0, 0.2)).is_none());
+    }
+
+    /// What the second instance gives to the first one, also if it has nothing or is an older one that says nothing.
+    #[test]
+    fn a_token_from_another_instance() {
+        let give = |text: &[u8]| {
+            let (mut one, other) = UnixStream::pair().unwrap();
+            one.write_all(text).unwrap();
+            drop(one);
+            token_from(other)
+        };
+        assert_eq!(give(b"kwin-1234"), Some("kwin-1234".into()));
+        assert_eq!((give(b""), give(b"\xff")), (None, None));
+        assert_eq!(give(&[b'a'; 5000]).map(|t| t.len()), Some(1024));
+        // each one is used once
+        keep_token(Some("a".into()));
+        keep_token(Some(String::new()));
+        assert!(has_token());
+        assert_eq!((kept_token(), kept_token()), (Some("a".into()), None));
     }
 
     #[test]

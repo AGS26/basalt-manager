@@ -2,7 +2,7 @@
 //! gear that switches to the settings view (settings.rs).
 
 #[path = "chat.rs"]
-mod chat_window;
+pub(super) mod chat_window;
 #[path = "first.rs"]
 mod first;
 #[path = "models.rs"]
@@ -67,6 +67,7 @@ impl OwnWindow {
         }
         let mut builder = egui::ViewportBuilder::default()
             .with_title(title)
+            .with_app_id(super::APP_ID)
             .with_inner_size(size)
             .with_resizable(false)
             .with_decorations(false);
@@ -131,7 +132,7 @@ pub struct BasaltApp {
     cfg_path: PathBuf,
     cfg: Config,
     lang: Lang,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// The main window, for what `platform` does with it: none where it cannot be shown nor hidden from here.
     hwnd: Option<isize>,
     translucent: bool,
     icon: Option<egui::TextureHandle>,
@@ -179,10 +180,8 @@ pub struct BasaltApp {
     quitting: bool,
     quit_stops: Option<u32>,
     allow_close: bool,
-    #[cfg_attr(not(windows), allow(dead_code))]
     in_tray: bool,
     /// When to give back the memory that is not used.
-    #[cfg_attr(not(windows), allow(dead_code))]
     free_memory_at: Option<Instant>,
     copied: Option<(String, Instant)>,
     save_error: Option<String>,
@@ -215,7 +214,10 @@ pub struct BasaltApp {
 }
 
 impl BasaltApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, snapshot: Option<PathBuf>) -> Self {
+    /// `waited`: what was already working in the tray before there was a window (Linux).
+    pub fn new(cc: &eframe::CreationContext<'_>, snapshot: Option<PathBuf>, waited: Option<Controller>) -> Self {
+        #[cfg(target_os = "linux")]
+        let from_tray = waited.is_some();
         let cfg_path = config::config_path();
         let (cfg, load_error) = match config::load(&cfg_path) {
             Ok(c) => (c, None),
@@ -258,18 +260,14 @@ impl BasaltApp {
         let basalt_icon = texture("basalt-icon", BASALT_ICON);
 
         let ctx = cc.egui_ctx.clone();
-        let ctrl = Controller::new(
-            cfg.clone(),
-            lang,
-            std::sync::Arc::new(move || ctx.request_repaint()),
-        );
+        let ctrl = waited.unwrap_or_else(|| Controller::new(cfg.clone(), lang, std::sync::Arc::new(move || ctx.request_repaint())));
 
         let ctx = cc.egui_ctx.clone();
         let upd = Updater::new(std::sync::Arc::new(move || ctx.request_repaint()));
         if snapshot.is_some() {
             #[cfg(debug_assertions)]
             updater::demo(&upd);
-        } else if updater::SUPPORTED && cfg.ui.check_updates {
+        } else if updater::supported() && cfg.ui.check_updates {
             upd.check();
         }
 
@@ -296,17 +294,24 @@ impl BasaltApp {
             }
         }
 
-        // Wayland does not let a program put itself in front: there, its button in the taskbar asks for attention
         #[cfg(target_os = "linux")]
-        {
-            use egui::{UserAttentionType, ViewportCommand as Do, ViewportId};
-            let ctx = cc.egui_ctx.clone();
-            platform::when_asked_to_show(move || {
-                for c in [Do::Minimized(false), Do::Focus, Do::RequestUserAttention(UserAttentionType::Informational)] {
-                    ctx.send_viewport_cmd_to(ViewportId::ROOT, c);
+        if snapshot.is_none() {
+            super::tray::set_lang(lang);
+            if super::desktop::begin(cc) {
+                hwnd = Some(0); // (there is only one: the number says nothing)
+                if !from_tray {
+                    super::tray::create(ctrl.clone());
                 }
-                ctx.request_repaint_of(ViewportId::ROOT);
-            });
+                if platform::in_tray() && super::tray::CHAT_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+                    // only the chat is wanted
+                    platform::hide_window(0);
+                    cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                } else if from_tray || platform::has_token() {
+                    platform::show_window(0); // the menu of the desktop also waits to see it
+                }
+            } else if from_tray {
+                platform::show_window(0); // (it cannot be hidden any more)
+            }
         }
 
         // opened by Windows when the user signs in
@@ -375,7 +380,7 @@ impl BasaltApp {
             quitting: false,
             quit_stops: None,
             allow_close: false,
-            in_tray: false,
+            in_tray: platform::in_tray(),
             free_memory_at: (!snapshot_mode).then(|| Instant::now() + Duration::from_secs(8)),
             copied: None,
             save_error: load_error,
@@ -455,7 +460,6 @@ impl BasaltApp {
     fn set_language(&mut self, pref: &str) {
         self.cfg.ui.language = pref.to_string();
         self.lang = Lang::from_pref(pref);
-        #[cfg(windows)]
         super::tray::set_lang(self.lang);
         self.save();
     }
@@ -529,10 +533,13 @@ fn field_label(lang: Lang, f: &crate::config::StatusField) -> String {
 
 impl BasaltApp {
     /// The window going to the tray or coming back, also from the tray itself or another instance, and the memory.
-    #[cfg(windows)]
     fn follow_tray(&mut self) {
         if let Some(h) = self.hwnd.filter(|h| platform::asked_to_show(*h)) {
             platform::show_window(h);
+        }
+        #[cfg(target_os = "linux")]
+        if platform::go_on_raising() {
+            self.ctx.request_repaint();
         }
         let in_tray = platform::in_tray();
         if in_tray != self.in_tray {
@@ -548,9 +555,10 @@ impl BasaltApp {
     }
 
     fn hide_to_tray(&mut self) {
-        #[cfg(windows)]
-        if let Some(h) = self.hwnd {
+        if let Some(h) = self.hwnd.filter(|_| platform::has_tray()) {
             platform::hide_window(h);
+            #[cfg(target_os = "linux")]
+            self.ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(true));
         }
     }
 }
@@ -1489,6 +1497,8 @@ impl eframe::App for BasaltApp {
         if self.snapshot.is_none() {
             crate::attach::forget_pasted();
         }
+        #[cfg(target_os = "linux")]
+        platform::wayland::stop();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1500,6 +1510,7 @@ impl eframe::App for BasaltApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        super::pace(ctx);
         self.follow_theme(ctx, frame);
         let snap = self.ctrl.snapshot();
         debug_log_pointer(ctx);
@@ -1531,18 +1542,15 @@ impl eframe::App for BasaltApp {
         self.mark_tested(&snap);
         self.follow_model(&snap);
 
-        #[cfg(windows)]
-        {
-            self.follow_tray();
-            super::tray::refresh(&self.ctrl);
-            if super::tray::QUIT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                self.quitting = !self.unsaved_file(ctx, &snap);
-            }
-            if super::tray::START_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) && !snap.phase.active() {
-                self.start(&snap);
-            }
-            self.chat_wanted |= super::tray::CHAT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst);
+        self.follow_tray();
+        super::tray::refresh(&self.ctrl);
+        if super::tray::QUIT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.quitting = !self.unsaved_file(ctx, &snap);
         }
+        if super::tray::START_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) && !snap.phase.active() {
+            self.start(&snap);
+        }
+        self.chat_wanted |= super::tray::CHAT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst);
         self.handle_snapshot(ctx);
         if self.chat_wanted && self.snapshot.is_some() {
             self.chat_in_main(ctx, &snap);
@@ -1633,6 +1641,8 @@ impl BasaltApp {
         if chat.open {
             ctx.send_viewport_cmd_to(chat_window::id(), egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd_to(chat_window::id(), egui::ViewportCommand::Focus);
+            #[cfg(target_os = "linux")]
+            platform::raise(true);
         } else {
             let mut view = chat.view.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(debug_assertions)]
@@ -1641,7 +1651,7 @@ impl BasaltApp {
             drop(view);
             chat.open = true;
         }
-        chat.hide = !self.in_tray;
+        chat.hide = !self.in_tray && platform::has_tray();
         chat.back |= chat.hide;
         ctx.request_repaint();
     }
@@ -1679,10 +1689,11 @@ impl BasaltApp {
         if view.closed {
             drop(view);
             chat.open = false;
-            #[cfg(windows)]
             if let Some(h) = self.hwnd.filter(|_| std::mem::take(&mut chat.back)) {
                 platform::show_window(h);
             }
+            #[cfg(target_os = "linux")]
+            platform::wayland::chat_ended();
             self.save_effort(effort);
             return;
         }
@@ -1691,6 +1702,7 @@ impl BasaltApp {
         drop(view);
         let view = chat.view.clone();
         ctx.show_viewport_deferred(chat_window::id(), builder, move |ctx, class| {
+            super::pace(ctx);
             view.lock().unwrap_or_else(|e| e.into_inner()).show(ctx, class);
         });
         if hide {
@@ -2000,7 +2012,6 @@ impl BasaltApp {
         let stopped_now = self.quit_stops.map_or(true, |n| snap.stops > n);
         if !snap.phase.active() && stopped_now {
             self.allow_close = true;
-            #[cfg(windows)]
             super::tray::remove();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -2018,15 +2029,15 @@ impl BasaltApp {
         // with Basalt stopped the X always closes the app, unless it is downloading something
         let action = if !snap.phase.active() {
             let downloading = self.catalog.active().is_some() || self.versions.active().is_some();
-            if downloading && cfg!(windows) && self.cfg.ui.close_action == "tray" { "tray" } else { "leave" }
+            if downloading && platform::has_tray() && self.cfg.ui.close_action == "tray" { "tray" } else { "leave" }
         } else {
             match self.cfg.ui.close_action.as_str() {
                 "stop" => "stop",
                 // quitting without stopping cannot leave a test half done: this app runs the test
                 "leave" if snap.phase == Phase::Testing => "stop",
                 "leave" => "leave",
-                _ if cfg!(windows) => "tray",
-                _ => "leave", // no tray (Linux, for now)
+                _ if platform::has_tray() => "tray",
+                _ => "leave",
             }
         };
         if action != "tray" && self.unsaved_file(ctx, snap) {
@@ -2050,7 +2061,6 @@ impl BasaltApp {
             }
             _ => {
                 // quit leaving Basalt running (it does not depend on the app: its output goes to its log)
-                #[cfg(windows)]
                 super::tray::remove();
             }
         }
@@ -2069,7 +2079,6 @@ impl BasaltApp {
             updater::State::Ready(_) if self.can_restart(snap) && !self.unsaved_file(ctx, snap) => {
                 if self.upd.install().is_ok() {
                     self.allow_close = true;
-                    #[cfg(windows)]
                     super::tray::remove();
                     // (it can be asked from the window of the versions)
                     ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
@@ -2190,7 +2199,7 @@ impl BasaltApp {
                 )
                 .clicked()
                 {
-                    platform::copy_text(&value);
+                    super::copy(ui.ctx(), &value);
                     self.copied = Some((value.clone(), Instant::now()));
                 }
             });

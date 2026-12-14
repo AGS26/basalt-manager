@@ -103,7 +103,7 @@ fn share(p: &egui::Painter, c: Pos2, size: f32, color: Color32) {
 /// Between a drawing and the next while the reply arrives.
 const PACE: Duration = Duration::from_millis(66);
 
-pub(super) fn id() -> egui::ViewportId {
+pub(in crate::ui) fn id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("chat")
 }
 
@@ -611,6 +611,7 @@ pub(super) struct ChatView {
     /// Waiting for a photo; true: not any more.
     photo: Option<Arc<AtomicBool>>,
     /// Ctrl+V was pressed in the previous frame.
+    #[cfg(windows)]
     pasting: bool,
     running: Option<Request>,
     aside: Option<Aside>,
@@ -639,6 +640,9 @@ pub(super) struct ChatView {
     pub frames: u32,
     /// Where it is on the screen, to open in the same place.
     pub rect: Option<Rect>,
+    /// The size it has now, and the one it opens with: where it was when it closed. Apart from the place, which Wayland does not say.
+    size: Option<Vec2>,
+    opened: Vec2,
     focus: bool,
 }
 
@@ -768,6 +772,7 @@ impl ChatView {
             imports: Default::default(),
             to_space: Default::default(),
             photo: None,
+            #[cfg(windows)]
             pasting: false,
             running: None,
             aside: None,
@@ -779,6 +784,8 @@ impl ChatView {
             rest: false,
             frames: 0,
             rect: None,
+            size: None,
+            opened: SIZE,
             focus: true,
         }
     }
@@ -788,6 +795,7 @@ impl ChatView {
         self.closed = false;
         self.frames = 0;
         self.focus = true;
+        self.opened = self.size.unwrap_or(SIZE);
     }
 
     /// Returns whether something changed, and so it has to be drawn.
@@ -799,9 +807,10 @@ impl ChatView {
     }
 
     pub fn builder(&self, main: Option<Rect>) -> egui::ViewportBuilder {
-        let size = self.rect.map_or(SIZE, |r| r.size());
+        let size = self.rect.map_or(self.opened, |r| r.size());
         let mut b = egui::ViewportBuilder::default()
             .with_title(TITLE)
+            .with_app_id(crate::ui::APP_ID)
             .with_inner_size(size)
             .with_min_inner_size([360.0 + self.sides.0 + self.sides.1.min(changes::LEAST), 400.0])
             .with_decorations(false)
@@ -1163,7 +1172,14 @@ impl ChatView {
         }
     }
 
-    fn paste(&mut self) {
+    /// (on Linux they come later, with those dropped on the window)
+    #[cfg(target_os = "linux")]
+    fn paste(&mut self, ctx: &egui::Context) {
+        super::super::desktop::paste(ctx, None);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn paste(&mut self, _ctx: &egui::Context) {
         let files = platform::clipboard_files();
         let files = if files.is_empty() { platform::clipboard_image().and_then(|png| attach::keep_pasted(&png)).into_iter().collect() } else { files };
         for f in files {
@@ -1193,12 +1209,17 @@ impl ChatView {
         }
         let to_space = std::mem::take(&mut *self.to_space.lock().unwrap_or_else(|e| e.into_inner()));
         to_space.iter().for_each(|f| self.add_to_edited(f));
-        let pasting = ctx.input(|i| i.focused) && platform::pasting() && !self.writes_in_file();
-        if pasting && !std::mem::replace(&mut self.pasting, pasting) {
-            self.refused = None;
-            self.paste();
+        #[cfg(target_os = "linux")]
+        super::super::desktop::takes_files(!self.writes_in_file());
+        #[cfg(windows)]
+        {
+            let pasting = ctx.input(|i| i.focused) && platform::pasting() && !self.writes_in_file();
+            if pasting && !std::mem::replace(&mut self.pasting, pasting) {
+                self.refused = None;
+                self.paste(ctx);
+            }
+            self.pasting = pasting;
         }
-        self.pasting = pasting;
         if self.photo.as_ref().is_some_and(|p| p.load(Ordering::SeqCst)) {
             self.photo = None;
         }
@@ -1590,13 +1611,15 @@ impl ChatView {
             ctx.request_repaint();
             ctx.request_repaint_of(egui::ViewportId::ROOT); // the main window waits for this one to go away
         }
+        if self.frames >= 3 && !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            self.size = Some(ctx.screen_rect().size());
+        }
         ctx.input(|i| {
             let v = i.viewport();
             if let (Some(outer), Some(inner), false) = (v.outer_rect, v.inner_rect, v.minimized.unwrap_or(false)) {
                 self.rect = Some(Rect::from_min_size(outer.min, inner.size()));
             }
         });
-        #[cfg(windows)]
         super::super::tray::UNSAVED.store(self.editor.as_ref().is_some_and(edit::Editor::unsaved), Ordering::SeqCst);
         let close = ctx.input(|i| i.viewport().close_requested()) || std::mem::take(&mut self.close_now);
         if close && !self.can_leave_file(|| edit::Next::Window) {
@@ -1758,7 +1781,9 @@ impl ChatView {
             let incognito = self.behind.is_some();
             let (title, hint) = if incognito { ("chat_incognito_title", "chat_incognito_hint") } else { ("chat_hello", "chat_drop_hint") };
             ui.painter().text(c - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, self.t(title), semibold(20.0), fg());
-            ui.painter().text(c + Vec2::new(0.0, 16.0), Align2::CENTER_CENTER, self.t(hint), FontId::proportional(13.0), fg3());
+            if incognito || platform::takes_drops() {
+                ui.painter().text(c + Vec2::new(0.0, 16.0), Align2::CENTER_CENTER, self.t(hint), FontId::proportional(13.0), fg3());
+            }
             if incognito {
                 ghost(ui.painter(), c - Vec2::new(0.0, 58.0), 38.0, fg3(), false);
                 let disk = |o: &config::LaunchOption| !matches!(o.value.trim(), "" | "0");
@@ -1916,7 +1941,7 @@ impl ChatView {
             self.hurried = true;
         }
         if let Some(m) = copy.and_then(|i| self.messages.get(i)) {
-            platform::copy_text(&m.text);
+            crate::ui::copy(ui.ctx(), &m.text);
         }
     }
 
@@ -2333,7 +2358,7 @@ impl ChatView {
             };
             if paste.is_some_and(|p| ui.selectable_label(false, self.t(p)).clicked()) {
                 self.refused = None;
-                self.paste();
+                self.paste(&ctx);
             }
         });
     }
@@ -2707,6 +2732,20 @@ mod tests {
         }
         let last = &ends[ends.len() - 60..];
         assert!(last.iter().all(|y| *y == last[0]), "{last:?}");
+    }
+
+    /// The window opens again with the size it had, also where nobody says its place (Wayland); while it is open, what is asked
+    /// for does not follow it, or it would go against who is changing it.
+    #[test]
+    fn it_opens_again_as_it_was() {
+        let mut w = Window::new(Phase::Running);
+        w.view.open();
+        assert_eq!(w.view.builder(None).inner_size, Some(SIZE));
+        w.size = SIZE + Vec2::new(tree::WIDTH, 30.0);
+        (0..4).for_each(|_| w.frame(vec![], Modifiers::NONE));
+        assert_eq!(w.view.builder(None).inner_size, Some(SIZE));
+        w.view.open();
+        assert_eq!(w.view.builder(None).inner_size, Some(w.size));
     }
 
     #[test]

@@ -41,7 +41,6 @@ impl BasaltApp {
     pub(super) fn ask_first(&mut self, first: First) {
         self.first = Some(first);
         // it may have been asked for in the tray, in the chat or in the window of the models
-        #[cfg(windows)]
         if let Some(h) = self.hwnd {
             platform::show_window(h);
         }

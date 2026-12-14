@@ -59,9 +59,19 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# to open the packages of CUDA (wheel.rs); png already brings it
+flate2 = "1"
 # HTTPS with rustls: no OpenSSL, whose version changes from one distribution to another; the certificates are those of the system
 ureq = { version = "2", default-features = false, features = ["json", "tls", "native-certs"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+# what winit does not do on Wayland (platform/wayland.rs); winit already brings them
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+# the tray, and the D-Bus it goes through (rfd uses it too)
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [build-dependencies]
 winresource = "0.1"

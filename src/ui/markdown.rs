@@ -294,7 +294,7 @@ fn copy_button(ui: &mut Ui, code: &str, whole: usize, right: f32, top: f32, bott
     };
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, color);
     if resp.clicked() {
-        platform::copy_text(code);
+        super::copy(ui.ctx(), code);
         ui.data_mut(|d| d.insert_temp(id, now));
     }
     if copied {

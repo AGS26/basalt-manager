@@ -2,18 +2,22 @@
 
 mod app;
 mod colors;
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+mod desktop;
 mod tray;
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub use colors::*;
+
+/// Linux: the name of its shortcut. Every window has it, so that its button in the taskbar has the icon of Magma.
+pub const APP_ID: &str = "magma";
 
 pub const ICON_256: &[u8] = include_bytes!("../../assets/magma-256.png");
 /// Basalt's own icon, beside its name in the About tab.
 pub const BASALT_ICON: &[u8] = include_bytes!("../../assets/basalt-256.png");
-#[cfg_attr(not(windows), allow(dead_code))]
 pub const ICON_32: &[u8] = include_bytes!("../../assets/magma-32.png");
 
 /// PNG -> (rgba, width, height)
@@ -325,6 +329,33 @@ pub(crate) fn simple_size(memory: bool) -> [f32; 2] {
     if memory { SIMPLE } else { [SIMPLE[0], 438.0] }
 }
 
+/// Least time between two drawings of a window when the screen does not set the pace: a little less than that of one of 144 Hz.
+const PACE: Duration = Duration::from_micros(6500);
+
+/// At the beginning of each drawing of a window. Without it, what moves would be drawn thousands of times per second where
+/// nobody waits for the screen (see `platform::waits_for_screen`).
+pub(crate) fn pace(ctx: &egui::Context) {
+    if crate::platform::waits_for_screen() {
+        return;
+    }
+    let id = egui::Id::new(("pace", ctx.viewport_id()));
+    if let Some(last) = ctx.data(|d| d.get_temp::<Instant>(id)) {
+        std::thread::sleep(PACE.saturating_sub(last.elapsed()));
+    }
+    ctx.data_mut(|d| d.insert_temp(id, Instant::now()));
+}
+
+/// Puts a text on the clipboard. On Linux egui does it, as in its own fields: no other program is needed.
+pub(crate) fn copy(ctx: &egui::Context, text: &str) {
+    #[cfg(windows)]
+    {
+        let _ = ctx;
+        crate::platform::copy_text(text);
+    }
+    #[cfg(not(windows))]
+    ctx.copy_text(text.into());
+}
+
 pub fn run(snapshot: Option<std::path::PathBuf>) {
     let icon = decode_png(ICON_256).map(|(rgba, w, h)| egui::IconData {
         rgba,
@@ -347,6 +378,7 @@ pub fn run(snapshot: Option<std::path::PathBuf>) {
         });
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(crate::platform::WINDOW_TITLE)
+        .with_app_id(APP_ID)
         .with_inner_size(size)
         .with_min_inner_size([380.0, 420.0])
         .with_transparent(true)
@@ -356,9 +388,26 @@ pub fn run(snapshot: Option<std::path::PathBuf>) {
     if let Some(icon) = icon {
         viewport = viewport.with_icon(Arc::new(icon));
     }
+    #[cfg(target_os = "linux")]
+    let mut waited = None;
+    #[cfg(target_os = "linux")]
+    if snapshot.is_none() && std::env::args().any(|a| a == crate::platform::TO_TRAY) && crate::platform::wayland::is_plasma() {
+        // (with nothing installed yet, or something wrong in the settings, the window says it)
+        let path = crate::config::config_path();
+        if let Some(cfg) = crate::config::load(&path).ok().filter(|_| path.exists()) {
+            let lang = crate::i18n::Lang::from_pref(&cfg.ui.language);
+            waited = desktop::wait_in_tray(cfg, lang);
+            if waited.is_none() {
+                return;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let waited = None;
     let options = eframe::NativeOptions {
         viewport,
         centered: true,
+        vsync: crate::platform::waits_for_screen(),
         ..Default::default()
     };
     let _ = eframe::run_native(
@@ -366,7 +415,7 @@ pub fn run(snapshot: Option<std::path::PathBuf>) {
         options,
         Box::new(move |cc| {
             load_fonts(&cc.egui_ctx, 0);
-            Ok(Box::new(app::BasaltApp::new(cc, snapshot)))
+            Ok(Box::new(app::BasaltApp::new(cc, snapshot, waited)))
         }),
     );
 }
@@ -376,6 +425,15 @@ pub(crate) use apply_theme as theme;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without any other program: whoever copies only asks egui for it.
+    #[cfg(not(windows))]
+    #[test]
+    fn copying_a_text() {
+        let ctx = egui::Context::default();
+        let out = ctx.run(Default::default(), |ctx| copy(ctx, "ñ\n日本"));
+        assert!(matches!(&out.platform_output.commands[..], [egui::OutputCommand::CopyText(t)] if t == "ñ\n日本"));
+    }
 
     #[test]
     fn fonts_only_when_needed() {

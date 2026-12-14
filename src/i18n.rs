@@ -89,9 +89,9 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
             • direct: from the SSD, using no RAM. The usual choice with an SSD.\n\
             • ram: all of it in RAM; a bit faster if you have memory to spare. Needed with a hard disk.",
         ("vram_reserve", true) => "MiB de VRAM que se dejan libres en la GPU para trabajo temporal y otros programas.\n\
-            Menos reserva deja sitio para más expertos, pero si te quedas corto Windows pagina la memoria de la GPU y todo va más lento. Mínimo en Windows: 256.",
+            Menos reserva deja sitio para más expertos, pero si te quedas corto el driver pagina la memoria de la GPU y todo va más lento. Mínimo: 256 en Windows y 128 en Linux.",
         ("vram_reserve", false) => "MiB of VRAM left free on the GPU for scratch work and other programs.\n\
-            A smaller reserve makes room for more experts, but if it is too tight Windows pages GPU memory and everything slows down. Minimum on Windows: 256.",
+            A smaller reserve makes room for more experts, but if it is too tight the driver pages GPU memory and everything slows down. Minimum: 256 on Windows and 128 on Linux.",
         ("ram_reserve", true) => "MiB de RAM que Basalt deja libres para el resto del sistema.\n\
             Súbelo si el equipo se queda sin memoria con otros programas abiertos; más expertos pasarán al SSD.",
         ("ram_reserve", false) => "MiB of RAM Basalt leaves free for the rest of the system.\n\
@@ -146,11 +146,19 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
             La siguiente petición lo vuelve a cargar, lo que puede tardar medio minuto o más. Útil si dejas Basalt abierto y usas el equipo para otras cosas.",
         ("idle_unload", false) => "Unloads the model after that long without requests, releasing the VRAM and the RAM. The server stays up.\n\
             The next request loads it again, which can take half a minute or more. Useful if you leave Basalt open and use the computer for other things.",
+        ("close_action", true) if !crate::platform::has_tray() => "Qué hace la X de la ventana mientras Basalt está en marcha. Con Basalt detenido, siempre cierra la app.\n\
+            \n\
+            • Detenerlo y salir: libera el modelo, guarda el perfil de expertos, detiene Basalt y cierra la app.\n\
+            • Salir sin detenerlo: cierra la app y deja Basalt sirviendo, para liberar la memoria de la app. Para detenerlo, vuelve a abrirla.",
         ("close_action", true) => "Qué hace la X de la ventana mientras Basalt está en marcha. Con Basalt detenido, siempre cierra la app.\n\
             \n\
             • A la bandeja: la app sigue junto al reloj; clic en su icono para volver. Basalt sigue en marcha.\n\
             • Detenerlo y salir: libera el modelo, guarda el perfil de expertos, detiene Basalt y cierra la app.\n\
             • Salir sin detenerlo: cierra la app y deja Basalt sirviendo, para liberar la memoria de la app. Para detenerlo, vuelve a abrirla.",
+        ("close_action", false) if !crate::platform::has_tray() => "What the window's X does while Basalt runs. With Basalt stopped, it always closes the app.\n\
+            \n\
+            • Stop it and quit: unloads the model, saves the expert profile, stops Basalt and quits the app.\n\
+            • Quit, leave it on: quits the app and leaves Basalt serving, to free the app's memory. To stop it, open the app again.",
         ("close_action", false) => "What the window's X does while Basalt runs. With Basalt stopped, it always closes the app.\n\
             \n\
             • To the tray: the app stays by the clock; click its icon to come back. Basalt keeps running.\n\
@@ -328,7 +336,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "folder_write_hint" => s!("El modelo puede crear y cambiar archivos dentro de esta carpeta sin preguntar. Nunca borra ni ejecuta nada. Cada cambio se puede deshacer y se guarda una copia del original.", "The model can create and change files in this folder without asking. It never deletes or runs anything. Every change can be undone, and a copy of the original is kept."),
         "folder_mention" => s!("Añadirlo al mensaje", "Add it to the message"),
         "folder_open_file" => s!("Clic para abrirlo", "Click to open it"),
-        "folder_file_missing" => s!("No se puede abrir {file}: ya no está ahí, o Windows no deja leerlo.", "{file} cannot be opened: it is no longer there, or Windows does not let it be read."),
+        "folder_file_missing" => s!("No se puede abrir {file}: ya no está ahí, o el sistema no deja leerlo.", "{file} cannot be opened: it is no longer there, or the system does not let it be read."),
         "folder_file_large" => s!("{file} es demasiado grande para verlo aquí.", "{file} is too large to see it here."),
         "folder_file_not_text" => s!("{file} no es un archivo de texto.", "{file} is not a text file."),
         "file_edit" => s!("Editar", "Edit"),
@@ -592,7 +600,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Basalt closed: the model does not fit in VRAM with these settings. Lower the context or choose a smaller KV cache."
         ),
         "end_memory" => s!(
-            "Basalt se ha cerrado: Windows no le ha dado la memoria que pedía. Cierra algún programa, o baja el contexto o los checkpoints.",
+            "Basalt se ha cerrado: el sistema no le ha dado la memoria que pedía. Cierra algún programa, o baja el contexto o los checkpoints.",
             "Basalt closed: the system did not give it the memory it asked for. Close some programs, or lower the context or the checkpoints."
         ),
         "end_option" => s!("Basalt no admite la opción {}. Quítala de los argumentos extra, en Ajustes → Basalt.", "Basalt does not support the option {}. Remove it from the extra arguments, in Settings → Basalt."),
@@ -684,8 +692,11 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "sec_shortcuts" => s!("Accesos directos", "Shortcuts"),
         "short_desktop" => s!("Escritorio", "Desktop"),
         "short_desktop_hint" => s!("Un icono de Magma en el escritorio", "A Magma icon on the desktop"),
+        "short_start" if cfg!(target_os = "linux") => s!("Menú de aplicaciones", "Applications menu"),
+        "short_start_hint" if cfg!(target_os = "linux") => s!("Magma en la lista de aplicaciones y en su buscador, con su icono", "Magma in the list of applications and in its search, with its icon"),
         "short_start" => s!("Menú Inicio", "Start menu"),
         "short_start_hint" => s!("Magma en la lista de aplicaciones y en el buscador de Windows. Desde ahí puedes anclarlo.", "Magma in the list of apps and in Windows search. You can pin it from there."),
+        "short_sign_in" if cfg!(target_os = "linux") => s!("Abrir Magma al iniciar sesión", "Open Magma when you sign in"),
         "short_sign_in" => s!("Abrir Magma al iniciar Windows", "Open Magma when Windows starts"),
         "short_sign_in_hint" => s!("Se queda en la bandeja, junto al reloj. Basalt no se inicia solo.", "It stays in the tray, next to the clock. Basalt does not start by itself."),
         "short_failed" => s!("No se pudo cambiar el acceso directo", "Could not change the shortcut"),
@@ -902,7 +913,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             • Usar: pasa a ser la versión de Basalt. Si está en marcha, se reinicia con ella.\n\
             • Borrar: solo la carpeta de esa versión; nunca la que se usa, ni una que tenga dentro tus modelos.\n\
             \n\
-            Python y CUDA se guardan una sola vez para todas, en la carpeta «env», sin instalar nada en Windows.",
+            Python y CUDA se guardan una sola vez para todas, en la carpeta «env», sin instalar nada en el sistema.",
             "Magma is downloaded and, when you click \"Update\", it restarts with the new version; Basalt keeps running if it is running.\n\
             \n\
             Versions of Basalt are installed side by side, and you can go back to an earlier one at any time: your settings do not change.\n\
@@ -911,7 +922,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             • Use: it becomes your Basalt version. If Basalt is running, it restarts with it.\n\
             • Delete: only the folder of that version; never the one in use, nor one with your models inside.\n\
             \n\
-            Python and CUDA are stored only once for all of them, in the \"env\" folder, without installing anything in Windows."
+            Python and CUDA are stored only once for all of them, in the \"env\" folder, without installing anything in the system."
         ),
         "ver_installing" => s!("Instalando Basalt", "Installing Basalt"),
         "ver_installing_short" => s!("Instalando", "Installing"),
@@ -948,7 +959,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "setup_open" => s!("Abrir asistente…", "Open setup…"),
         "setup_open_hint" => s!("Instala Basalt y un modelo paso a paso", "Installs Basalt and a model step by step"),
         "setup_help" => s!(
-            "Deja Basalt funcionando desde cero, sin permisos de administrador y sin instalar nada en Windows: todo va a la carpeta que elijas.\n\
+            "Deja Basalt funcionando desde cero, sin permisos de administrador y sin instalar nada en el sistema: todo va a la carpeta que elijas.\n\
             \n\
             • Basalt: la última versión, de su página de GitHub.\n\
             • Python y CUDA: los que Basalt necesita, solo para él. Las librerías de CUDA se descargan de NVIDIA en PyPI, con su licencia.\n\
@@ -956,7 +967,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             • Ajustes: los que pondría «Ajuste automático» para ese modelo.\n\
             \n\
             Puedes pausarla o cerrar cuando quieras: al volver sigue donde se quedó. Cancelar borra lo que haya descargado.",
-            "Gets Basalt running from scratch, without administrator rights and without installing anything in Windows: everything goes to the folder you choose.\n\
+            "Gets Basalt running from scratch, without administrator rights and without installing anything in the system: everything goes to the folder you choose.\n\
             \n\
             • Basalt: the latest version, from its GitHub page.\n\
             • Python and CUDA: the ones Basalt needs, used only by it. The CUDA libraries are downloaded from NVIDIA on PyPI, with their license.\n\
@@ -988,6 +999,18 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         ),
         "setup_see_ada" => s!("Ver la página de Basalt-Ada", "View the Basalt-Ada page"),
         "setup_old_driver" => s!("Basalt necesita el driver 580 o uno posterior.", "Basalt needs driver 580 or later."),
+        "setup_old_driver_linux" => s!(
+            "Basalt necesita el driver 580.95.05 o uno posterior. Actualízalo con los paquetes de tu distribución.",
+            "Basalt needs driver 580.95.05 or later. Update it with the packages of your distribution."
+        ),
+        "setup_loop_driver" => s!(
+            "Con los drivers 615 anteriores al 615.71.09, Basalt repite la respuesta sin fin. Actualízalo con los paquetes de tu distribución.",
+            "With the 615 drivers before 615.71.09, Basalt repeats its reply without end. Update it with the packages of your distribution."
+        ),
+        "setup_old_linux" => s!(
+            "Basalt necesita un Linux con glibc 2.38 o posterior, como Ubuntu 24.04 o Debian 13.",
+            "Basalt needs a Linux with glibc 2.38 or later, such as Ubuntu 24.04 or Debian 13."
+        ),
         "setup_old_windows" => s!("Basalt necesita Windows 10 1903 o posterior.", "Basalt needs Windows 10 1903 or later."),
         "setup_no_avx2" => s!("Basalt necesita un procesador con AVX2.", "Basalt needs a processor with AVX2."),
         "setup_get_driver" => s!("Descargar el driver de la página de NVIDIA", "Download the driver from NVIDIA's website"),

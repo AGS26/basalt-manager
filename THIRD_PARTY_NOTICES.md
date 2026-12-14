@@ -36,8 +36,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## AppImage runtime
+
+The AppImage for Linux begins with the runtime of the AppImage project (https://github.com/AppImage/type2-runtime, MIT license),
+which is linked with libfuse (LGPL-2.1), squashfuse (BSD-2-Clause), zstd (BSD-3-Clause), zlib and musl (MIT). It only mounts the
+file and starts the program in it.
+
 ## Rust crates
 
-The application links several open-source Rust crates (eframe/egui, tray-icon, window-vibrancy, ureq, native-tls, rustls, ring, sha2, serde,
-serde_json, dirs, rfd, png, pulldown-cmark, windows-sys, libc, winresource). Their licenses (mostly MIT and/or Apache-2.0) can be
+The application links several open-source Rust crates (eframe/egui, tray-icon, window-vibrancy, ureq, native-tls, rustls, ring, flate2, sha2, serde,
+serde_json, dirs, rfd, png, pulldown-cmark, windows-sys, libc, ksni, zbus,
+wayland-client, wayland-protocols, winresource). Their licenses (mostly MIT and/or Apache-2.0) can be
 listed with `cargo license` or `cargo about`.
