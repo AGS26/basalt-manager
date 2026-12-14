@@ -312,6 +312,31 @@ pub fn last_error(path: &Path) -> Option<String> {
     }
 }
 
+/// The same, to show it: Basalt ended before the model was ready.
+pub fn why_it_ended(line: Option<&str>, lang: Lang) -> String {
+    let line = line.unwrap_or_default();
+    // (what is not known is told in its own words, which are in English)
+    const ENDS: &[(&str, &str)] = &[
+        ("RAM ran out loading", "ran_out_of_ram"),
+        ("not enough device memory", "end_vram"),
+        ("cannot allocate", "end_memory"),
+    ];
+    if let Some((_, key)) = ENDS.iter().find(|e| line.contains(e.0)) {
+        return t(lang, key).into();
+    }
+    if line.contains("is not an engine flag") {
+        if let Some(flag) = line.split_whitespace().find(|w| w.starts_with("--")) {
+            return t(lang, "end_option").replace("{}", flag);
+        }
+    }
+    let text = plain_log(line);
+    let text = text.strip_prefix("error: ").unwrap_or(&text);
+    if text.is_empty() {
+        return t(lang, "exited").into();
+    }
+    format!("{}. {} {text}", t(lang, "exited"), t(lang, "end_says"))
+}
+
 fn last_lines(path: &Path, count: usize) -> Vec<String> {
     let Some(text) = tail(path) else { return vec![] };
     let mut lines: Vec<String> = text.lines().rev().map(str::trim).filter(|l| !l.is_empty()).take(count).map(without_codes).collect();
@@ -369,6 +394,15 @@ const LOADING: &[(&str, &str)] = &[
     ("kv ", "load_kv"),
     ("slots ", "load_slots"),
     ("video off", "load_video"),
+    ("video on", "load_video_on"),
+    ("network ", "load_network"),
+    ("warning no api key", "exposed"),
+    ("warning: --resident-budget-gib", "load_experts"),
+    ("warning: deferred checkpoint", "load_slots"),
+    ("warning: the engine stopped", "load_restart"),
+    ("error", "load_failed"),
+    ("stopped", ""),
+    ("model unloaded", ""),
     ("warning: this CPU has no AVX-512", "load_avx2"),
     ("warning: the whole complement does not fit", "load_ssd"),
     ("warning: model ", "load_ssd"),
@@ -380,8 +414,8 @@ const BEFORE_WEIGHTS: &[&str] = &["load_settings", "load_avx2", "load_plan", "lo
 /// Characters that fit in the button.
 const STEP_MAX: usize = 40;
 
-/// What Basalt is doing while it loads, in a few words, from the last line of its log. A line that is not known is shown
-/// as it is, cut where its details start. `percent`: how much of the weights it has read.
+/// What Basalt is doing while it loads, in a few words, from the last line of its log. Its lines are in English: one that is
+/// not known is shown as it is in that language, cut where its details start, and in another one only says that it goes on. `percent`: how much of the weights it has read.
 pub fn loading_step(line: &str, percent: Option<f64>, lang: Lang) -> Option<String> {
     let text = plain_log(line);
     let key = LOADING.iter().find(|(start, _)| text.starts_with(start)).map(|(_, key)| *key).or_else(|| {
@@ -397,7 +431,8 @@ pub fn loading_step(line: &str, percent: Option<f64>, lang: Lang) -> Option<Stri
         Some("") => None,
         Some(key) if reading && BEFORE_WEIGHTS.contains(&key) => Some(t(lang, "load_gpu").to_string()),
         Some(key) => Some(t(lang, key).to_string()),
-        None => cut_details(&text),
+        None if lang == Lang::En => cut_details(&text),
+        None => (!text.is_empty()).then(|| t(lang, "load_other").to_string()),
     }
 }
 
@@ -419,13 +454,20 @@ mod tests {
 
     /// The end of a real log (0.7.3), with an option that does not exist.
     #[test]
-    fn why_it_ended() {
+    fn reason_of_the_end() {
         let f = std::env::temp_dir().join(format!("magma-test-log-{}.log", std::process::id()));
         let log = "[server] ready    http://127.0.0.1:8081/v1\n\u{1b}[31m[server] error: model 'm.basalt': --x is not an engine flag\u{1b}[0m\n\
                    [server] error: no model passed its checks\n[server] stopped\n\n";
         std::fs::write(&f, log).unwrap();
         assert_eq!(last_line(&f).as_deref(), Some("[server] stopped"));
         assert_eq!(last_error(&f).as_deref(), Some("[server] error: model 'm.basalt': --x is not an engine flag"));
+        assert!(why_it_ended(last_error(&f).as_deref(), Lang::En).contains("the option --x."));
+        std::fs::write(&f, "[server] kv  0.3GiB\n[server] error: RAM ran out loading (1006 MiB free); use --resident-budget-gib 13\n[server] stopped\n").unwrap();
+        assert_eq!(why_it_ended(last_error(&f).as_deref(), Lang::En), t(Lang::En, "ran_out_of_ram"));
+        let es = |line: &str| why_it_ended(Some(line), Lang::Es);
+        assert_eq!(es("[server] error: engine reported prefill: cannot allocate the CPU experts' rows"), t(Lang::Es, "end_memory"));
+        assert_eq!(es("[server] error: something new"), "Basalt terminó durante la carga. Basalt dice: something new");
+        assert_eq!(why_it_ended(None, Lang::Es), "Basalt terminó durante la carga");
         std::fs::write(&f, "a\nb\n").unwrap();
         assert_eq!(last_error(&f).as_deref(), Some("b"));
         std::fs::write(&f, "").unwrap();
@@ -445,11 +487,11 @@ mod tests {
             ("[server] qwen4  ctx=131072 kv=int8 drafter=mtp ple-io=direct spec=8", Some("Reading the settings")),
             ("[server] Gemma 4  ctx=131072 kv=fp8 checkpoint-pool=1024MiB", Some("Reading the settings")),
             ("[server] planning weight allocation", Some("Planning weight allocation")),
-            ("[server] auto     ram-experts=12.0GB pool-affinity=auto pool=5", Some("Sharing out the experts")),
-            ("[server] ram      floor 5.1 GiB (0.7 file cache) of 17.1 GiB free", Some("Checking the free RAM")),
+            ("[server] auto     ram-experts=12.0GB pool-affinity=auto pool=5", Some("Distributing the experts")),
+            ("[server] ram      floor 5.1 GiB (0.7 file cache) of 17.1 GiB free", Some("Checking free RAM")),
             ("[server] warning: the whole complement does not fit in RAM (FileExpertSource: …)", Some("Some experts stay on the SSD")),
             ("[server] warning: 172 experts on SSD (0.3 GiB) · free 0.3 GiB RAM, or a smaller quant", Some("Some experts stay on the SSD")),
-            ("[server] placed   cuda0 5.9GiB 3.7s", Some("Loading weights into the RAM")),
+            ("[server] placed   cuda0 5.9GiB 3.7s", Some("Loading weights into RAM")),
             ("[server] placed   ram 12.3GiB 11.1s", Some("Loading model weights")),
             ("[server] loading model weights [=======>      ]  18.0/18.2 GiB  1547 MB/s", Some("Loading model weights")),
             ("[server] loaded   18.2GiB 19.1s  cuda0=5.9GiB ram=12.3GiB", Some("Weights loaded")),
@@ -458,6 +500,22 @@ mod tests {
             ("[server] warning: compiling kernels for this card (the first start only, about a minute)", Some("Compiling kernels for this card")),
         ] {
             assert_eq!(loading_step(line, None, Lang::En).as_deref(), want, "{line}");
+        }
+        // what else it can say, and nothing of it in English when the app is in Spanish
+        let es = |line: &str| loading_step(line, None, Lang::Es);
+        for (line, want) in [
+            ("[server] network  http://192.168.1.68:8090/v1", Some("Abriendo a la red local")),
+            ("[server] warning  no api key, open to the network (--api-key KEY)", Some("Red local sin clave de API")),
+            ("[server] video    on, FFmpeg 8 (avformat-62.dll)", Some("Vídeo activado")),
+            ("[server] warning: --resident-budget-gib 12 exceeds available-room estimate 11.2 (…)", Some("Repartiendo los expertos")),
+            ("[server] warning: model 19.4 GiB, free VRAM + RAM 17.5 GiB: the rest is read from the SSD", Some("Algunos expertos se quedan en el SSD")),
+            ("[server] warning: the engine stopped unexpectedly (exit code 1) ... restarting it", Some("El motor ha fallado: reiniciándolo")),
+            ("[server] error: RAM ran out loading (1006 MiB free)", Some("No se ha podido cargar")),
+            ("[server] warning: compiling kernels for this card (the first start only)", Some("Preparando Basalt")),
+            ("[server] slots    slots 1 × up to 131072 ctx, others queue", Some("Preparando las conversaciones")),
+            ("[server] stopped", None),
+        ] {
+            assert_eq!(es(line).as_deref(), want, "{line}");
         }
         // with the weights on their way, the last line still talks about the step before
         let now = |line: &str, percent: f64| loading_step(line, Some(percent), Lang::Es).unwrap();

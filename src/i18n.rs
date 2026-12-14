@@ -96,9 +96,9 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
             Súbelo si el equipo se queda sin memoria con otros programas abiertos; más expertos pasarán al SSD.",
         ("ram_reserve", false) => "MiB of RAM Basalt leaves free for the rest of the system.\n\
             Raise it if the computer runs out of memory with other programs open; more experts will move to the SSD.",
-        ("resident_budget", true) => "Máximo de GiB de expertos en RAM. En auto, los que quepan; con Gemma 4 y poca RAM, los que dejan margen para responder.\n\
+        ("resident_budget", true) => "Máximo de GiB de expertos en RAM. En auto, los que quepan; si la RAM va justa, los que dejan margen para responder.\n\
             Sirve para limitar lo que ocupa Basalt; los que no entren se leen del SSD, más lento.",
-        ("resident_budget", false) => "Most GiB of experts kept in RAM. On auto, as many as fit; with Gemma 4 and little RAM, the ones that leave room to answer.\n\
+        ("resident_budget", false) => "Most GiB of experts kept in RAM. On auto, as many as fit; when RAM is tight, the ones that leave room to answer.\n\
             Use it to cap what Basalt takes; the ones left out are read from the SSD, which is slower.",
         ("checkpoint_pool", true) => "MiB de RAM para los puntos de control de las conversaciones, que evitan releer un texto ya leído.\n\
             En Windows esta memoria cuenta para el límite de memoria comprometida: 1024 ayuda si Basalt falla por falta de memoria.",
@@ -109,7 +109,7 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
         ("kv_resident", false) => "Conversation tokens that stay in VRAM; the rest go to RAM. Usually all of them stay in VRAM (the right end). Minimum: 20K.\n\
             Allows very long contexts on small GPUs, a bit slower. Does not work with k8v4.",
         ("profile_save", true) => "Fichero donde Basalt guarda qué expertos usas más, para colocarlos en la GPU desde el principio la próxima vez.\n\
-            Se guarda al parar y cada 10 minutos. Vacío: no se guarda y se usa el perfil de serie.",
+            Se guarda al detenerlo y cada 10 minutos. Vacío: no se guarda y se usa el perfil de serie.",
         ("profile_save", false) => "File where Basalt saves which experts you use most, to place them on the GPU from the start next time.\n\
             Saved when stopping and every 10 minutes. Empty: not saved, and the built-in profile is used.",
         ("max_running", true) => "Peticiones que se atienden a la vez (1 a 64); las demás esperan su turno.\n\
@@ -129,11 +129,15 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
         ("listen", true) => "Quién puede conectarse a Basalt.\n\
             \n\
             • Solo este equipo: lo normal y lo más seguro.\n\
-            • Red local: también otros dispositivos de tu red. Pon antes una clave de API: sin ella, cualquiera de la red puede usarlo.",
+            • Red local: también otros dispositivos de tu red. Pon antes una clave de API: sin ella, cualquiera de la red puede usarlo.\n\
+            \n\
+            En los otros dispositivos se usa la dirección que sale a la izquierda, no 127.0.0.1. La primera vez, Windows puede pedir permiso para Python: es el servidor de Basalt.",
         ("listen", false) => "Who can connect to Basalt.\n\
             \n\
             • This PC only: the usual and safest choice.\n\
-            • Local network: other devices on your network too. Set an API key first: without one, anyone on the network can use it.",
+            • Local network: other devices on your network too. Set an API key first: without one, anyone on the network can use it.\n\
+            \n\
+            Other devices use the address shown on the left, not 127.0.0.1. The first time, Windows may ask for permission for Python: it is the server of Basalt.",
         ("api_key_file", true) => "Fichero de texto cuya primera línea es la clave que deben enviar los clientes. Vacío: sin clave.\n\
             Esta app la lee de ahí para hablar con Basalt; no la guarda en su configuración.",
         ("api_key_file", false) => "Text file whose first line is the key clients must send. Empty: no key.\n\
@@ -142,11 +146,11 @@ pub fn option_help(lang: Lang, key: &str) -> &'static str {
             La siguiente petición lo vuelve a cargar, lo que puede tardar medio minuto o más. Útil si dejas Basalt abierto y usas el equipo para otras cosas.",
         ("idle_unload", false) => "Unloads the model after that long without requests, releasing the VRAM and the RAM. The server stays up.\n\
             The next request loads it again, which can take half a minute or more. Useful if you leave Basalt open and use the computer for other things.",
-        ("close_action", true) => "Qué hace la X de la ventana mientras Basalt está en marcha. Con Basalt parado, siempre cierra la app.\n\
+        ("close_action", true) => "Qué hace la X de la ventana mientras Basalt está en marcha. Con Basalt detenido, siempre cierra la app.\n\
             \n\
             • A la bandeja: la app sigue junto al reloj; clic en su icono para volver. Basalt sigue en marcha.\n\
-            • Pararlo y salir: libera el modelo, guarda el perfil de expertos, para Basalt y cierra la app.\n\
-            • Salir sin pararlo: cierra la app y deja Basalt sirviendo, para liberar la memoria de la app. Para pararlo, vuelve a abrirla.",
+            • Detenerlo y salir: libera el modelo, guarda el perfil de expertos, detiene Basalt y cierra la app.\n\
+            • Salir sin detenerlo: cierra la app y deja Basalt sirviendo, para liberar la memoria de la app. Para detenerlo, vuelve a abrirla.",
         ("close_action", false) => "What the window's X does while Basalt runs. With Basalt stopped, it always closes the app.\n\
             \n\
             • To the tray: the app stays by the clock; click its icon to come back. Basalt keeps running.\n\
@@ -203,8 +207,8 @@ pub fn standard_label(key: &str) -> Option<(&'static str, &'static str)> {
 pub fn standard_choice_label(key: &str, value: &str) -> Option<(&'static str, &'static str)> {
     match value {
         "tray" => Some(("A la bandeja", "To the tray")),
-        "stop" => Some(("Pararlo y salir", "Stop it and quit")),
-        "leave" => Some(("Salir sin pararlo", "Quit, leave it on")),
+        "stop" => Some(("Detenerlo y salir", "Stop it and quit")),
+        "leave" => Some(("Salir sin detenerlo", "Quit, leave it on")),
         "" if key == "idle_unload" => Some(("Nunca", "Never")),
         "300" => Some(("5 minutos", "5 minutes")),
         "900" => Some(("15 minutos", "15 minutes")),
@@ -230,6 +234,33 @@ pub fn standard_field_label(path: &str) -> Option<(&'static str, &'static str)> 
     })
 }
 
+/// Why something failed, when it is told in English by the app itself or by what it uses: the usual reasons, in words anybody
+/// would use. Anything else stays as it is (those of Windows already come in its language).
+pub fn reason(lang: Lang, text: &str) -> String {
+    const REASONS: &[(&str, &str, &str)] = &[
+        ("SHA-256 mismatch", "el archivo descargado no es el publicado", "the downloaded file is not the published one"),
+        ("closed early", "se ha cortado la conexión", "the connection was cut"),
+        ("Dns Failed", "no hay conexión a Internet", "there is no Internet connection"),
+        ("Connection Failed", "no se ha podido conectar", "it could not connect"),
+        ("timed out", "ha tardado demasiado en responder", "it took too long to answer"),
+        ("timeout", "ha tardado demasiado", "it took too long"),
+        ("HTTP 429", "demasiadas consultas seguidas: prueba dentro de un rato", "too many requests: try again in a while"),
+        ("HTTP 5", "el servidor no responde bien: prueba más tarde", "the server is having trouble: try again later"),
+        ("the release has no version", "la versión publicada no tiene número", "the published version has no number"),
+        ("the new version does not start", "la versión nueva no arranca", "the new version does not start"),
+        ("nothing to install", "no hay nada que instalar", "there is nothing to install"),
+        ("unexpected address", "la descarga no viene del sitio esperado", "the download does not come from the expected place"),
+        ("no uv.lock or requirements.txt", "esa versión no dice qué paquetes necesita", "that version does not say which packages it needs"),
+        ("the CUDA packages do not have", "a los paquetes de CUDA les faltan archivos", "the CUDA packages lack some files"),
+        ("response without tokens", "no ha llegado ninguna respuesta", "no reply arrived"),
+    ];
+    match REASONS.iter().find(|r| text.contains(r.0)) {
+        Some(r) if lang == Lang::Es => r.1.into(),
+        Some(r) => r.2.into(),
+        None => text.into(),
+    }
+}
+
 pub fn t(lang: Lang, key: &str) -> &'static str {
     let es = lang == Lang::Es;
     macro_rules! s {
@@ -243,38 +274,44 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
     }
     match key {
         // status
-        "stopped" => s!("Parado", "Stopped"),
+        "stopped" => s!("Detenido", "Stopped"),
         "starting" => s!("Cargando", "Loading"),
+        "beginning" => s!("Iniciando", "Starting"),
+        "restarting" => s!("Reiniciando", "Restarting"),
         "running" => s!("En marcha", "Running"),
         "idle" => s!("Servidor en línea, sin modelo cargado", "Server online, no model loaded"),
         // steps of the load and of the stop, for the button (launcher.rs): 40 characters at most
         "load_settings" => s!("Leyendo los ajustes", "Reading the settings"),
         "load_avx2" => s!("Usando AVX-2 en la CPU", "Using AVX-2 on the CPU"),
         "load_plan" => s!("Planificando el reparto de pesos", "Planning weight allocation"),
-        "load_experts" => s!("Repartiendo los expertos", "Sharing out the experts"),
-        "load_ram_free" => s!("Comprobando la RAM libre", "Checking the free RAM"),
+        "load_experts" => s!("Repartiendo los expertos", "Distributing the experts"),
+        "load_ram_free" => s!("Comprobando la RAM libre", "Checking free RAM"),
         "load_ssd" => s!("Algunos expertos se quedan en el SSD", "Some experts stay on the SSD"),
         "load_gpu" => s!("Cargando pesos en la GPU", "Loading weights into the GPU"),
-        "load_ram" => s!("Cargando pesos en la RAM", "Loading weights into the RAM"),
+        "load_ram" => s!("Cargando pesos en la RAM", "Loading weights into RAM"),
         "load_weights" => s!("Cargando los pesos del modelo", "Loading model weights"),
         "load_done" => s!("Pesos cargados", "Weights loaded"),
         "load_kv" => s!("Preparando la caché KV", "Preparing the KV cache"),
         "load_slots" => s!("Preparando las conversaciones", "Preparing the conversations"),
+        "load_network" => s!("Abriendo a la red local", "Opening to the local network"),
+        "load_restart" => s!("El motor ha fallado: reiniciándolo", "The engine failed: restarting it"),
+        "load_failed" => s!("No se ha podido cargar", "It could not be loaded"),
+        "load_other" => s!("Preparando Basalt", "Preparing Basalt"),
+        "load_video_on" => s!("Vídeo activado", "Video on"),
         "load_video" => s!("Vídeo desactivado", "Video off"),
         "unload_busy" => s!("Esperando a que acabe la respuesta", "Waiting for the reply to finish"),
-        "unload_ram" => s!("Liberando la RAM", "Freeing the RAM"),
-        "unload_vram" => s!("Liberando la VRAM", "Freeing the VRAM"),
+        "unload_ram" => s!("Liberando la RAM", "Freeing RAM"),
+        "unload_vram" => s!("Liberando la VRAM", "Freeing VRAM"),
         "unload_close" => s!("Cerrando Basalt", "Closing Basalt"),
         "almost" => s!("Últimos preparativos…", "Almost ready…"),
         "pick_model" => s!("Elige un modelo", "Choose a model"),
         "model_short" => s!("Modelo", "Model"),
-        "stopping" => s!("Parando…", "Stopping…"),
+        "stopping" => s!("Deteniendo…", "Stopping…"),
         "error" => s!("Error", "Error"),
         // buttons
         "start" => s!("Iniciar Basalt", "Start Basalt"),
-        "stop" => s!("Parar Basalt", "Stop Basalt"),
-        "loading_btn" => s!("Cargando…", "Loading…"),
-        "stopping_btn" => s!("Parando…", "Stopping…"),
+        "stop" => s!("Detener Basalt", "Stop Basalt"),
+        "stopping_btn" => s!("Deteniendo…", "Stopping…"),
         "open_web" => s!("Abrir navegador", "Open browser"),
         "view_log" => s!("Ver log", "View log"),
         "copy" => s!("Copiar", "Copy"),
@@ -292,7 +329,6 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "api" => s!("API", "API"),
         // menu
         "menu_show_status" => s!("Mostrar datos del servidor", "Show server data"),
-        "menu_basalt" => s!("Basalt…", "Basalt…"),
         // installation
         "basalt_dir" => s!("Carpeta de Basalt", "Basalt folder"),
         "model" => s!("Modelo (.basalt)", "Model (.basalt)"),
@@ -303,10 +339,10 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "tested_with" => s!("Probado con", "Tested with"),
         // tray
         "tray_copy_api" => s!("Copiar URL de la API", "Copy API URL"),
-        "tray_quit_stop" => s!("Cerrar y apagar Basalt", "Quit and stop Basalt"),
+        "tray_quit_stop" => s!("Cerrar y detener Basalt", "Quit and stop Basalt"),
         "tray_quit" => s!("Cerrar", "Quit"),
         "tray_notice" => s!(
-            "Basalt sigue en marcha. Magma queda en la bandeja del sistema, junto al reloj: clic para volver, clic derecho para pararlo y cerrar.",
+            "Basalt sigue en marcha. Magma queda en la bandeja del sistema, junto al reloj: clic para volver, clic derecho para detenerlo y cerrar.",
             "Basalt keeps running. Magma stays in the system tray, by the clock: click to come back, right-click to stop it and quit."
         ),
         // pre-start check and messages
@@ -324,10 +360,24 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "busy_wait" => s!("Basalt está generando una respuesta; espero a que acabe…", "Basalt is generating a reply; waiting for it to finish…"),
         "unloading" => s!("Liberando el modelo…", "Unloading the model…"),
         "closing" => s!("Cerrando los procesos de Basalt…", "Closing Basalt's processes…"),
-        "stopped_ok" => s!("Basalt parado. VRAM y RAM liberadas.", "Basalt stopped. VRAM and RAM released."),
+        "stopped_ok" => s!("Basalt detenido. VRAM y RAM liberadas.", "Basalt stopped. VRAM and RAM released."),
         "no_unload" => s!("No se pudo liberar el modelo limpiamente: el perfil de expertos puede no haberse guardado", "Could not unload cleanly: the expert profile may not have been saved"),
         "still_listening" => s!("Algo sigue escuchando en el puerto", "Something still listens on the port"),
         "exited" => s!("Basalt terminó durante la carga", "Basalt exited while loading"),
+        "end_vram" => s!(
+            "Basalt se ha cerrado: el modelo no cabe en la VRAM con estos ajustes. Baja el contexto o elige una caché KV más pequeña.",
+            "Basalt closed: the model does not fit in VRAM with these settings. Lower the context or choose a smaller KV cache."
+        ),
+        "end_memory" => s!(
+            "Basalt se ha cerrado: Windows no le ha dado la memoria que pedía. Cierra algún programa, o baja el contexto o los checkpoints.",
+            "Basalt closed: the system did not give it the memory it asked for. Close some programs, or lower the context or the checkpoints."
+        ),
+        "end_option" => s!("Basalt no admite la opción {}. Quítala de los argumentos extra, en Ajustes → Basalt.", "Basalt does not support the option {}. Remove it from the extra arguments, in Settings → Basalt."),
+        "end_says" => s!("Basalt dice:", "Basalt says:"),
+        "ran_out_of_ram" => s!(
+            "Basalt se ha cerrado: no quedaba RAM para terminar de cargar el modelo. Cierra algún programa y vuelve a iniciarlo.",
+            "Basalt closed: there was not enough RAM left to finish loading the model. Close some programs and start it again."
+        ),
         "not_running" => s!("Basalt no está en marcha", "Basalt is not running"),
         "ready" => s!("Listo", "Ready"),
         "version_differs" => s!("Versión distinta de la probada", "Version differs from the tested one"),
@@ -340,7 +390,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "test_cancelled" => s!("Test cancelado", "Test cancelled"),
         "test_all_failed" => s!("Ninguna combinación funcionó", "No combination worked"),
         "test_hint" => s!(
-            "Arranca Basalt con varias combinaciones de drafter y caché KV, mide la velocidad de cada una y guarda la mejor como recomendación de Auto (la primera se repite, porque se mide con la caché del sistema aún fría). Si te sobra RAM, prueba también la tabla n-gram en ella. Las demás opciones de memoria no se miden: Auto las calcula. Tarda unos 4–5 min. Basalt tiene que estar parado.",
+            "Arranca Basalt con varias combinaciones de drafter y caché KV, mide la velocidad de cada una y guarda la mejor como recomendación de Auto (la primera se repite, porque se mide con la caché del sistema aún fría). Si te sobra RAM, prueba también la tabla n-gram en ella. Las demás opciones de memoria no se miden: Auto las calcula. Tarda unos 4–5 min. Basalt tiene que estar detenido.",
             "Starts Basalt with several drafter and KV cache combinations, measures each one's speed and saves the best as Auto's recommendation (the first is repeated, since it runs with a cold system cache). With RAM to spare, it also tries the n-gram table there. The other memory options are not measured: Auto calculates them. Takes about 4–5 min. Basalt must be stopped."
         ),
         // window with the results
@@ -367,7 +417,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "results_no_changes" => s!("Ninguno: ya tienes los valores recomendados.", "None: you already have the recommended values."),
         "results_close" => s!("Cerrar sin aplicar", "Close without applying"),
         "results_apply" => s!("Aplicar recomendados", "Apply recommended"),
-        "test_needs_stop" => s!("Para Basalt antes de lanzar el test", "Stop Basalt before running the test"),
+        "test_needs_stop" => s!("Detén Basalt antes de lanzar el test", "Stop Basalt before running the test"),
         "auto_hint_hw" => s!("Recomendación estimada por hardware", "Recommendation estimated from hardware"),
         "auto_hint_test" => s!("Recomendación medida por el test", "Recommendation measured by the test"),
         "auto_hint_none" => s!("Aún no hay recomendación", "No recommendation yet"),
@@ -389,7 +439,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "lang_auto" => s!("Automático (sistema)", "Automatic (system)"),
         "sec_config" => s!("Fichero de configuración", "Settings file"),
         "open" => s!("Abrir", "Open"),
-        "install_locked" => s!("Para Basalt para cambiar la instalación.", "Stop Basalt to change the installation."),
+        "install_locked" => s!("Detén Basalt para cambiar la instalación.", "Stop Basalt to change the installation."),
         "about_app" => s!(
             "© 2026 Alejandro Gil Segura, licencia GPL-3.0. No oficial ni afiliada a Basalt.",
             "© 2026 Alejandro Gil Segura, GPL-3.0 license. Unofficial, not affiliated with Basalt."
@@ -402,7 +452,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "group_memory" => s!("Memoria y expertos", "Memory and experts"),
         "group_conversation" => s!("Conversaciones", "Conversations"),
         "group_server" => s!("Servidor", "Server"),
-        "group_gpu" => s!("Varias GPU", "Several GPUs"),
+        "group_gpu" => s!("Varias GPU", "Multiple GPUs"),
         "amount_all" => s!("todo", "all"),
         "amount_hint" => s!(
             "Escribe la cantidad exacta. En gris, la que usa Basalt por defecto: vuelve a ella borrando el texto o con doble clic en la barra.",
@@ -410,7 +460,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         ),
         "by_default" => s!("por defecto", "default"),
         "extra_args" => s!("Argumentos extra", "Extra arguments"),
-        "extra_args_hint" => s!("Cualquier otra opción de Basalt, como se escribe en la consola", "Any other option of Basalt, as written in the console"),
+        "extra_args_hint" => s!("Cualquier otra opción de Basalt, como se escribe en la consola", "Any other Basalt option, as typed in the console"),
         "extra_args_note" => s!(
             "Cualquier otra opción de Basalt, tal como se escribe en la consola. Comillas para las rutas con espacios. Se aplican al próximo inicio.",
             "Any other Basalt option, as typed in the console. Use quotes for paths with spaces. Applied on next start."
@@ -429,12 +479,9 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Elige un modelo para ver cuánto ocupará.",
             "Choose a model to see how much it will take."
         ),
-        "mem_no_gpu" => s!("No se ha podido leer la memoria de la GPU.", "The GPU memory could not be read."),
-        "mem_several_gpus" => s!("Con varias GPU no se calcula.", "Not calculated with several GPUs."),
-        "mem_ssd_hint" => s!(
-            "Expertos del modelo que no caben ni en la GPU ni en la RAM y se leen del SSD, sobre el total de expertos. Cuantos menos, más rápido. No es la capacidad del disco.",
-            "Experts of the model that fit neither in the GPU nor in the RAM and are read from the SSD, out of all its experts. The fewer, the faster. It is not the capacity of the disk."
-        ),
+        "mem_no_gpu" => s!("No se ha podido leer la memoria de la GPU.", "Could not read the GPU memory."),
+        "mem_several_gpus" => s!("Con varias GPU no se calcula.", "Not calculated with multiple GPUs."),
+        "mem_ssd_hint" => s!("Expertos del modelo que no caben ni en la GPU ni en la RAM y se leen del SSD, sobre el total de expertos. Cuantos menos, más rápido. No es la capacidad del disco.", "Experts of the model that do not fit on the GPU or in RAM and are read from the SSD, out of all its experts. The fewer, the faster. It is not the capacity of the disk."),
         "mem_estimate" => s!("estimación", "estimate"),
         "mem_learned" => s!("estimación ajustada a tu equipo", "estimate adjusted to your computer"),
         "mem_measured" => s!("según Basalt", "reported by Basalt"),
@@ -447,39 +494,36 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Los expertos caben muy justos: puede que alguno quede en el SSD.",
             "The experts barely fit: a few may stay on the SSD."
         ),
-        "mem_hint" => s!(
-            "Fijo: lo que Basalt ocupa siempre. Expertos: las partes del modelo que se reparten entre la GPU (lo más rápido), la RAM y el SSD (lo más lento). Conversación: con el contexto lleno; en la GPU, mientras no se llena, ese sitio lo usan los expertos.",
-            "Fixed: what Basalt always takes. Experts: the parts of the model shared out among the GPU (fastest), the RAM and the SSD (slowest). Conversation: with the context full; on the GPU, until it fills up, the experts use that room."
-        ),
-        "mem_ctx" => s!("En la VRAM solo caben unos {}K tokens", "Only about {}K tokens fit in the VRAM"),
+        "mem_hint" => s!("Fijo: lo que Basalt ocupa siempre. Expertos: las partes del modelo que se reparten entre la GPU (lo más rápido), la RAM y el SSD (lo más lento). Conversación: con el contexto lleno; en la GPU, mientras no se llena, ese sitio lo usan los expertos.", "Fixed: what Basalt always takes up. Experts: the parts of the model split between the GPU (fastest), RAM and the SSD (slowest). Conversation: with the context full; on the GPU, the experts use that space until it fills up."),
+        "mem_ctx" => s!("En la VRAM solo caben unos {}K tokens", "Only about {}K tokens fit in VRAM"),
         "mem_ctx_help" => s!(
             "El contexto elegido no cabe entero en la GPU: al llegar a esa cantidad, Basalt no podrá seguir. Reduce el contexto, usa una caché KV más pequeña (nvfp4) o baja «KV en VRAM» a 32K para guardar el resto en la RAM, que es más lento.",
-            "The chosen context does not fit in the GPU: at that size Basalt cannot go on. Reduce the context, use a smaller KV cache (nvfp4), or lower \"KV in VRAM\" to 32K to keep the rest in RAM, which is slower."
+            "The chosen context does not fit on the GPU: once it reaches that size, Basalt cannot go on. Reduce the context, use a smaller KV cache (nvfp4), or lower \"KV in VRAM\" to 32K to keep the rest in RAM, which is slower."
         ),
-        "mem_missing" => s!("El modelo no cabe en la VRAM: faltan {} GB", "The model does not fit in the VRAM: {} GB short"),
+        "mem_missing" => s!("El modelo no cabe en la VRAM: faltan {} GB", "The model does not fit in VRAM: {} GB short"),
         "mem_missing_help" => s!(
             "La parte del modelo que tiene que estar siempre en la GPU ya es mayor que la memoria libre. Cierra programas que usen la GPU, baja la reserva de VRAM o elige un modelo más pequeño.",
-            "The part of the model that must always be in the GPU is already bigger than the free memory. Close programs that use the GPU, lower the VRAM reserve or choose a smaller model."
+            "The part of the model that must always be on the GPU is already bigger than the free memory. Close programs that use the GPU, lower the VRAM reserve or choose a smaller model."
         ),
-        "mem_no_ram" => s!("El modelo no cabe en la RAM: faltan {} GB", "The model does not fit in the RAM: {} GB short"),
+        "mem_no_ram" => s!("El modelo no cabe en la RAM: faltan {} GB", "The model does not fit in RAM: {} GB short"),
         "mem_no_ram_help" => s!(
             "Este modelo no puede leer del SSD lo que no cabe en la memoria, y Basalt no arrancaría. Cierra programas, baja el contexto o elige otro modelo.",
             "This model cannot read from the SSD what does not fit in memory, and Basalt would not start. Close programs, lower the context or choose another model."
         ),
-        "mem_ram_short" => s!("La RAM va muy justa", "The RAM is very tight"),
+        "mem_ram_short" => s!("La RAM va muy justa", "RAM is very tight"),
         "mem_ram_short_help" => s!(
             "Arranca, pero si otro programa necesita memoria, Basalt cortará las respuestas. Cierra programas, baja el contexto o elige otro modelo.",
-            "It starts, but if another program needs memory, Basalt will stop its answers. Close programs, lower the context or choose another model."
+            "It starts, but if another program needs memory, Basalt will cut its replies short. Close programs, lower the context or choose another model."
         ),
-        "mem_kv_needless" => s!("La conversación cabe entera en la VRAM", "The whole conversation fits in the VRAM"),
+        "mem_kv_needless" => s!("La conversación cabe entera en la VRAM", "The whole conversation fits in VRAM"),
         "mem_kv_needless_help" => s!(
             "Ahora parte de ella va a la RAM y eso la hace más lenta: en las pruebas, entre un 20 y un 35 %. Pon «KV en VRAM» en «todo» (doble clic en la barra) o pulsa Auto.",
             "Part of it now goes to RAM, which is slower: 20 to 35 % in our measurements. Set \"KV in VRAM\" to \"all\" (double-click the bar) or press Auto."
         ),
-        "mem_kv_unknown" => s!("Falta saber cuánto ocupa la conversación", "Size of the conversation not known yet"),
+        "mem_kv_unknown" => s!("Falta saber cuánto ocupa la conversación", "The size of the conversation is not known yet"),
         "mem_kv_unknown_help" => s!(
             "Basalt no documenta cuánto ocupa la conversación en este modelo. La app lo sabrá tras el primer inicio y ajustará las barras.",
-            "Basalt does not document how much the conversation takes on this model. The app will know after the first start and will adjust the bars."
+            "Basalt does not document how much memory the conversation takes with this model. The app will know after the first start and adjust the bars."
         ),
         // models to download
         "models_open" => s!("Descargar modelos…", "Download models…"),
@@ -497,48 +541,48 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             Es una estimación con la memoria libre de ahora y tus ajustes. Cada fichero se comprueba al terminar, y puedes pausar y seguir otro día.",
             "Basalt models published on Hugging Face. Click a name to see its page, with the description and the license.\n\
             \n\
-            • Fits: the model goes to the GPU and the RAM. The table some have is looked up on the SSD: it takes no memory.\n\
+            • Fits: the model goes on the GPU and in RAM. The table some have is looked up on the SSD: it takes no memory.\n\
             • Tight: it works, but part of it is read from the SSD, which is slower, or it needs a shorter context.\n\
             • Too big: there is not enough VRAM or RAM for what cannot be read from the SSD, or more than half would be read from it.\n\
-            • MoE: only part of the model works on each token, the active parameters (in billions, B): the fewer, the faster. What does not fit in the GPU can go to the RAM.\n\
-            • Dense: all of the model works, and it has to fit in the GPU.\n\
+            • MoE: only part of the model works on each token, the active parameters (in billions, B): the fewer, the faster. What does not fit on the GPU can go in RAM.\n\
+            • Dense: the whole model works, and it has to fit on the GPU.\n\
             • Community: not published by Basalt's author, but its documentation links to it.\n\
             \n\
-            It is an estimate with the memory free now and your settings. Every file is verified at the end, and you can pause and go on another day."
+            It is an estimate based on the memory free right now and your settings. Every file is verified at the end, and you can pause and continue another day."
         ),
         "models_community" => s!("comunidad", "community"),
         "models_loading" => s!("Buscando modelos en Hugging Face…", "Looking for models on Hugging Face…"),
         "models_error" => s!("No se pudo leer la lista de modelos", "Could not read the list of models"),
-        "models_none" => s!("Ningún modelo cabe en este equipo.", "No model fits in this computer."),
+        "models_none" => s!("Ningún modelo cabe en este equipo.", "No model fits on this computer."),
         "models_retry" => s!("Reintentar", "Try again"),
-        "models_unknown_pc" => s!("No se ha podido leer la memoria del equipo", "The memory of the computer could not be read"),
+        "models_unknown_pc" => s!("No se ha podido leer la memoria del equipo", "Could not read the computer's memory"),
         "models_free" => s!("libres", "free"),
         "models_fits" => s!("Encaja", "Fits"),
         "models_tight" => s!("Justo", "Tight"),
         "models_no" => s!("No cabe", "Too big"),
-        "models_why_gpu" => s!("Entero en la GPU", "All of it in the GPU"),
-        "models_why_gpu_rest" => s!("En la GPU", "In the GPU"),
-        "models_why_table" => s!("; aparte, una tabla de {} en el SSD", "; besides, a {} table on the SSD"),
-        "models_why_ram" => s!("Entre la GPU y la RAM", "Between the GPU and the RAM"),
-        "models_why_tight" => s!("Entre la GPU y la RAM, muy justo", "Between the GPU and the RAM, barely"),
+        "models_why_gpu" => s!("Entero en la GPU", "All of it on the GPU"),
+        "models_why_gpu_rest" => s!("En la GPU", "On the GPU"),
+        "models_why_table" => s!("; aparte, una tabla de {} en el SSD", "; plus a {} table on the SSD"),
+        "models_why_ram" => s!("Entre la GPU y la RAM", "Split between the GPU and RAM"),
+        "models_why_tight" => s!("Entre la GPU y la RAM, muy justo", "Split between the GPU and RAM, barely"),
         "models_why_ssd" => s!("Unos {} GB se leerían del SSD", "About {} GB would be read from the SSD"),
         "models_why_context" => s!("Con un contexto de hasta {}K", "With a context of up to {}K"),
-        "models_why_no_ram" => s!("Faltan {} GB de RAM", "{} GB of RAM short"),
-        "models_why_vram" => s!("Faltan {} GB de VRAM", "{} GB of VRAM short"),
-        "models_page" => s!("Ver su página en Hugging Face", "See its page on Hugging Face"),
+        "models_why_no_ram" => s!("Faltan {} GB de RAM", "{} GB more RAM needed"),
+        "models_why_vram" => s!("Faltan {} GB de VRAM", "{} GB more VRAM needed"),
+        "models_page" => s!("Ver su página en Hugging Face", "View on Hugging Face"),
         "models_folder" => s!("Carpeta…", "Folder…"),
-        "models_show_all" => s!("Ver también los que no caben", "Also show the ones that are too big"),
+        "models_show_all" => s!("Ver también los que no caben", "Also show the ones that do not fit"),
         "models_download" => s!("Descargar", "Download"),
         "models_resume" => s!("Reanudar", "Resume"),
         "models_pause" => s!("Pausar", "Pause"),
         "models_delete" => s!("Borrar", "Delete"),
-        "models_delete_hint" => s!("Borrar del disco", "Delete from the disk"),
-        "models_delete_stop" => s!("Basalt lo está usando: páralo antes de borrarlo", "Basalt is using it: stop it before deleting it"),
+        "models_delete_hint" => s!("Borrar del disco", "Delete from disk"),
+        "models_delete_stop" => s!("Basalt lo está usando: detenlo antes de borrarlo", "Basalt is using it: stop it before deleting it"),
         "models_delete_ask_selected" => s!("¿Borrar el modelo elegido? Se liberan {}.", "Delete the selected model? It frees {}."),
         "models_delete_next" => s!("Quedará elegido {}.", "{} will be selected."),
-        "models_delete_last" => s!("No quedará ninguno.", "There will be none left."),
-        "models_none_selected" => s!("No hay ningún modelo elegido: usa uno de la lista o descárgalo para poder iniciar Basalt.", "No model is selected: use one from the list or download it to be able to start Basalt."),
-        "models_delete_ask" => s!("¿Borrar del disco? Se liberan {}", "Delete from the disk? It frees {}"),
+        "models_delete_last" => s!("No quedará ninguno.", "None will be left."),
+        "models_none_selected" => s!("No hay ningún modelo elegido: usa uno de la lista o descárgalo para poder iniciar Basalt.", "No model is selected: use one from the list, or download one, to start Basalt."),
+        "models_delete_ask" => s!("¿Borrar del disco? Se liberan {}", "Delete from disk? It frees {}"),
         "models_delete_failed" => s!("No se pudo borrar", "Could not delete"),
         "models_keep" => s!("Conservar", "Keep"),
         "models_use" => s!("Usar", "Use"),
@@ -546,24 +590,24 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Pasa a ser el modelo de Basalt. Los ajustes que no valgan para él vuelven a su valor por defecto; los del modelo actual se guardan para cuando vuelvas a usarlo.",
             "It becomes Basalt's model. Settings that do not suit it go back to their default; those of the current model are kept for when you use it again."
         ),
-        "models_use_wait" => s!("Espera a que Basalt termine de arrancar, de parar o el test", "Wait for Basalt to finish starting, stopping or testing"),
+        "models_use_wait" => s!("Espera a que Basalt termine de arrancar, de detenerse o el test", "Wait for Basalt to finish starting, stopping or testing"),
         "models_switch" => s!("Cambiar", "Change"),
-        "models_switch_ask" => s!("Basalt se reiniciará con él y se perderá la conversación en curso.", "Basalt will restart with it, and the current conversation will be lost."),
+        "models_switch_ask" => s!("Basalt se reiniciará con él. Si está respondiendo, la respuesta se cortará.", "Basalt will restart with it. If it is answering, the reply will be cut short."),
         "switch_title" => s!("¿Cambiar de modelo?", "Change the model?"),
-        "switch_text" => s!("Basalt se reiniciará con {} y se perderá la conversación en curso.", "Basalt will restart with {}, and the current conversation will be lost."),
+        "switch_text" => s!("Basalt se reiniciará con {}. Si está respondiendo, la respuesta se cortará.", "Basalt will restart with {}. If it is answering, the reply will be cut short."),
         "models_in_use" => s!("En uso", "In use"),
         "models_selected" => s!("Elegido", "Selected"),
         "models_moe" => s!("MoE", "MoE"),
         "models_dense" => s!("Denso", "Dense"),
         "models_active" => s!("{a} activos de {b}", "{a} active of {b}"),
         "models_total" => s!("{b} parámetros", "{b} parameters"),
-        "models_one" => s!("Se descarga uno cada vez", "One download at a time"),
-        "models_checking" => s!("Comprobando lo descargado…", "Checking what was downloaded…"),
+        "models_one" => s!("Se descarga uno a la vez", "One download at a time"),
+        "models_checking" => s!("Comprobando lo descargado…", "Verifying the download…"),
         "connecting" => s!("Conectando…", "Connecting…"),
         "models_of" => s!("{a} de {b}", "{a} of {b}"),
         "models_paused" => s!("en pausa", "paused"),
-        "models_different" => s!("En la carpeta hay otra versión de este fichero; se sustituirá", "The folder has another version of this file; it will be replaced"),
-        "models_no_space" => s!("Faltan {} libres en el disco", "{} more are needed on the disk"),
+        "models_different" => s!("En la carpeta hay otra versión de este fichero; se sustituirá", "The folder has a different version of this file; it will be replaced"),
+        "models_no_space" => s!("Faltan {} libres en el disco", "{} more free disk space needed"),
         "models_failed" => s!("No se pudo descargar", "Could not download"),
         // versions of Basalt
         "ver_open" => s!("Versiones…", "Versions…"),
@@ -580,45 +624,45 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             Python y CUDA se guardan una sola vez para todas, en la carpeta «env», sin instalar nada en Windows.",
             "Magma is downloaded and, when you click \"Update\", it restarts with the new version; Basalt keeps running if it is running.\n\
             \n\
-            Versions of Basalt are installed one beside the other, and you can go back to an earlier one at any time: your settings do not change.\n\
+            Versions of Basalt are installed side by side, and you can go back to an earlier one at any time: your settings do not change.\n\
             \n\
-            • Install: downloads that version and, if they are missing, the Python and the CUDA libraries it needs. It is tried before it counts as installed. You can do it while Basalt runs.\n\
-            • Use: it becomes the version of Basalt. If it is running, it restarts with it.\n\
+            • Install: downloads that version and, if they are missing, the Python and the CUDA libraries it needs. It is checked to start before it counts as installed. You can do it while Basalt runs.\n\
+            • Use: it becomes your Basalt version. If Basalt is running, it restarts with it.\n\
             • Delete: only the folder of that version; never the one in use, nor one with your models inside.\n\
             \n\
-            Python and CUDA are kept only once for all of them, in the \"env\" folder, without installing anything in Windows."
+            Python and CUDA are stored only once for all of them, in the \"env\" folder, without installing anything in Windows."
         ),
         "ver_installing" => s!("Instalando Basalt", "Installing Basalt"),
         "ver_installing_short" => s!("Instalando", "Installing"),
         "ver_new" => s!("nueva", "new"),
         "ver_date" => s!("Publicada el", "Published on"),
-        "ver_page" => s!("Ver su página en GitHub", "See its page on GitHub"),
+        "ver_page" => s!("Ver su página en GitHub", "View on GitHub"),
         "ver_install" => s!("Instalar", "Install"),
         "ver_current" => s!("Elegida", "Selected"),
-        "ver_use_hint" => s!("Pasa a ser la versión de Basalt, con los mismos ajustes", "It becomes the version of Basalt, with the same settings"),
-        "ver_switch_ask" => s!("Basalt se reiniciará con ella y se perderá la conversación en curso.", "Basalt will restart with it, and the current conversation will be lost."),
-        "ver_delete_ask_venv" => s!("¿Borrar del disco, con el Python que tiene dentro? Se liberan {}", "Delete from the disk, with the Python inside it? It frees {}"),
-        "ver_lost" => s!("No admite ajustes que usas", "It does not take settings you use"),
-        "ver_not_ready" => s!("Está en la carpeta, pero le falta el Python o CUDA que necesita", "It is in the folder, without the Python or CUDA it needs"),
-        "ver_needs" => s!("Se descargan como mucho:", "Downloads at most:"),
+        "ver_use_hint" => s!("Pasa a ser la versión de Basalt, con los mismos ajustes", "It becomes your Basalt version, with the same settings"),
+        "ver_switch_ask" => s!("Basalt se reiniciará con ella. Si está respondiendo, la respuesta se cortará.", "Basalt will restart with it. If it is answering, the reply will be cut short."),
+        "ver_delete_ask_venv" => s!("¿Borrar del disco, con el Python que tiene dentro? Se liberan {}", "Delete from disk, along with the Python inside it? It frees {}"),
+        "ver_lost" => s!("No admite ajustes que usas", "It does not support some settings you use"),
+        "ver_not_ready" => s!("Está en la carpeta, pero le falta el Python o CUDA que necesita", "It is in the folder, but the Python or CUDA it needs is missing"),
+        "ver_needs" => s!("Se descargan como mucho:", "Download, at most:"),
         "ver_unpack" => s!("Descomprimiendo…", "Unpacking…"),
         "ver_msvc" => s!("Descargando el runtime de Visual C++…", "Downloading the Visual C++ runtime…"),
         "ver_python" => s!("Preparando su Python…", "Preparing its Python…"),
         "ver_check" => s!("Comprobando que arranca…", "Checking that it starts…"),
         "ver_failed" => s!("No se pudo instalar", "Could not install"),
         "ver_no_start" => s!("Descargada, pero no arranca en este equipo", "Downloaded, but it does not start on this computer"),
-        "ver_belongings" => s!("No se borra: tiene dentro algo tuyo", "Not deleted: something of yours is inside"),
-        "ver_show_all" => s!("Ver también las antiguas", "Also show the old ones"),
-        "ver_notes" => s!("Novedades de {}", "What is new in {}"),
+        "ver_belongings" => s!("No se borra: tiene dentro algo tuyo", "Not deleted: it has files of yours inside"),
+        "ver_show_all" => s!("Ver también las antiguas", "Also show older ones"),
+        "ver_notes" => s!("Novedades de {}", "What's new in {}"),
         "ver_upgrading" => s!("Cambios al actualizar", "Changes when updating"),
         "ver_issues" => s!("Problemas conocidos", "Known issues"),
         "ver_highlights" => s!("Lo más destacado", "Highlights"),
         "ver_good_to_know" => s!("Conviene saber", "Good to know"),
-        "ver_all_notes" => s!("Ver todos los cambios en GitHub", "See all the changes on GitHub"),
+        "ver_all_notes" => s!("Ver todos los cambios en GitHub", "See all changes on GitHub"),
         // first installation
         "setup_title" => s!("Instalar Basalt", "Install Basalt"),
-        "setup_go_on" => s!("Seguir con la instalación", "Go on with the installation"),
-        "setup_see" => s!("Pulsa para ver cómo va", "Click to see how it is going"),
+        "setup_go_on" => s!("Seguir con la instalación", "Continue the installation"),
+        "setup_see" => s!("Pulsa para ver cómo va", "Click to see the progress"),
         "setup_open" => s!("Asistente…", "Setup…"),
         "setup_open_hint" => s!("Instala Basalt y un modelo paso a paso", "Installs Basalt and a model step by step"),
         "setup_help" => s!(
@@ -630,57 +674,57 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             • Ajustes: los que pondría el botón Auto para ese modelo.\n\
             \n\
             Puedes pausarla o cerrar cuando quieras: al volver sigue donde se quedó. Cancelar borra lo que haya descargado.",
-            "Gets Basalt running from scratch, without an administrator and without installing anything in Windows: everything goes to the folder you choose.\n\
+            "Gets Basalt running from scratch, without administrator rights and without installing anything in Windows: everything goes to the folder you choose.\n\
             \n\
             • Basalt: the latest version, from its GitHub page.\n\
-            • Python and CUDA: the ones Basalt needs, only for it. The CUDA libraries are downloaded from NVIDIA on PyPI, with their license.\n\
-            • Model: from Hugging Face. The one that suits this computer best is proposed; you can download more later.\n\
+            • Python and CUDA: the ones Basalt needs, used only by it. The CUDA libraries are downloaded from NVIDIA on PyPI, with their license.\n\
+            • Model: from Hugging Face. The one that best suits this computer is suggested; you can download more later.\n\
             • Settings: the ones the Auto button would choose for that model.\n\
             \n\
-            You can pause or close it at any time: when you come back it goes on where it was. Cancelling deletes what it downloaded."
+            You can pause or close it at any time: when you come back, it continues where it left off. Canceling deletes what it has downloaded."
         ),
-        "setup_1" => s!("Paso 1 de 3: qué tiene este equipo y dónde se instala", "Step 1 of 3: what this computer has and where it is installed"),
+        "setup_1" => s!("Paso 1 de 3: qué tiene este equipo y dónde se instala", "Step 1 of 3: what this computer has and where to install"),
         "setup_2" => s!("Paso 2 de 3: con qué modelo empezar", "Step 2 of 3: which model to start with"),
-        "setup_going" => s!("Paso 3 de 3: puedes cerrar esta ventana, sigue en segundo plano", "Step 3 of 3: you can close this window, it goes on in the background"),
-        "setup_stopped" => s!("Está a medias: sigue donde se quedó", "It is half done: it goes on where it was"),
-        "setup_failed" => s!("No ha podido terminar. Lo que ya está hecho no se repite.", "It could not finish. What is already done is not repeated."),
-        "setup_done" => s!("Listo: Basalt está en marcha. El test mide qué ajustes van más rápido aquí; tarda unos minutos.", "Done: Basalt is running. The test measures which settings are faster here; it takes some minutes."),
+        "setup_going" => s!("Paso 3 de 3: puedes cerrar esta ventana, sigue en segundo plano", "Step 3 of 3: you can close this window, it continues in the background"),
+        "setup_stopped" => s!("Está a medias: sigue donde se quedó", "Half done: it continues where it left off"),
+        "setup_failed" => s!("No ha podido terminar. Lo que ya está hecho no se repite.", "It could not finish. What is already done will not be repeated."),
+        "setup_done" => s!("Listo: Basalt está en marcha. El test mide qué ajustes van más rápido aquí; tarda unos minutos.", "Done: Basalt is running. The test measures which settings are fastest here; it takes a few minutes."),
         "setup_computer" => s!("Este equipo", "This computer"),
-        "setup_gpu" => s!("Tarjeta", "Card"),
+        "setup_gpu" => s!("Tarjeta", "Graphics card"),
         "setup_driver" => s!("Driver", "Driver"),
         "setup_system" => s!("Sistema", "System"),
         "setup_cpu" => s!("Procesador", "Processor"),
         "setup_ram" => s!("RAM", "RAM"),
         "setup_no_gpu" => s!("No se encuentra ninguna tarjeta NVIDIA. Si tienes una, instala su driver y vuelve a abrir esta ventana.", "No NVIDIA card was found. If you have one, install its driver and open this window again."),
-        "setup_old_gpu" => s!("Basalt solo funciona con tarjetas Blackwell: la serie RTX 50 y las profesionales de su generación.", "Basalt only works with Blackwell cards: the RTX 50 series and the professional ones of its generation."),
+        "setup_old_gpu" => s!("Basalt solo funciona con tarjetas Blackwell: la serie RTX 50 y las profesionales de su generación.", "Basalt only works with Blackwell cards: the RTX 50 series and the professional cards of that generation."),
         "setup_ada_gpu" => s!(
             "Basalt solo funciona con tarjetas Blackwell (serie RTX 50). Para la tuya, una Ada (serie RTX 40), hay una versión no oficial, Basalt-Ada, que Magma todavía no instala.",
-            "Basalt only works with Blackwell cards (RTX 50 series). For yours, an Ada one (RTX 40 series), there is an unofficial version, Basalt-Ada, that Magma does not install yet."
+            "Basalt only works with Blackwell cards (RTX 50 series). For yours, an Ada card (RTX 40 series), there is an unofficial version, Basalt-Ada, which Magma cannot install yet."
         ),
-        "setup_see_ada" => s!("Ver la página de Basalt-Ada", "See the page of Basalt-Ada"),
-        "setup_old_driver" => s!("Basalt necesita el driver 580 o uno posterior.", "Basalt needs driver 580 or a later one."),
+        "setup_see_ada" => s!("Ver la página de Basalt-Ada", "View the Basalt-Ada page"),
+        "setup_old_driver" => s!("Basalt necesita el driver 580 o uno posterior.", "Basalt needs driver 580 or later."),
         "setup_old_windows" => s!("Basalt necesita Windows 10 1903 o posterior.", "Basalt needs Windows 10 1903 or later."),
         "setup_no_avx2" => s!("Basalt necesita un procesador con AVX2.", "Basalt needs a processor with AVX2."),
-        "setup_get_driver" => s!("Descargar el driver de la página de NVIDIA", "Download the driver from NVIDIA's page"),
+        "setup_get_driver" => s!("Descargar el driver de la página de NVIDIA", "Download the driver from NVIDIA's website"),
         "setup_folder" => s!("Carpeta", "Folder"),
         "setup_folder_hint" => s!("Ahí quedará todo: Basalt, su Python, CUDA, los modelos y los logs.", "Everything goes there: Basalt, its Python, CUDA, the models and the logs."),
-        "setup_folder_bad" => s!("No se puede escribir en esa carpeta", "That folder cannot be written to"),
+        "setup_folder_bad" => s!("No se puede escribir en esa carpeta", "Cannot write to that folder"),
         "setup_here" => s!("Ya tiene Basalt {}: se usará.", "It already has Basalt {}: it will be used."),
         "setup_have" => s!("Ya lo tengo…", "I already have it…"),
         "setup_next" => s!("Siguiente", "Next"),
         "setup_back" => s!("Atrás", "Back"),
-        "setup_resume" => s!("Seguir", "Go on"),
+        "setup_resume" => s!("Seguir", "Continue"),
         "setup_undo" => s!("Cancelar…", "Cancel…"),
         "setup_undo_yes" => s!("Cancelar y borrar", "Cancel and delete"),
         "setup_undo_all" => s!(
             "¿Cancelar la instalación? Se borra lo que ha descargado ({}): Basalt, Python, CUDA y el modelo. Lo demás de la carpeta se queda.",
-            "Cancel the installation? What it downloaded ({}) is deleted: Basalt, Python, CUDA and the model. Everything else in the folder stays."
+            "Cancel the installation? What it has downloaded ({}) will be deleted: Basalt, Python, CUDA and the model. Everything else in the folder stays."
         ),
         "setup_undo_model" => s!(
             "¿Cancelar la instalación? Se borra lo que ha descargado del modelo ({}). El Basalt que ya tenías se queda.",
-            "Cancel the installation? What it downloaded of the model ({}) is deleted. The Basalt you already had stays."
+            "Cancel the installation? What it has downloaded of the model ({}) will be deleted. The Basalt you already had stays."
         ),
-        "setup_undoing" => s!("Cancelando y borrando lo descargado…", "Cancelling and deleting what was downloaded…"),
+        "setup_undoing" => s!("Cancelando y borrando lo descargado…", "Canceling and deleting the downloads…"),
         "setup_best" => s!("recomendado", "recommended"),
         "setup_have_it" => s!("ya descargado", "already downloaded"),
         "setup_half" => s!("a medias", "half downloaded"),
@@ -688,15 +732,15 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "setup_licence" => s!("Página y licencia de {}", "Page and license of {}"),
         "setup_basalt_all" => s!("Basalt, Python y CUDA", "Basalt, Python and CUDA"),
         "setup_the_model" => s!("Modelo", "Model"),
-        "setup_disk" => s!("Libre en el disco", "Free on the disk"),
+        "setup_disk" => s!("Libre en el disco", "Free disk space"),
         "setup_commit" => s!(
             "Con este modelo, a Windows podrían faltarle unos {} GB de memoria virtual y Basalt podría cerrarse. Si pasa, aumenta el archivo de paginación (Sistema → Configuración avanzada → Rendimiento).",
             "With this model, Windows could be about {} GB of virtual memory short and Basalt could close. If it happens, make the page file larger (System → Advanced settings → Performance)."
         ),
         "setup_go" => s!("Descargar e instalar", "Download and install"),
         "setup_go_local" => s!("Preparar e iniciar", "Prepare and start"),
-        "setup_no_network" => s!("No se pudo consultar por Internet", "The Internet could not be reached"),
-        "setup_stop_first" => s!("Para Basalt antes de seguir.", "Stop Basalt before going on."),
+        "setup_no_network" => s!("No se pudo consultar por Internet", "Could not connect to the Internet"),
+        "setup_stop_first" => s!("Detén Basalt antes de seguir.", "Stop Basalt before continuing."),
         "setup_python" => s!("Python y CUDA", "Python and CUDA"),
         "setup_settings" => s!("Ajustes", "Settings"),
         "setup_kv" => s!("KV", "KV"),
@@ -706,25 +750,22 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         // updates of the app
         "upd_open" => s!("Actualizar…", "Update…"),
         "upd_check" => s!("Buscar actualizaciones", "Check for updates"),
-        "upd_at_start" => s!("Buscar actualizaciones de Magma y Basalt", "Check for updates of Magma and Basalt"),
+        "upd_at_start" => s!("Buscar actualizaciones de Magma y Basalt", "Check for Magma and Basalt updates"),
         "upd_to_date" => s!("Al día", "Up to date"),
         "upd_new" => s!("Nueva:", "New:"),
         "upd_latest" => s!("Tienes la última versión.", "You have the latest version."),
-        "upd_check_failed" => s!("No se pudo comprobar", "Could not check"),
+        "upd_check_failed" => s!("No se pudo comprobar", "Could not check for updates"),
         "upd_available" => s!("Disponible:", "Available:"),
-        "upd_click_see" => s!("Pulsa para ver qué hay de nuevo e instalarlo", "Click to see what is new and install it"),
+        "upd_click_see" => s!("Pulsa para ver qué hay de nuevo e instalarlo", "Click to see what's new and install it"),
         "upd_downloading" => s!("Descargando", "Downloading"),
         "upd_failed" => s!("No se pudo actualizar", "Could not update"),
         "upd_ready" => s!("Descargada la versión", "Downloaded version"),
-        "upd_ready_hint" => s!("al actualizar, se reinicia; Basalt no se para", "it restarts to update; Basalt does not stop"),
+        "upd_ready_hint" => s!("al actualizar, se reinicia; Basalt no se detiene", "updating restarts Magma; Basalt keeps running"),
         "upd_restart_short" => s!("Actualizar", "Update"),
         "upd_you_have" => s!("Tienes la {}", "You have {}"),
-        "upd_restart_hint" => s!(
-            "Pulsa para reiniciar la app con ella; si Basalt está en marcha, sigue en marcha",
-            "Click to restart the app with it; Basalt keeps running if it is running"
-        ),
+        "upd_restart_hint" => s!("Pulsa para reiniciar la app con ella; si Basalt está en marcha, sigue en marcha", "Click to restart the app with it; if Basalt is running, it keeps running"),
         "upd_wait" => s!(
-            "Se puede instalar cuando Basalt termine de arrancar, de parar o el test",
+            "Se puede instalar cuando Basalt termine de arrancar, de detenerse o el test",
             "It can be installed once Basalt finishes starting, stopping or testing"
         ),
         "upd_download" => s!("Descargar", "Download"),

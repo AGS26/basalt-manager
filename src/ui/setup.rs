@@ -446,7 +446,7 @@ impl BasaltApp {
         // the order would change while they arrive
         let waiting = state.loading || needs.is_none() || !snap.memory_ready;
         if let Some(e) = error {
-            text(ui, format!("{}: {e}", t(lang, "setup_no_network")), 13.0, ERROR);
+            text(ui, format!("{}: {}", t(lang, "setup_no_network"), crate::i18n::reason(lang, e)), 13.0, ERROR);
             ui.add_space(6.0);
             if small_button(ui, t(lang, "models_retry"), true).clicked() {
                 action = Some(Action::Refresh);
@@ -891,7 +891,7 @@ impl BasaltApp {
             (Some(i), _) => Target::Folder(i.version, i.dir.clone()),
             (_, Some(r)) => Target::Release(r.clone()),
             _ if state.checking => return Ok(()),
-            _ if run.asked => return Err(Status::Failed(format!("{}: {}", t(lang, "setup_no_network"), state.error.unwrap_or_default()))),
+            _ if run.asked => return Err(Status::Failed(format!("{}: {}", t(lang, "setup_no_network"), crate::i18n::reason(lang, &state.error.unwrap_or_default())))),
             _ => {
                 run.asked = true;
                 self.versions.check(false);
@@ -935,7 +935,7 @@ impl BasaltApp {
             if dir.join(&run.file).is_file() {
                 run.next(Step::Settings); // without the list there is nothing to compare it with
             } else if run.asked {
-                return Err(Status::Failed(format!("{}: {}", t(lang, "models_error"), state.error.unwrap_or_default())));
+                return Err(Status::Failed(format!("{}: {}", t(lang, "models_error"), crate::i18n::reason(lang, &state.error.unwrap_or_default()))));
             } else {
                 run.asked = true;
                 self.catalog.refresh();
@@ -953,7 +953,7 @@ impl BasaltApp {
         }
         Err(match state.failed.filter(|f| f.0 == run.file).map(|f| f.1) {
             Some(catalog::Failure::NoSpace(n)) => Status::Failed(t(lang, "models_no_space").replace("{}", &size_label(lang, n))),
-            Some(catalog::Failure::Other(e) | catalog::Failure::Delete(e)) => Status::Failed(format!("{}: {e}", t(lang, "models_failed"))),
+            Some(catalog::Failure::Other(e) | catalog::Failure::Delete(e)) => Status::Failed(format!("{}: {}", t(lang, "models_failed"), crate::i18n::reason(lang, &e))),
             None => Status::Stopped,
         })
     }

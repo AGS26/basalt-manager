@@ -97,6 +97,14 @@ const LATER_ALL_CHECKPOINTS: f64 = 1.9;
 const RAM_TO_LOAD: f64 = 1.8;
 /// RAM left for other programs to grow without Basalt stopping.
 const RAM_SPARE: f64 = 1.5;
+/// Basalt leaves the RAM reserve and `RAM_MARGIN` with Qwen4, and then takes this much until the model is ready and with the
+/// first requests. With the reserve by default there is enough; with a smaller one it may end below what it asks for and
+/// close ("RAM ran out loading": measured with 512 MiB and 19.5 GB free; with 22 all the experts fit and nothing is missing).
+const QWEN4_LATER: f64 = 2.25;
+/// RAM that Basalt wants free at the end of the load, whatever the reserve is.
+const RAM_LOADED: f64 = 1.0;
+/// RAM left beside it, for the error of the estimate and what other programs take while it loads.
+const QWEN4_SPARE: f64 = 0.75;
 /// Checkpoints when the RAM is short, instead of the 4096 by default.
 pub const CHECKPOINTS_MIB: u32 = 512;
 
@@ -256,7 +264,7 @@ pub struct Usage {
     /// GiB missing to load the model at all.
     pub missing: Option<f64>,
     /// GiB of experts in RAM from which Basalt would be left without the RAM it needs later: `with_ram_cap` asks for it.
-    pub ram_cap: Option<u32>,
+    pub ram_cap: Option<f64>,
     /// The same for the checkpoints: fewer than by default.
     pub few_checkpoints: bool,
     /// It starts, but with so little RAM left that another program can make Basalt stop the requests.
@@ -392,11 +400,15 @@ pub fn estimate(p: &Pack, args: &[String], m: &Machine, learned: Option<&Learned
             u.missing_ram = Some(outside + RAM_TO_LOAD - found).filter(|n| *n > 0.0);
             u.ram_short = short;
         } else if short && arg_value(args, "--resident-budget-gib").is_none() {
-            u.ram_cap = Some(after(LATER_SSD).floor().max(1.0) as u32);
+            u.ram_cap = Some(after(LATER_SSD).floor().max(1.0));
         }
         // (a limit of the user's can already leave room for all of them)
         let in_ram = number(args, "--resident-budget-gib").filter(|_| o.ssd).map_or(outside, |b| outside.min(b));
         u.few_checkpoints = in_ram > after(LATER_ALL_CHECKPOINTS);
+    }
+    if p.name.to_lowercase().starts_with("qwen4") && ram_reserve * 1024.0 < RAM_RESERVE_MIB && arg_value(args, "--resident-budget-gib").is_none() {
+        let most = found - QWEN4_LATER - ram_reserve.max(RAM_LOADED) - QWEN4_SPARE;
+        u.ram_cap = Some((most * 10.0).floor() / 10.0).filter(|_| outside > most).map(|n| n.max(1.0));
     }
     let margin = ram_reserve + if own.is_some() { 0.1 } else { RAM_MARGIN };
     let short = outside - (found - margin);
@@ -409,7 +421,7 @@ pub fn estimate(p: &Pack, args: &[String], m: &Machine, learned: Option<&Learned
     };
     let before_top_up = ssd;
     ssd = (ssd - if own.is_some() { 0.0 } else { RAM_TOP_UP }).max(0.0);
-    if let Some(budget) = number(args, "--resident-budget-gib").filter(|_| own.is_none_or(|o| o.ssd)).or(u.ram_cap.map(f64::from)) {
+    if let Some(budget) = number(args, "--resident-budget-gib").filter(|_| own.is_none_or(|o| o.ssd)).or(u.ram_cap) {
         ssd = ssd.max(outside - budget);
     }
     let ssd = ssd.clamp(0.0, outside.max(0.0));
@@ -704,6 +716,31 @@ pub mod tests {
         let u = estimate(&small, &split_args("--max-context 262144 --kv fp8"), &card, None);
         near(u.context_fits.unwrap() as f64 / 192_500.0, 1.0, 0.05);
         assert_eq!((u.ram_cap, u.missing), (None, None));
+    }
+
+    /// Real starts with a reserve of 512 MiB: without a limit it ended with "RAM ran out loading" with 19.5 GB free; with one of
+    /// 11.5 or 12 it started, with 2.0 and 1.6 GB left.
+    #[test]
+    fn qwen4_with_a_small_reserve() {
+        let line = |ram: f64, extra: &str| {
+            let args = split_args(&format!("--max-context 131072 --kv int8 --drafter mtp --vision dynamic {extra}"));
+            let n = args.len();
+            with_ram_cap(args, &qwen4(), &machine(ram))[n..].join(" ")
+        };
+        for ram in [19.45, 19.49, 19.77] {
+            let added = line(ram, "--ram-reserve-mib 512");
+            let cap: f64 = added.strip_prefix("--resident-budget-gib ").unwrap().parse().unwrap();
+            assert!((11.0..12.0).contains(&cap), "{ram}: {cap}");
+        }
+        assert_eq!(line(22.0, "--ram-reserve-mib 512"), "", "everything fits");
+        assert_eq!(line(6.0, "--ram-reserve-mib 512"), "--resident-budget-gib 1");
+        // Basalt leaves enough with its own reserve, and what the user set stays
+        assert_eq!(line(19.5, "--ram-reserve-mib 2048"), "");
+        assert_eq!(line(19.5, "--ram-reserve-mib 512 --resident-budget-gib 13"), "");
+        // the bars count with it
+        let u = estimate(&qwen4(), &split_args("--max-context 131072 --kv int8 --drafter mtp --vision dynamic --ram-reserve-mib 512"), &machine(19.75), None);
+        near(u.ram.experts, 11.5, 0.6);
+        near(u.experts_ssd, 1.8, 0.6);
     }
 
     /// Inkling starts with every expert in RAM or does not start: on this card, 127K (nvfp4) and 98K (int8) fit.

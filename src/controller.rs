@@ -42,6 +42,11 @@ impl Phase {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub phase: Phase,
+    /// A start was asked for and has not begun yet: Basalt is not up, but it is not just stopped either.
+    pub asked: bool,
+    pub asked_at: Option<Instant>,
+    /// That start comes after a stop: another model, context or version. Until it has loaded.
+    pub restarting: bool,
     pub health: Health,
     pub status: Option<Value>,
     pub log_line: Option<String>,
@@ -78,6 +83,46 @@ pub struct Snapshot {
     pub learned_count: u32,
 }
 
+/// A click on the button that starts Basalt is often two. The second one lands on what that button has become: the one that
+/// stops it.
+const SECOND_CLICK: Duration = Duration::from_secs(2);
+
+impl Snapshot {
+    /// The start was asked for a moment ago: a click now is not for stopping it.
+    pub fn just_asked(&self) -> bool {
+        self.asked_at.is_some_and(|t| t.elapsed() < SECOND_CLICK)
+    }
+
+    /// The phase to show: between the stop and the start of a restart it is already starting.
+    fn seen(&self) -> Phase {
+        match self.phase {
+            Phase::Stopped | Phase::Error if self.asked => Phase::Starting,
+            p => p,
+        }
+    }
+
+    /// What it is doing, in a word: "Loading 45 %".
+    pub fn word(&self, lang: Lang) -> String {
+        let percent = |key: &str, p: f64| format!("{} {p:.0} %", t(lang, key));
+        match self.phase {
+            Phase::Starting | Phase::Stopping if self.restarting => match self.health.percent.filter(|_| self.phase == Phase::Starting) {
+                Some(p) => percent("restarting", p),
+                None => format!("{}…", t(lang, "restarting")),
+            },
+            Phase::Starting => match self.health.percent {
+                Some(p) => percent("starting", p),
+                None => format!("{}…", t(lang, "beginning")),
+            },
+            Phase::Stopped => t(lang, "stopped").into(),
+            Phase::Running => t(lang, "running").into(),
+            Phase::Idle => t(lang, "idle").into(),
+            Phase::Stopping => t(lang, "stopping").into(),
+            Phase::Error => t(lang, "error").into(),
+            Phase::Testing => percent("testing", self.test.as_ref().map_or(0.0, |x| x.0 as f64 * 100.0)),
+        }
+    }
+}
+
 pub enum Cmd {
     Start,
     Stop,
@@ -93,6 +138,7 @@ pub struct Controller {
     cancel: Arc<AtomicBool>,
     #[cfg_attr(not(windows), allow(dead_code))] // used by the tray (Windows only for now)
     cfg: Arc<Mutex<Config>>,
+    notify: Notify,
 }
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -107,11 +153,12 @@ impl Controller {
             shared: shared.clone(),
             cfg: cfg.clone(),
             lang,
-            notify,
+            notify: notify.clone(),
             child: None,
             cancel: cancel.clone(),
             measure_tries: 0,
             started: None,
+            loading: None,
         };
         std::thread::Builder::new()
             .name("basalt-controller".into())
@@ -122,23 +169,42 @@ impl Controller {
             tx,
             cancel,
             cfg,
+            notify,
         }
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.shared.lock().map(|s| s.clone()).unwrap_or_default()
+        let mut s = self.shared.lock().map(|s| s.clone()).unwrap_or_default();
+        s.phase = s.seen();
+        s
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn phase(&self) -> Phase {
-        self.shared.lock().map(|s| s.phase).unwrap_or_default()
+        self.shared.lock().map(|s| s.seen()).unwrap_or_default()
     }
 
     pub fn send(&self, cmd: Cmd) {
+        if let Ok(mut s) = self.shared.lock() {
+            match cmd {
+                Cmd::Start => {
+                    s.asked = true;
+                    s.asked_at = Some(Instant::now());
+                    if matches!(s.phase, Phase::Stopped | Phase::Error) {
+                        s.message = None; // that of the last time
+                    }
+                    s.restarting = matches!(s.phase, Phase::Running | Phase::Idle | Phase::Stopping);
+                }
+                Cmd::Stop => s.restarting = false,
+                _ => {}
+            }
+        }
         if matches!(cmd, Cmd::Test) {
             self.cancel.store(false, Ordering::SeqCst);
         }
         let _ = self.tx.send(cmd);
+        // the thread can take some seconds to get to it: what was asked for is seen at once
+        (self.notify)();
     }
 
     /// Cancels the running test (the thread is busy with it, so this goes through a flag, not the channel).
@@ -174,8 +240,30 @@ pub fn machine(hw: &crate::recommend::Hw, ram: Option<(f64, f64)>) -> Option<Mac
 
 /// Basalt opens its server some seconds before it says that it is loading the model: until then "not loaded" does not mean
 /// that it was unloaded.
-fn just_started(at: Option<Instant>) -> bool {
+fn just_now(at: Option<Instant>) -> bool {
     at.is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+}
+
+/// What Basalt is doing, from what it answers and its process. `recent`: it was started, or was still loading, a moment ago.
+/// When a load fails Basalt goes on answering for some seconds that nothing is loaded, and then ends: that is not a model
+/// that was unloaded, and taking it for one hid the reason.
+fn phase_of(h: &Health, prev: Phase, child: bool, exited: bool, recent: bool) -> Phase {
+    if h.reachable {
+        match (h.loaded, h.loading) {
+            (Some(true), _) => Phase::Running,
+            (_, Some(true)) => Phase::Starting,
+            _ if h.starting => Phase::Starting,
+            (Some(false), _) if prev == Phase::Starting && recent => Phase::Starting,
+            (Some(false), _) => Phase::Idle,
+            _ => Phase::Running, // unknown shape but it answers: up
+        }
+    } else if child {
+        Phase::Starting
+    } else if (exited && prev == Phase::Starting) || prev == Phase::Error {
+        Phase::Error
+    } else {
+        Phase::Stopped
+    }
 }
 
 struct Worker {
@@ -188,6 +276,8 @@ struct Worker {
     measure_tries: u32,
     /// When this app started Basalt, if it did.
     started: Option<Instant>,
+    /// When it was last seen loading the model.
+    loading: Option<Instant>,
 }
 
 impl Worker {
@@ -290,24 +380,11 @@ impl Worker {
             }
         }
         let prev = self.phase();
-        let phase = if h.reachable {
-            match (h.loaded, h.loading) {
-                (Some(true), _) => Phase::Running,
-                (_, Some(true)) => Phase::Starting,
-                _ if h.starting => Phase::Starting,
-                (Some(false), _) if prev == Phase::Starting && just_started(self.started) => Phase::Starting,
-                (Some(false), _) => Phase::Idle,
-                _ => Phase::Running, // unknown shape but it answers: up
-            }
-        } else if self.child.is_some() {
-            Phase::Starting
-        } else if exited && prev == Phase::Starting {
-            Phase::Error
-        } else if prev == Phase::Error {
-            Phase::Error
-        } else {
-            Phase::Stopped
-        };
+        if h.loading == Some(true) {
+            self.loading = Some(Instant::now());
+        }
+        let recent = just_now(self.started) || just_now(self.loading);
+        let phase = phase_of(&h, prev, self.child.is_some(), exited, recent);
         let status = if phase == Phase::Running && cfg.ui.show_status {
             api::status(&cfg)
         } else {
@@ -322,14 +399,7 @@ impl Worker {
         let lang = self.lang;
         self.update(|s| {
             if phase == Phase::Error && prev == Phase::Starting {
-                s.message = Some((
-                    true,
-                    format!(
-                        "{}: {}",
-                        t(lang, "exited"),
-                        log_line.clone().unwrap_or_default()
-                    ),
-                ));
+                s.message = Some((true, launcher::why_it_ended(log_line.as_deref(), lang)));
             }
             // once loaded, old errors are cleared; notices (skipped flags) stay
             if phase == Phase::Running
@@ -337,6 +407,9 @@ impl Worker {
                 && s.message.as_ref().map_or(false, |m| m.0)
             {
                 s.message = None;
+            }
+            if prev == Phase::Starting && phase != Phase::Starting {
+                s.restarting = false;
             }
             s.phase = phase;
             s.health = h;
@@ -399,6 +472,14 @@ impl Worker {
     }
 
     fn start(&mut self) {
+        self.launch();
+        self.update(|s| {
+            s.asked = false;
+            s.restarting &= s.phase == Phase::Starting;
+        });
+    }
+
+    fn launch(&mut self) {
         if matches!(
             self.phase(),
             Phase::Running | Phase::Starting | Phase::Stopping
@@ -557,5 +638,145 @@ impl Worker {
                 Err(e) => s.message = Some((!self.cancel.load(Ordering::SeqCst), e)),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restart_is_not_a_stop() {
+        let mut s = Snapshot { phase: Phase::Stopping, asked: true, restarting: true, ..Default::default() };
+        let word = |s: &Snapshot| Snapshot { phase: s.seen(), ..s.clone() }.word(Lang::En);
+        assert_eq!(word(&s), "Restarting…");
+        s.phase = Phase::Stopped;
+        assert_eq!((s.seen(), word(&s).as_str()), (Phase::Starting, "Restarting…"), "nobody is offered to start it");
+        (s.phase, s.asked, s.health.percent) = (Phase::Starting, false, Some(45.0));
+        assert_eq!(word(&s), "Restarting 45 %");
+        s.restarting = false;
+        assert_eq!(word(&s), "Loading 45 %");
+        // asked for and failed
+        s.phase = Phase::Error;
+        assert_eq!(s.seen(), Phase::Error);
+    }
+
+    /// What is asked for is seen without waiting for the thread, and a double click does not stop it.
+    #[test]
+    fn the_start_is_seen_at_once() {
+        let times = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (seen, (tx, rx)) = (times.clone(), mpsc::channel());
+        let c = Controller {
+            shared: Arc::new(Mutex::new(Snapshot { phase: Phase::Error, message: Some((true, "old".into())), ..Default::default() })),
+            tx,
+            cancel: Default::default(),
+            cfg: Default::default(),
+            notify: Arc::new(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }),
+        };
+        assert!(!c.snapshot().just_asked());
+        c.send(Cmd::Start);
+        let s = c.snapshot();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Start)));
+        assert_eq!((s.phase, s.word(Lang::En).as_str(), s.message.is_none(), s.just_asked()), (Phase::Starting, "Starting…", true, true));
+        assert_eq!(times.load(Ordering::SeqCst), 1, "the window is drawn again");
+        c.shared.lock().unwrap().asked_at = Instant::now().checked_sub(SECOND_CLICK);
+        assert!(!c.snapshot().just_asked(), "later it can be stopped");
+    }
+
+    /// What /health said in a real load that ran out of RAM (0.7.3), and in one that went well.
+    #[test]
+    fn a_load_that_fails_is_an_error() {
+        let up = |loaded: bool, loading: bool| Health { reachable: true, loaded: Some(loaded), loading: Some(loading), ..Default::default() };
+        let mut phase = Phase::Starting;
+        for (h, child, exited, expected) in [
+            (up(false, true), true, false, Phase::Starting),
+            (up(false, false), true, false, Phase::Starting), // three seconds like this
+            (Health::default(), false, true, Phase::Error),
+            (Health::default(), false, false, Phase::Error),
+        ] {
+            phase = phase_of(&h, phase, child, exited, true);
+            assert_eq!(phase, expected);
+        }
+        // it ends while it still answered at the last look, or the model is unloaded later
+        assert_eq!(phase_of(&up(false, true), Phase::Starting, true, false, true), Phase::Starting);
+        assert_eq!(phase_of(&up(true, false), Phase::Starting, true, false, true), Phase::Running);
+        assert_eq!(phase_of(&up(false, false), Phase::Running, true, false, true), Phase::Idle);
+        assert_eq!(phase_of(&up(false, false), Phase::Starting, true, false, false), Phase::Idle);
+        assert_eq!(phase_of(&Health::default(), Phase::Running, false, true, false), Phase::Stopped);
+    }
+
+    /// What is seen in a start with the settings of MAGMA_TEST_CONFIG (with Basalt stopped), until it is ready or fails.
+    #[test]
+    #[ignore]
+    fn real_start() {
+        let cfg = crate::config::load(std::path::Path::new(&std::env::var("MAGMA_TEST_CONFIG").unwrap())).unwrap();
+        let c = Controller::new(cfg, Lang::Es, Arc::new(|| {}));
+        c.send(Cmd::Start);
+        let (since, mut last, mut step_before) = (Instant::now(), None, None);
+        loop {
+            let s = c.snapshot();
+            let step = s.log_line.as_deref().and_then(|l| launcher::loading_step(l, s.health.percent, Lang::Es));
+            if step.is_some() && step != step_before {
+                println!("{:5.1} s      {}", since.elapsed().as_secs_f64(), step.as_deref().unwrap_or_default());
+                step_before = step;
+            }
+            if last != Some(s.phase) {
+                println!("{:5.1} s  {:?}  {:?}", since.elapsed().as_secs_f64(), s.phase, s.message);
+                last = Some(s.phase);
+            }
+            if matches!(s.phase, Phase::Running | Phase::Error) {
+                break;
+            }
+            assert!(s.phase != Phase::Idle && since.elapsed() < Duration::from_secs(180));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if last == Some(Phase::Running) {
+            c.send(Cmd::Stop);
+            while c.snapshot().phase != Phase::Stopped {
+                assert!(since.elapsed() < Duration::from_secs(240));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    /// With a Basalt already running, started with the settings of MAGMA_TEST_CONFIG: what is seen while it restarts.
+    #[test]
+    #[ignore]
+    fn real_restart() {
+        let cfg = crate::config::load(std::path::Path::new(&std::env::var("MAGMA_TEST_CONFIG").unwrap())).unwrap();
+        let c = Controller::new(cfg, Lang::Es, Arc::new(|| {}));
+        let wait = |what: Phase| {
+            let since = Instant::now();
+            while c.snapshot().phase != what {
+                assert!(since.elapsed() < Duration::from_secs(120), "no {:?}", c.snapshot().word(Lang::Es));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait(Phase::Running);
+        c.send(Cmd::Stop);
+        c.send(Cmd::Start);
+        let (since, mut seen) = (Instant::now(), vec![]);
+        loop {
+            let s = c.snapshot();
+            let word = s.word(Lang::Es);
+            if seen.last() != Some(&word) {
+                println!("{:5.1} s  {word}", since.elapsed().as_secs_f64());
+                seen.push(word);
+            }
+            assert!(!matches!(s.phase, Phase::Stopped | Phase::Error | Phase::Idle), "{:?}", s.message);
+            if seen.len() > 1 && s.phase == Phase::Running {
+                break;
+            }
+            assert!(since.elapsed() < Duration::from_secs(180));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!c.snapshot().restarting);
+        // and stopping it is just that
+        c.send(Cmd::Stop);
+        wait(Phase::Stopping);
+        assert_eq!(c.snapshot().word(Lang::Es), "Deteniendo…");
+        wait(Phase::Stopped);
     }
 }

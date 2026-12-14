@@ -279,7 +279,7 @@ impl BasaltApp {
         if rows.is_empty() {
             let (text, col) = match &state.error {
                 _ if state.loading => (t(lang, "models_loading").to_string(), FG2),
-                Some(e) => (format!("{}: {e}", t(lang, "models_error")), ERROR),
+                Some(e) => (format!("{}: {}", t(lang, "models_error"), crate::i18n::reason(lang, e)), ERROR),
                 None => (t(lang, "models_none").to_string(), FG2),
             };
             ui.add_space(20.0);
@@ -401,7 +401,7 @@ impl BasaltApp {
         let no_space = |n: u64| t(lang, "models_no_space").replace("{}", &size_label(lang, n));
         let failed = state.failed.as_ref().filter(|f| f.0 == m.file).map(|f| match &f.1 {
             Failure::NoSpace(n) => no_space(*n),
-            Failure::Other(e) => format!("{}: {e}", t(lang, "models_failed")),
+            Failure::Other(e) => format!("{}: {}", t(lang, "models_failed"), crate::i18n::reason(lang, e)),
             Failure::Delete(e) => format!("{}: {e}", t(lang, "models_delete_failed")),
         });
         let short = catalog::space_missing(m.size, row.local, free).filter(|_| row.local != Local::Ready);
@@ -669,7 +669,7 @@ mod tests {
         // what there was is checked from 0 to 100 %
         a.step = Step::Checking(2_000_000_000, 4_000_000_000);
         assert!((a.have() - 0.4).abs() < 1e-6);
-        assert!(step_label(Lang::En, &a).ends_with("50 %") && step_label(Lang::En, &a).starts_with("Checking"));
+        assert!(step_label(Lang::En, &a).ends_with("50 %") && step_label(Lang::En, &a).starts_with("Verifying"));
     }
 
     #[test]

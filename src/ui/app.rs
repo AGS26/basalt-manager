@@ -636,21 +636,49 @@ fn debug_log_pointer(ctx: &egui::Context) {
 
 /// Progress bar the size of the main button: fills with orange from left to right. Clickable (cancel).
 fn progress_button(ui: &mut egui::Ui, text: &str, fraction: f32, height: f32) -> egui::Response {
-    let resp = progress_bar(ui, text, fraction, height, false);
+    let resp = progress_bar(ui, text, fraction, height, Bar::Filling);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// `emptying`: the same with the colours swapped, for what is going away: it starts all orange, and it is not a button.
-fn progress_bar(ui: &mut egui::Ui, text: &str, fraction: f32, height: f32, emptying: bool) -> egui::Response {
+#[derive(Clone, Copy, PartialEq)]
+enum Bar {
+    Filling,
+    /// The same with nothing to fill it yet: a light goes through it, so that it is seen that something is going on.
+    Beginning,
+    /// The same, and it is not a button.
+    Waiting,
+    /// With the colours swapped, for what is going away: it starts all orange, and it is not a button.
+    Emptying,
+}
+
+fn progress_bar(ui: &mut egui::Ui, text: &str, fraction: f32, height: f32, bar: Bar) -> egui::Response {
     /// The empty part, over the window.
     const EMPTY: Color32 = Color32::from_rgb(0x22, 0x2a, 0x31);
-    let sense = if emptying { Sense::hover() } else { Sense::click() };
+    let emptying = bar == Bar::Emptying;
+    let sense = if matches!(bar, Bar::Emptying | Bar::Waiting) { Sense::hover() } else { Sense::click() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), sense);
     let p = ui.painter();
-    let orange = if !emptying && resp.hovered() { Color32::from_rgb(0xff, 0x8d, 0x5a) } else { ACCENT };
-    let (done, rest) = if emptying { (EMPTY, orange) } else { (orange, EMPTY) };
+    let full = if !emptying && resp.hovered() { Color32::from_rgb(0xff, 0x8d, 0x5a) } else { ACCENT };
+    let (done, rest) = if emptying { (EMPTY, full) } else { (full, EMPTY) };
     let (on_done, on_rest) = if emptying { (FG, ON_ACCENT) } else { (ON_ACCENT, FG) };
     p.rect_filled(rect, 7.0, rest);
+    if matches!(bar, Bar::Beginning | Bar::Waiting) {
+        let half = rect.width() * 0.22;
+        let t = (ui.input(|i| i.time) / 1.5).fract() as f32;
+        let x = egui::lerp(rect.left() - half..=rect.right() + half, t);
+        let mut light = egui::Mesh::default();
+        let most = (85.0 * (t * std::f32::consts::PI).sin()) as u8; // it comes and goes softly at the ends
+        for (dx, strength) in [(-half, 0), (0.0, most), (half, 0)] {
+            for y in [rect.top(), rect.bottom()] {
+                light.colored_vertex(egui::pos2(x + dx, y), alpha(ACCENT, strength));
+            }
+        }
+        for [a, b, c] in [[0, 1, 2], [1, 2, 3], [2, 3, 4], [3, 4, 5]] {
+            light.add_triangle(a, b, c);
+        }
+        p.with_clip_rect(rect.shrink2(Vec2::new(3.0, 1.0)).intersect(p.clip_rect())).add(light);
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
     let fill = egui::Rect::from_min_max(
         rect.min,
         egui::pos2(
@@ -1700,7 +1728,7 @@ impl BasaltApp {
                 None => ("—".to_string(), false),
             };
             let mut line =
-                RichText::new(format!("Basalt {ver}  ·  {}:{}", self.cfg.host(), self.cfg.port()))
+                RichText::new(format!("Basalt {ver}  ·  {}", self.cfg.shared_url().trim_start_matches("http://")))
                     .monospace()
                     .size(12.0)
                     .color(FG2);
@@ -1730,7 +1758,12 @@ impl BasaltApp {
                 egui::FontId::proportional(12.5),
                 FG2,
             );
-            ui.label(RichText::new(&value).monospace().color(FG));
+            // (the address in the network can be longer: a bit smaller, rather than cut)
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            let wide = ui.painter().layout_no_wrap(value.clone(), font.clone(), FG).size().x;
+            let room = ui.available_width() - 70.0;
+            let size = (font.size * (room / wide).min(1.0)).max(9.5);
+            ui.label(RichText::new(&value).monospace().size(size).color(FG));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let done = self.copied.as_ref().map_or(false, |(v, at)| {
                     *v == value && at.elapsed() < Duration::from_millis(1500)
@@ -1758,24 +1791,9 @@ impl BasaltApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 status_dot(ui, snap.phase, time);
-                let word = match snap.phase {
-                    Phase::Starting => match snap.health.percent {
-                        // everything is read; preparing the GPU takes some seconds more
-                        Some(p) if p >= 99.0 => self.t("almost").into(),
-                        Some(p) => format!("{} {p:.0} %", self.t("starting")),
-                        None => format!("{}…", self.t("starting")),
-                    },
-                    Phase::Stopped => self.t("stopped").into(),
-                    Phase::Running => self.t("running").into(),
-                    Phase::Idle => self.t("idle").into(),
-                    Phase::Stopping => self.t("stopping").into(),
-                    Phase::Error => self.t("error").into(),
-                    Phase::Testing => format!(
-                        "{} {:.0} %",
-                        self.t("testing"),
-                        snap.test.as_ref().map_or(0.0, |x| x.0 * 100.0)
-                    ),
-                };
+                // everything is read; preparing the GPU takes some seconds more
+                let almost = snap.phase == Phase::Starting && snap.health.percent.is_some_and(|p| p >= 99.0);
+                let word = if almost { self.t("almost").into() } else { snap.word(self.lang) };
                 ui.label(RichText::new(word).font(semibold(16.0)).color(
                     if snap.phase == Phase::Error {
                         ERROR
@@ -1787,7 +1805,7 @@ impl BasaltApp {
                 let doing = match (&snap.test, snap.phase) {
                     (Some((_, label)), _) if !label.is_empty() => Some(label),
                     // (while it loads, the button says it)
-                    (_, Phase::Error) => snap.log_line.as_ref(),
+                    (_, Phase::Error) if snap.message.is_none() => snap.log_line.as_ref(),
                     _ => None,
                 };
                 let doing = doing.map(|l| launcher::plain_log(l));
@@ -1803,7 +1821,7 @@ impl BasaltApp {
             });
             ui.add_space(4.0);
             self.model_selector(ui, snap);
-            let base = self.cfg.base_url();
+            let base = self.cfg.shared_url();
             let up = matches!(snap.phase, Phase::Running | Phase::Idle | Phase::Starting);
             ui.add_enabled_ui(true, |ui| {
                 if !up {
@@ -1872,15 +1890,22 @@ impl BasaltApp {
         if snap.phase == Phase::Starting && !self.quitting {
             let f = snap.health.percent.unwrap_or(0.0) as f32 / 100.0;
             let shown = ui.ctx().animate_value_with_time(id, f, 0.5);
-            let line = snap.log_line.as_deref();
+            // (until the thread begins, the line is of the last time)
+            let line = snap.log_line.as_deref().filter(|_| !snap.asked);
             let step = line.and_then(|l| launcher::loading_step(l, snap.health.percent, self.lang));
             // the whole line of the log and what a click does
             let tip = match line.filter(|_| step.is_some()) {
                 Some(l) => format!("{}\n{}", launcher::plain_log(l), self.t("test_stop")),
                 None => self.t("test_stop").to_string(),
             };
-            let text = step.unwrap_or_else(|| format!("{}…", self.t("starting")));
-            let resp = progress_button(ui, &text, shown, height).on_hover_text(tip);
+            let text = step.unwrap_or_else(|| format!("{}…", self.t("beginning")));
+            if snap.just_asked() {
+                // it was clicked just now, maybe twice: for a moment it is not a button
+                progress_bar(ui, &text, shown, height, Bar::Waiting);
+                return;
+            }
+            let bar = if shown < 0.005 { Bar::Beginning } else { Bar::Filling };
+            let resp = progress_bar(ui, &text, shown, height, bar).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
             if resp.clicked() {
                 self.ctrl.send(Cmd::Stop);
             }
@@ -1893,7 +1918,7 @@ impl BasaltApp {
             let ram = crate::controller::ram_gib().map_or(0.0, |r| r.1);
             let (f, key) = snap.stopping.map_or((0.0, "unloading"), |s| (s.fraction(ram), s.step(ram)));
             let shown = ui.ctx().animate_value_with_time(id, f as f32, 0.3);
-            progress_bar(ui, self.t(key), shown, height, true);
+            progress_bar(ui, self.t(key), shown, height, Bar::Emptying);
             return;
         }
         ui.ctx().animate_value_with_time(id, 0.0, 0.0);

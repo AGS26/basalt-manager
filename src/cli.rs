@@ -96,11 +96,7 @@ pub fn run(args: &[String]) -> i32 {
             while t0.elapsed() < Duration::from_secs(600) {
                 std::thread::sleep(Duration::from_secs(2));
                 if let Ok(Some(_)) = child.try_wait() {
-                    out(&format!(
-                        "{}: {}",
-                        t(lang, "exited"),
-                        launcher::last_error(&started.log).unwrap_or_default()
-                    ));
+                    out(&launcher::why_it_ended(launcher::last_error(&started.log).as_deref(), lang));
                     return 1;
                 }
                 let h = api::health(&cfg);

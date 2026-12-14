@@ -149,7 +149,7 @@ pub(super) fn failure_label(lang: Lang, f: &Failure) -> String {
         Failure::DoesNotStart(e) => with("ver_no_start", e),
         Failure::Belongings(p) => with("ver_belongings", p),
         Failure::Delete(e) => with("models_delete_failed", e),
-        Failure::Other(e) => with("ver_failed", e),
+        Failure::Other(e) => with("ver_failed", &crate::i18n::reason(lang, e)),
     }
 }
 
@@ -331,7 +331,7 @@ impl BasaltApp {
             }
             let mut tip = format!("{} {text}\n{}", t(lang, "upd_available"), t(lang, "upd_click_see"));
             if let Some(e) = failed {
-                tip = format!("{}: {e}\n{tip}", t(lang, "upd_failed"));
+                tip = format!("{}: {}\n{tip}", t(lang, "upd_failed"), crate::i18n::reason(lang, &e));
             }
             open |= resp.on_hover_text(tip).clicked();
         }
@@ -366,8 +366,8 @@ impl BasaltApp {
             State::Idle => (String::new(), FG3),
             State::Checking => (t(lang, "checking").into(), FG3),
             State::UpToDate => (t(lang, "upd_latest").into(), FG3),
-            State::CheckFailed(e) => (format!("{}: {e}", t(lang, "upd_check_failed")), ERROR),
-            State::Available(_, Some(e)) => (format!("{}: {e}", t(lang, "upd_failed")), ERROR),
+            State::CheckFailed(e) => (format!("{}: {}", t(lang, "upd_check_failed"), crate::i18n::reason(lang, e)), ERROR),
+            State::Available(_, Some(e)) => (format!("{}: {}", t(lang, "upd_failed"), crate::i18n::reason(lang, e)), ERROR),
             State::Available(r, None) => (format!("{have}  ·  {} {}", t(lang, "ver_date"), r.date), FG3),
             State::Downloading(r, f) => {
                 let done = format!("{:.0}", r.file.size as f64 * *f as f64 / 1e6);
@@ -430,7 +430,7 @@ impl BasaltApp {
         .chain(newest.map(|r| format!("Basalt {}", label(r.version))))
         .collect();
         let (about, col) = match &state.error {
-            Some(e) => (format!("{}: {e}", t(lang, "upd_check_failed")), ERROR),
+            Some(e) => (format!("{}: {}", t(lang, "upd_check_failed"), crate::i18n::reason(lang, e)), ERROR),
             _ if !news.is_empty() => (format!("{} {}", t(lang, "upd_available"), news.join("  ·  ")), ACCENT),
             _ if state.checking || state.releases.is_empty() => (t(lang, "checking").into(), FG3),
             _ => (t(lang, "upd_to_date").into(), FG3),

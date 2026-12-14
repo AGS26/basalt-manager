@@ -109,7 +109,7 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
                 platform::open(&format!("{}/", cfg.base_url()));
             }
             "copy" => {
-                platform::copy_text(&format!("{}/v1", cfg.base_url()));
+                platform::copy_text(&format!("{}/v1", cfg.shared_url()));
             }
             "quit" => {
                 if ctrl.phase().active() {
@@ -133,24 +133,9 @@ pub fn refresh(ctrl: &Controller) {
     let lang = cur_lang();
     let snap = ctrl.snapshot();
     let cfg = ctrl.config();
-    let word = match snap.phase {
-        Phase::Stopped => t(lang, "stopped").to_string(),
-        Phase::Starting => match snap.health.percent {
-            Some(p) => format!("{} {p:.0} %", t(lang, "starting")),
-            None => format!("{}…", t(lang, "starting")),
-        },
-        Phase::Running => t(lang, "running").to_string(),
-        Phase::Idle => t(lang, "idle").to_string(),
-        Phase::Stopping => t(lang, "stopping").to_string(),
-        Phase::Error => t(lang, "error").to_string(),
-        Phase::Testing => format!(
-            "{} {:.0} %",
-            t(lang, "testing"),
-            snap.test.as_ref().map_or(0.0, |x| x.0 * 100.0)
-        ),
-    };
+    let word = snap.word(lang);
     let tip = if snap.phase.active() {
-        format!("Basalt — {word}\n{}:{}", cfg.host(), cfg.port())
+        format!("Basalt — {word}\n{}", cfg.shared_url().trim_start_matches("http://"))
     } else {
         format!("Basalt — {word}")
     };

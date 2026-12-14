@@ -253,14 +253,10 @@ fn measure(
             return Err(t(lang, "test_cancelled").into());
         }
         if let Ok(Some(_)) = child.try_wait() {
-            return Err(format!(
-                "{}: {}",
-                t(lang, "exited"),
-                launcher::last_error(log).unwrap_or_default()
-            ));
+            return Err(launcher::why_it_ended(launcher::last_error(log).as_deref(), lang));
         }
         if t0.elapsed() > Duration::from_secs(600) {
-            return Err("timeout".into());
+            return Err(crate::i18n::reason(lang, "timeout"));
         }
         let h = api::health(cfg);
         if h.reachable && h.loaded == Some(true) {

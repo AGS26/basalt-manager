@@ -108,7 +108,7 @@ impl BasaltApp {
                 let error = if crate::api::is_low_ram(&row.error) {
                     t(lang, "results_low_ram").to_string()
                 } else {
-                    row.error.lines().next().unwrap_or("").chars().take(80).collect::<String>()
+                    crate::i18n::reason(lang, row.error.lines().next().unwrap_or("")).chars().take(80).collect::<String>()
                 };
                 let text = format!("{}: {error}", t(lang, "results_failed"));
                 p.text(egui::pos2(r.left() + label_w, y), egui::Align2::LEFT_CENTER, text, small.clone(), ERROR);

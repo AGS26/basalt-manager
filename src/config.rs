@@ -930,6 +930,20 @@ impl Config {
         format!("http://{}:{}", self.host(), self.port())
     }
 
+    /// Basalt listens to the other devices of the network too.
+    pub fn on_the_network(&self) -> bool {
+        arg_value(&self.build_args(None).0, "--host").is_some_and(|h| matches!(h, "0.0.0.0" | "::"))
+    }
+
+    /// The address to give to others: with access from the network, the one this computer has in it (127.0.0.1 is, in each
+    /// device, that same device). The app itself always uses `base_url`.
+    pub fn shared_url(&self) -> String {
+        match network_address().filter(|_| self.on_the_network()) {
+            Some(ip) => format!("http://{ip}:{}", self.port()),
+            None => self.base_url(),
+        }
+    }
+
     pub fn log_dir(&self) -> PathBuf {
         if !self.log_dir.trim().is_empty() {
             PathBuf::from(self.log_dir.trim())
@@ -1082,6 +1096,27 @@ pub fn save(path: &Path, cfg: &Config) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// The address of this computer in its network, if it is in one. Looked at again every few seconds: it changes with the Wi-Fi.
+fn network_address() -> Option<std::net::IpAddr> {
+    use std::time::{Duration, Instant};
+    static LAST: std::sync::Mutex<Option<(Instant, Option<std::net::IpAddr>)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, ip)) = *last {
+        if at.elapsed() < Duration::from_secs(5) {
+            return ip;
+        }
+    }
+    // the system chooses by where it would go out; with UDP nothing is sent
+    let look = || {
+        let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+        socket.connect(("8.8.8.8", 80)).ok()?;
+        Some(socket.local_addr().ok()?.ip()).filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+    };
+    let ip = look();
+    *last = Some((Instant::now(), ip));
+    ip
 }
 
 #[cfg(test)]
@@ -1385,6 +1420,18 @@ mod tests {
         c.extra_args.extend(["--api-key".into(), "k".into()]);
         assert_eq!(c.api_key().as_deref(), Some("k"));
         assert!(!c.exposed_without_key());
+    }
+
+    #[test]
+    fn the_address_for_others() {
+        let mut c = Config::default();
+        assert_eq!(c.shared_url(), c.base_url(), "only this computer");
+        c.set("listen", "0.0.0.0".into());
+        assert!(c.base_url().contains("127.0.0.1"));
+        if let Some(ip) = network_address() {
+            assert!(!ip.is_loopback() && !ip.is_unspecified());
+            assert_eq!(c.shared_url(), format!("http://{ip}:{}", c.port()));
+        }
     }
 
     #[test]
