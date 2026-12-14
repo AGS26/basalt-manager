@@ -573,6 +573,9 @@ impl BasaltApp {
         if snap.phase.active() && !up {
             return; // starting, stopping or testing
         }
+        if up && self.asks_first(path) {
+            return self.ask_first(first::First::Another(path.into()));
+        }
         // the controller does them in order: it stops the old model before it hears of the new one
         if up {
             self.ctrl.send(Cmd::Stop);

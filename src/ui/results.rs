@@ -45,6 +45,10 @@ impl BasaltApp {
                     let values = self.auto_values(snap).0;
                     self.apply_values(&values);
                 }
+                // (the test was asked for when Basalt was going to start)
+                if std::mem::take(&mut self.then_start) && apply {
+                    self.ctrl.send(Cmd::Start);
+                }
                 ctx.request_repaint();
             }
         }
@@ -170,8 +174,13 @@ impl BasaltApp {
             if big_button(&mut c[0], t(lang, "results_close"), false, true).clicked() {
                 choice = Some(false);
             }
-            let can_apply = !changes.is_empty() && !snap.phase.active();
-            if big_button(&mut c[1], t(lang, "results_apply"), true, can_apply).clicked() {
+            let can_apply = (!changes.is_empty() || self.then_start) && !snap.phase.active();
+            let text = match (self.then_start, changes.is_empty()) {
+                (true, true) => "start",
+                (true, false) => "results_apply_start",
+                _ => "results_apply",
+            };
+            if big_button(&mut c[1], t(lang, text), true, can_apply).clicked() {
                 choice = Some(true);
             }
         });

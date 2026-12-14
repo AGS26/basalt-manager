@@ -97,6 +97,9 @@ With Basalt running, the **Chat** button opens a small window to talk to the mod
   *Edit* renames it or adds more folders. The model can list, search and read its files and, if you choose *Read and write*, create and change them
   without asking each time. You see the differences beside the chat, and can undo them. It has no tool to delete files or run
   programs, paths outside those folders are refused, and a copy of each file is kept before its first change.
+- **Files by hand**: a click on a file of the folder opens it beside the chat, to read it or for a quick correction (*Edit* in the differences
+  does the same), and the **+** that appears on it adds it to the message. It is a plain editor: line numbers, undo and Ctrl+S. It keeps the encoding and the line
+  breaks of the file, asks before losing anything, and only shows what it could not save as it was, or files over 256 KB.
 - **Git** of the workspace, if it is installed: the branch, in orange with uncommitted changes, and from there a commit, another
   branch or starting git in the folder (with *main* or *master*, as set in Settings → Chat). You do it, not the model.
 - **Another model or context** without leaving: click the name of the model. Basalt restarts, and you choose whether to keep the
@@ -134,6 +137,9 @@ The fastest settings depend on the computer: a lighter drafter or a smaller KV c
 may or may not make up for what it gives up. The **Test** button (or `Magma.exe test`) measures it with your own model
 and hardware instead of guessing. Basalt must be stopped; it takes about 5 minutes and can be cancelled by clicking the
 progress bar.
+
+The first time you start a model, Magma offers the test, with the free RAM there is: close what you will not use while Basalt is open. You can run it, start
+without it, or cancel. After that test, the results let you apply them and start in one step.
 
 **What it compares.** On Qwen4, four combinations: drafter (DFlash 2 or MTP) × KV cache (`int8` or `nvfp4`). Models
 without those options are compared with the KV formats they have. Everything else stays as

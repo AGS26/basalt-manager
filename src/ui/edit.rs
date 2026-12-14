@@ -1,0 +1,452 @@
+//! A file of the folder, in the place of the changes: to read it and for small corrections by hand.
+
+use super::changes::{self, Lines, ROW};
+use super::*;
+use crate::folder::{Change, Locked, NotSaved, Opened, Shape, Unreadable};
+use std::time::SystemTime;
+
+/// How often the file is looked at, in case somebody else changes it.
+const EVERY: Duration = Duration::from_secs(1);
+/// What the texts to go back to can take.
+const UNDO: usize = 8 << 20;
+
+pub(super) fn field() -> egui::Id {
+    egui::Id::new("chat-file")
+}
+
+/// What was going to happen, and waits until it is known what to do with what is not saved.
+pub(super) enum Next {
+    Close,
+    Open(String),
+    See(Arc<Change>),
+    Window,
+    /// The whole app was going to close: the user will do it again.
+    Nothing,
+}
+
+/// What somebody else did with the file while it was open.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Others {
+    Changed,
+    Gone,
+}
+
+pub(super) struct Editor {
+    folder: Folder,
+    pub path: String,
+    full: Option<PathBuf>,
+    pub text: String,
+    saved: String,
+    shape: Shape,
+    print: u64,
+    /// It can only be read: why, and what it has.
+    locked: Option<(Locked, Lines)>,
+    others: Option<Others>,
+    /// Why it could not be saved.
+    problem: Option<String>,
+    next: Option<Next>,
+    /// When the disk was looked at, and how the file was.
+    pub(super) looked: Instant,
+    about: Option<(SystemTime, u64)>,
+    /// The text is another one: nothing to go back to.
+    fresh: bool,
+    /// Line to begin at, with the cursor there.
+    go_to: Option<usize>,
+    /// The keyboard was here in the last frame.
+    pub keyboard: bool,
+}
+
+fn about(path: &std::path::Path) -> Option<(SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+impl Editor {
+    pub fn open(folder: &Folder, path: &str, line: Option<usize>) -> Result<Self, Unreadable> {
+        let full = folder.full_path(path);
+        // (before reading it: a change in between is seen later)
+        let about = full.as_deref().and_then(about);
+        let file = folder.open_file(path)?;
+        let mut e = Editor {
+            folder: folder.clone(),
+            path: path.into(),
+            full,
+            text: String::new(),
+            saved: String::new(),
+            shape: Shape::default(),
+            print: 0,
+            locked: None,
+            others: None,
+            problem: None,
+            next: None,
+            looked: Instant::now(),
+            about,
+            fresh: true,
+            go_to: line,
+            keyboard: false,
+        };
+        e.take(file);
+        Ok(e)
+    }
+
+    fn take(&mut self, file: Opened) {
+        self.locked = file.locked.map(|why| (why, Lines::of(&file.text)));
+        // (what can only be read is already in its lines)
+        self.text = if self.locked.is_some() { String::new() } else { file.text };
+        self.saved = self.text.clone();
+        (self.shape, self.print, self.others, self.problem, self.fresh) = (file.shape, file.print, None, None, true);
+    }
+
+    fn written(&self) -> bool {
+        self.locked.is_none() && self.text != self.saved
+    }
+
+    /// Closing it would lose something: what is written, or the only copy there is of it.
+    pub fn unsaved(&self) -> bool {
+        self.written() || (self.locked.is_none() && self.others.is_some())
+    }
+
+    /// Whether it is of these folders, and not of others that there were before.
+    fn is_of(&self, folder: Option<&Folder>) -> bool {
+        folder.is_some_and(|f| f.paths() == self.folder.paths())
+    }
+
+    /// What the disk has now. What is not saved is never lost because of it.
+    fn look(&mut self) {
+        self.looked = Instant::now();
+        let now = self.full.as_deref().and_then(about);
+        if now == self.about {
+            return;
+        }
+        match self.folder.open_file(&self.path) {
+            Ok(file) if file.print == self.print => self.others = None,
+            Ok(file) if !self.written() => self.take(file),
+            Ok(_) => self.others = Some(Others::Changed),
+            Err(_) if now.is_none() && self.locked.is_some() => self.next = Some(Next::Close),
+            Err(_) if now.is_none() => self.others = Some(Others::Gone),
+            Err(_) if self.written() => self.others = Some(Others::Changed),
+            Err(_) => return, // somebody may be writing it: another time
+        }
+        self.about = now;
+    }
+
+    /// `over`: whatever there is in the disk.
+    fn save(&mut self, over: bool) -> bool {
+        match self.folder.save_file(&self.path, &self.text, self.shape, (!over).then_some(self.print)) {
+            Ok(print) => {
+                self.print = print;
+                self.saved.clone_from(&self.text);
+                self.about = self.full.as_deref().and_then(about);
+                (self.others, self.problem) = (None, None);
+                return true;
+            }
+            Err(NotSaved::Changed) => self.others = Some(Others::Changed),
+            Err(NotSaved::Gone) => self.others = Some(Others::Gone),
+            Err(NotSaved::Failed(e)) => self.problem = Some(e),
+        }
+        false
+    }
+
+    /// Back to what the disk has.
+    fn discard(&mut self) {
+        let now = self.full.as_deref().and_then(about);
+        match self.folder.open_file(&self.path) {
+            Ok(file) => {
+                self.about = now;
+                self.take(file);
+            }
+            // it is not there: nothing to show
+            Err(_) => {
+                (self.others, self.problem) = (None, None);
+                self.text.clone_from(&self.saved);
+                if matches!(self.next, None | Some(Next::Nothing)) {
+                    self.next = Some(Next::Close);
+                }
+            }
+        }
+    }
+
+    /// What there is to decide, over the text. Returns how much it takes, and whether it was saved.
+    fn bar(&mut self, ui: &mut Ui, rect: Rect, lang: Lang) -> (f32, bool) {
+        let text = match (self.others, &self.problem) {
+            (Some(Others::Changed), _) => t(lang, "file_changed").to_string(),
+            (Some(Others::Gone), _) => t(lang, "file_gone").into(),
+            (_, Some(e)) => t(lang, "file_not_saved").replace("{error}", e),
+            _ if self.next.is_some() => t(lang, "file_unsaved").into(),
+            _ => return (0.0, false),
+        };
+        let buttons: &[(&str, char)] = match (self.others, self.next.is_some()) {
+            (Some(Others::Gone), false) => &[("file_save_again", 's'), ("file_close", 'd')],
+            (Some(Others::Changed), false) => &[("file_keep_mine", 's'), ("file_load_new", 'd')],
+            (None, false) => &[("file_retry", 's')],
+            (Some(Others::Gone), true) => &[("file_save_again", 's'), ("file_do_not_save", 'd'), ("cancel", 'c')],
+            (Some(Others::Changed), true) => &[("file_keep_mine", 's'), ("file_do_not_save", 'd'), ("cancel", 'c')],
+            (None, true) => &[("save", 's'), ("file_do_not_save", 'd'), ("cancel", 'c')],
+        };
+        let place = Rect::from_min_max(rect.min + Vec2::new(MARGIN, 4.0), rect.max - Vec2::new(MARGIN, 0.0));
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(place).id_salt("file-bar").layout(Layout::top_down(Align::Min)));
+        let mut done = None;
+        card(false).inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(&mut inner, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+            let color = if self.problem.is_some() && self.others.is_none() { error_color() } else { fg() };
+            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(color)).selectable(false).wrap());
+            ui.horizontal_wrapped(|ui| {
+                for (key, what) in buttons {
+                    if small_button(ui, t(lang, key), true).clicked() {
+                        done = Some(*what);
+                    }
+                }
+            });
+        });
+        let mut saved = false;
+        match done {
+            Some('s') => saved = self.save(self.others.is_some()),
+            Some('d') => self.discard(),
+            Some(_) => self.next = None,
+            None => {}
+        }
+        if done.is_some() {
+            ui.ctx().request_repaint();
+        }
+        (inner.min_rect().height() + 8.0, saved)
+    }
+
+    /// `undoable`: the model has changed it, and that can still be undone. Returns whether it was saved, and whether to close it.
+    fn show(&mut self, ui: &mut Ui, rect: Rect, undoable: bool, lang: Lang) -> (bool, bool) {
+        let ctx = ui.ctx().clone();
+        if self.looked.elapsed() >= EVERY {
+            self.look();
+        }
+        ctx.request_repaint_after(EVERY);
+        if self.fresh {
+            let mut state = egui::text_edit::TextEditState::default();
+            let settings = egui::util::undoer::Settings { max_undos: (UNDO / self.text.len().max(1)).clamp(10, 100), ..Default::default() };
+            state.set_undoer(egui::util::undoer::Undoer::with_settings(settings));
+            state.store(&ctx, field());
+            fonts_for(&ctx, &self.text);
+            self.fresh = false;
+        }
+        let dirty = self.unsaved();
+        let (head, mut right, closed) = changes::paper(ui, rect, "file", t(lang, "file_close"));
+        let mut saved = false;
+        if let Some((why, _)) = &self.locked {
+            let hint = match why {
+                Locked::Shape => "file_locked_shape",
+                Locked::Size => "file_locked_size",
+                Locked::Own => "file_locked_own",
+            };
+            let label = egui::Label::new(RichText::new(t(lang, "file_read_only")).size(12.5).color(fg3())).selectable(false);
+            right.add(label).on_hover_text(t(lang, hint));
+        } else {
+            let keys = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+            let mut save = ctx.input_mut(|i| i.consume_shortcut(&keys)) && dirty;
+            if dirty {
+                let hint = if undoable { format!("Ctrl+S\n{}", t(lang, "file_save_hint")) } else { "Ctrl+S".into() };
+                if text_button(&mut right, t(lang, "save"), accent()).on_hover_text(hint).clicked() {
+                    save = true;
+                    ctx.memory_mut(|m| m.request_focus(field()));
+                }
+            }
+            if save {
+                saved = self.save(false);
+                ctx.request_repaint();
+            }
+        }
+        let end = changes::title(ui, head, right.min_rect().left() - 14.0 - if dirty { 14.0 } else { 0.0 }, &self.path);
+        if dirty {
+            ui.painter().circle_filled(Pos2::new(end + 10.0, head.center().y + 1.0), 3.0, accent());
+        }
+
+        let mut list = Rect::from_min_max(Pos2::new(rect.left() + 1.0, head.bottom() + 4.0), rect.max - Vec2::new(2.0, 2.0));
+        let (height, kept) = self.bar(ui, Rect::from_min_max(Pos2::new(rect.left(), head.bottom()), rect.max), lang);
+        saved |= kept;
+        list.min.y += height;
+        if let Some((_, lines)) = &mut self.locked {
+            lines.show(ui, list, ("file-lines", &self.path), lang);
+            self.keyboard = false;
+        } else {
+            self.write(ui, list);
+        }
+        (saved, closed)
+    }
+
+    fn write(&mut self, ui: &mut Ui, list: Rect) {
+        let ctx = ui.ctx().clone();
+        // Escape is not for what the model is doing: at most, for the question there is here
+        if self.keyboard && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.next = None;
+            ctx.memory_mut(|m| m.request_focus(field())); // (egui takes it away)
+        }
+        let is_tab = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. } if modifiers.is_none());
+        if self.keyboard && ctx.input(|i| i.events.iter().any(is_tab)) {
+            if let Some(wide) = spaces(&self.text) {
+                ctx.input_mut(|i| i.events.iter_mut().filter(|e| is_tab(e)).for_each(|e| *e = egui::Event::Text(wide.into())));
+            }
+        }
+        let (font, letter) = changes::letters(ui);
+        let font = FontId::new(font.size, low_code());
+        let gutter = changes::gutter(self.text.bytes().filter(|b| *b == b'\n').count() + 1, letter);
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(list).id_salt("file").layout(Layout::top_down(Align::Min)));
+        inner.visuals_mut().clip_rect_margin = 0.0;
+        inner.visuals_mut().text_cursor.stroke.color = accent();
+        egui::ScrollArea::vertical().id_salt(("file", &self.path)).auto_shrink([false, false]).show(&mut inner, |ui| {
+            let all = ui.available_rect_before_wrap();
+            let place = Rect::from_min_max(all.min + Vec2::new(gutter + 16.0, 0.0), Pos2::new(all.right() - 12.0, all.bottom()));
+            let mut column = ui.new_child(egui::UiBuilder::new().max_rect(place).id_salt("file-text").layout(Layout::top_down(Align::Min)));
+            let mut layout = |ui: &Ui, text: &str, width: f32| {
+                let format = egui::TextFormat { font_id: font.clone(), color: fg(), line_height: Some(ROW), valign: Align::Center, ..Default::default() };
+                let mut job = egui::text::LayoutJob::single_section(text.into(), format);
+                job.wrap.max_width = width;
+                ui.fonts(|f| f.layout_job(raise_marks(job)))
+            };
+            let edit = egui::TextEdit::multiline(&mut self.text).id(field()).frame(false).margin(egui::Margin::ZERO).lock_focus(true);
+            let out = edit.desired_width(place.width()).min_size(Vec2::new(0.0, list.height())).layouter(&mut layout).show(&mut column);
+            if out.response.changed() {
+                fonts_for(&ctx, &self.text);
+                self.problem = None;
+            }
+            self.keyboard = out.response.has_focus();
+            ui.advance_cursor_after_rect(column.min_rect());
+
+            let (seen, top) = (ui.clip_rect(), out.galley_pos.y);
+            let (mut number, mut begins, mut wanted) = (1, true, None);
+            for row in &out.galley.rows {
+                if begins {
+                    if self.go_to == Some(number) {
+                        wanted = Some(row.rect.translate(out.galley_pos.to_vec2()));
+                    }
+                    let y = top + row.rect.center().y;
+                    if y > seen.top() - ROW && y < seen.bottom() + ROW {
+                        ui.painter().text(Pos2::new(all.left() + gutter - 10.0, y), Align2::RIGHT_CENTER, number, FontId::monospace(11.0), fg3());
+                    }
+                    number += 1;
+                }
+                begins = row.ends_with_newline;
+            }
+            if let Some(line) = self.go_to.take() {
+                if let Some(rect) = wanted {
+                    ui.scroll_to_rect(rect, Some(Align::Center));
+                }
+                let at: usize = self.text.split('\n').take(line.saturating_sub(1)).map(|l| l.chars().count() + 1).sum();
+                let at = egui::text::CCursor::new(at.min(self.text.chars().count()));
+                let mut state = out.state;
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(at)));
+                state.store(&ctx, field());
+                ctx.memory_mut(|m| m.request_focus(field()));
+                self.keyboard = true;
+                ctx.request_repaint();
+            }
+        });
+    }
+}
+
+/// What the Tab key writes in a file that is indented with spaces. None: the tab itself.
+fn spaces(text: &str) -> Option<&'static str> {
+    if text.lines().any(|l| l.starts_with('\t')) {
+        return None;
+    }
+    let least = text.lines().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start_matches(' ').len()).filter(|n| *n > 1).min()?;
+    Some(if least == 2 { "  " } else { "    " })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn what_the_tab_key_writes() {
+        for (text, wide) in [("a\n  b\n    c\n", Some("  ")), ("a\n    b\n        c\n", Some("    ")), ("a\n\tb\n", None), ("a\nb\n", None), ("/*\n * a\n */\n    b\n", Some("    ")), ("", None)] {
+            assert_eq!(super::spaces(text), wide, "{text:?}");
+        }
+    }
+}
+
+impl ChatView {
+    /// Opens a file of the folder beside the chat. `line`: to change it from there on.
+    pub(super) fn open_file(&mut self, path: &str, line: Option<usize>, chat_width: f32) {
+        let Some(folder) = self.folder.clone() else { return };
+        if self.editor.as_ref().is_some_and(|e| e.path == path && e.is_of(Some(&folder))) {
+            return;
+        }
+        if !self.can_leave_file(|| Next::Open(path.into())) {
+            return;
+        }
+        match Editor::open(&folder, path, line) {
+            Ok(editor) => {
+                self.make_room(chat_width);
+                (self.editor, self.changes, self.refused) = (Some(editor), None, None);
+            }
+            Err(e) => {
+                let key = match e {
+                    Unreadable::Missing => "folder_file_missing",
+                    Unreadable::TooLarge => "folder_file_large",
+                    Unreadable::NotText => "folder_file_not_text",
+                };
+                self.refused = Some(self.t(key).replace("{file}", path.rsplit('/').next().unwrap_or(path)));
+            }
+        }
+    }
+
+    /// Whether nothing is lost if the open file goes away. Otherwise it asks, and `next` comes after the answer.
+    pub(super) fn can_leave_file(&mut self, next: impl FnOnce() -> Next) -> bool {
+        match self.editor.as_mut().filter(|e| e.unsaved()) {
+            Some(e) => {
+                e.next = Some(next());
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// The app is going to close: if there is something to save it has to wait, and the question is in this window.
+    pub fn has_to_wait(&mut self) -> bool {
+        !self.can_leave_file(|| Next::Nothing)
+    }
+
+    /// Draws the file in what the window has at the left of the chat. Returns the width it takes.
+    pub(super) fn file_panel(&mut self, ui: &mut Ui, room: Rect) -> f32 {
+        let Some(mut editor) = self.editor.take() else { return 0.0 };
+        // (with something to save, it stays although the chat is in another folder)
+        if !editor.unsaved() && !editor.is_of(self.folder.as_ref()) {
+            ui.ctx().request_repaint();
+            return 0.0;
+        }
+        let Some(width) = self.panel_width(ui, room) else {
+            self.editor = Some(editor);
+            return 0.0;
+        };
+        let rect = Rect::from_min_size(room.min, Vec2::new(width, room.height()));
+        let here = editor.is_of(self.folder.as_ref());
+        let steps = || self.messages.iter().flat_map(|m| &m.steps).filter(|s| here && !s.failed && s.path == editor.path);
+        let (known, undoable) = (steps().next().is_some(), steps().any(|s| s.change.is_some() && !s.undone));
+        let (saved, closed) = editor.show(ui, rect, undoable, self.server.lang);
+        if saved {
+            if known {
+                self.edited.insert(editor.path.clone());
+            }
+            self.tree.stale();
+            self.repo_stale = true;
+        }
+        if closed {
+            editor.next = Some(Next::Close);
+            ui.ctx().request_repaint();
+        }
+        let next = if editor.unsaved() { None } else { editor.next.take() };
+        self.editor = Some(editor);
+        if let Some(next) = next {
+            ui.ctx().request_repaint();
+            match next {
+                Next::Close => self.editor = None,
+                Next::Open(path) => self.open_file(&path, None, 0.0),
+                Next::See(change) => (self.editor, self.changes) = (None, Some(changes::Shown::new(change))),
+                Next::Window => self.close_now = true,
+                Next::Nothing => {}
+            }
+        }
+        width
+    }
+
+    /// The keyboard is in the file, and not in the chat.
+    pub(super) fn writes_in_file(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.keyboard)
+    }
+}

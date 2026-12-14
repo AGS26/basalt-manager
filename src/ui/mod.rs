@@ -116,6 +116,11 @@ pub(crate) fn raise_marks(mut job: egui::text::LayoutJob) -> egui::text::LayoutJ
     job
 }
 
+/// The letters of the code, a bit lower: egui puts them at the top of a row that is taller, and its cursor takes all of it.
+pub(crate) fn low_code() -> FontFamily {
+    FontFamily::Name("code-low".into())
+}
+
 /// Bit `i`: the text needs `SCRIPTS[i]`.
 fn scripts(text: &str) -> u8 {
     if text.is_ascii() {
@@ -195,6 +200,16 @@ fn load_fonts(ctx: &egui::Context, scripts: u8) {
         high.iter_mut().filter(|n| **n == name).for_each(|n| *n = up.clone());
     }
     fonts.families.insert(high_marks(), high);
+    // the letters of the code in the middle of their row, for the field where it is written
+    let low = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default().into_iter().filter_map(|name| {
+        let font = fonts.font_data.get(&name)?;
+        let tweak = egui::FontTweak { y_offset_factor: font.tweak.y_offset_factor + 0.16, ..font.tweak };
+        let low = FontData { tweak, ..(**font).clone() };
+        fonts.font_data.insert(format!("{name}-low"), Arc::new(low));
+        Some(format!("{name}-low"))
+    });
+    let low = low.collect();
+    fonts.families.insert(low_code(), low);
     let mut semi: Vec<String> = vec![];
     if fonts.font_data.contains_key("ui-semibold") {
         semi.push("ui-semibold".into());

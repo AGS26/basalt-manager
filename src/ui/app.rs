@@ -3,6 +3,8 @@
 
 #[path = "chat.rs"]
 mod chat_window;
+#[path = "first.rs"]
+mod first;
 #[path = "models.rs"]
 mod models;
 #[path = "results.rs"]
@@ -159,6 +161,10 @@ pub struct BasaltApp {
     downloading: Option<PathBuf>,
     /// Model chosen while Basalt runs, waiting for a yes to start again with it.
     switching: Option<String>,
+    /// What waits for the question of the first start with a model.
+    first: Option<first::First>,
+    /// The test was chosen there: Basalt starts when its results are seen.
+    then_start: bool,
     /// The context recommended for the model in this computer.
     best_context: Option<u64>,
     /// What the context limit was last calculated for.
@@ -333,6 +339,8 @@ impl BasaltApp {
             installed: None,
             downloading: None,
             switching: None,
+            first: None,
+            then_start: cfg!(debug_assertions) && show_results && std::env::var_os("MAGMA_FIRST_DEMO").is_some(),
             best_context: None,
             limit_for: String::new(),
             show_notice: false,
@@ -1514,7 +1522,10 @@ impl eframe::App for BasaltApp {
             self.follow_tray();
             super::tray::refresh(&self.ctrl);
             if super::tray::QUIT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                self.quitting = true;
+                self.quitting = !self.unsaved_file(ctx, &snap);
+            }
+            if super::tray::START_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) && !snap.phase.active() {
+                self.start(&snap);
             }
             self.chat_wanted |= super::tray::CHAT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst);
         }
@@ -1621,6 +1632,17 @@ impl BasaltApp {
         ctx.request_repaint();
     }
 
+    /// There is a file in the chat that is not saved: instead of closing the app, the chat comes to the front and asks.
+    fn unsaved_file(&mut self, ctx: &egui::Context, snap: &Snapshot) -> bool {
+        let has_to_wait = |c: &Chat| c.view.lock().unwrap_or_else(|e| e.into_inner()).has_to_wait();
+        let wait = self.chat.as_ref().is_some_and(has_to_wait);
+        if wait {
+            self.open_chat(ctx, snap);
+            ctx.request_repaint_of(chat_window::id());
+        }
+        wait
+    }
+
     fn chat_window(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         let loading = snap.phase == Phase::Starting;
         let loaded = std::mem::replace(&mut self.was_loading, loading) && snap.phase == Phase::Running;
@@ -1670,6 +1692,7 @@ impl BasaltApp {
                 }
             }
             Some(chat_window::Want::Use(path, context)) => self.use_from_chat(&path, context, snap),
+            Some(chat_window::Want::Start) => self.start(snap),
             None => {}
         }
     }
@@ -1709,6 +1732,9 @@ impl BasaltApp {
         let up = matches!(snap.phase, Phase::Running | Phase::Idle);
         if snap.phase.active() && !up {
             return; // starting, stopping or testing
+        }
+        if self.asks_first(path) {
+            return self.ask_first(first::First::Chat(path.into(), context));
         }
         if up {
             self.ctrl.send(Cmd::Stop);
@@ -1985,6 +2011,10 @@ impl BasaltApp {
                 _ => "leave", // no tray (Linux, for now)
             }
         };
+        if action != "tray" && self.unsaved_file(ctx, snap) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
         match action {
             "tray" => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2018,7 +2048,7 @@ impl BasaltApp {
     fn advance_update(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         match self.upd.state() {
             updater::State::Available(..) => self.upd.download(),
-            updater::State::Ready(_) if self.can_restart(snap) => {
+            updater::State::Ready(_) if self.can_restart(snap) && !self.unsaved_file(ctx, snap) => {
                 if self.upd.install().is_ok() {
                     self.allow_close = true;
                     #[cfg(windows)]
@@ -2235,7 +2265,7 @@ impl BasaltApp {
             combo.response.on_hover_text(tip);
         });
         if let Some(path) = chosen {
-            if snap.phase.active() {
+            if snap.phase.active() && !self.asks_first(&path) {
                 self.switching = Some(path); // asks first
             } else {
                 let pack = crate::memory::read_pack(std::path::Path::new(&path));
@@ -2328,7 +2358,11 @@ impl BasaltApp {
                 self.open_models(); // there is nothing to start: choose or download one
                 return;
             }
-            self.ctrl.send(if primary { Cmd::Start } else { Cmd::Stop });
+            if primary {
+                self.start(snap);
+            } else {
+                self.ctrl.send(Cmd::Stop);
+            }
         }
     }
 
@@ -2686,6 +2720,7 @@ impl BasaltApp {
         let can = !snap.phase.active() && !self.quitting && !snap.probing && snap.problems.is_empty();
         let hint = self.t(if snap.phase.active() { "test_needs_stop" } else { "test_hint" });
         if button(ui, can).on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
+            self.then_start = false;
             self.ctrl.send(Cmd::Test);
         }
     }
@@ -2810,6 +2845,12 @@ impl BasaltApp {
     }
 
     fn windows(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        #[cfg(debug_assertions)]
+        if self.snapshot.is_some() {
+            // MAGMA_FIRST_DEMO=chosen, or the path of another model
+            self.first = std::env::var("MAGMA_FIRST_DEMO").ok().map(|d| if d == "chosen" { first::First::Chosen } else { first::First::Another(d) });
+        }
+        self.first_window(ctx, snap);
         // another model was chosen with Basalt running
         if let Some(path) = self.switching.clone() {
             let name = config::file_name(&path).trim_end_matches(".basalt").to_string();

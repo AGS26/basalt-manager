@@ -12,8 +12,12 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 /// "Quit and stop Basalt" requested from the tray: the window sees it on its next update.
 pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Start a model for the first time, for which there is a question in the window.
+pub static START_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// The same for opening the chat.
 pub static CHAT_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// The chat has a file that is not saved: the app cannot just go away.
+pub static UNSAVED: AtomicBool = AtomicBool::new(false);
 
 struct TrayState {
     icon: TrayIcon,
@@ -107,6 +111,7 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
         match id.0.as_str() {
             "startstop" => match ctrl.phase() {
                 Phase::Running | Phase::Starting | Phase::Idle => ctrl.send(Cmd::Stop),
+                Phase::Stopped | Phase::Error if cfg.is_new(&cfg.model) => START_REQUESTED.store(true, Ordering::SeqCst),
                 Phase::Stopped | Phase::Error => ctrl.send(Cmd::Start),
                 Phase::Stopping | Phase::Testing => {}
             },
@@ -118,7 +123,7 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
                 platform::copy_text(&format!("{}/v1", cfg.shared_url()));
             }
             "quit" => {
-                if ctrl.phase().active() {
+                if ctrl.phase().active() || UNSAVED.load(Ordering::SeqCst) {
                     // the window shows up, stops Basalt and closes itself
                     QUIT_REQUESTED.store(true, Ordering::SeqCst);
                     platform::show_window(hwnd);

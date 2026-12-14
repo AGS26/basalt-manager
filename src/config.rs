@@ -51,6 +51,8 @@ pub struct Config {
     pub auto: Option<AutoRec>,
     /// What real starts taught the memory estimate, per model file name (written by the app).
     pub memory: std::collections::BTreeMap<String, crate::memory::Learned>,
+    /// Models that were started without the test that is offered the first time, per file name.
+    pub started: std::collections::BTreeSet<String>,
     /// Folder for the downloaded models; empty = that of the current model.
     pub models_dir: String,
     /// Settings left behind by the models used before, per file name: they come back with the model (written by the app).
@@ -529,6 +531,7 @@ impl Default for Config {
             autotest: AutotestCfg::default(),
             auto: None,
             memory: Default::default(),
+            started: Default::default(),
             models_dir: String::new(),
             models: Default::default(),
             setup: Default::default(),
@@ -785,6 +788,13 @@ impl Config {
             .filter(|f| f.starts_with("--") && own.iter().any(|a| flag_name(a) == *f))
             .map(String::from)
             .collect()
+    }
+
+    /// Nothing is known of that model in this computer: it has not started, its first start was not decided, and it has no test.
+    pub fn is_new(&self, path: &str) -> bool {
+        let name = file_name(path);
+        let auto = if name == file_name(&self.model) { self.auto.as_ref() } else { self.models.get(&name).and_then(|m| m.auto.as_ref()) };
+        !name.is_empty() && !self.started.contains(&name) && !self.memory.contains_key(&name) && auto.is_none_or(|a| a.source != "test")
     }
 
     /// API key clients must send, if one is configured (`--api-key-file`: first line of the file, or `--api-key`).
@@ -1389,6 +1399,17 @@ mod tests {
         c.use_model(&before.model);
         assert_eq!((c.auto.clone(), c.build_args(None)), (before.auto.clone(), before.build_args(None)));
         assert_eq!(offered(&c, "kv"), ["int8", "nvfp4", "k8v4", "fp16"]);
+        // the first start is only asked about once, and not of what has been measured
+        let mut first = c.clone();
+        let gemma = at("Gemma-4-12B-it-F8.basalt");
+        assert!(first.is_new(&gemma) && !first.is_new(&first.model) && !first.is_new(""), "the one in use has a test");
+        first.use_model(&gemma);
+        assert!(first.is_new(&gemma) && !first.is_new(&before.model), "the test of the other one is kept with it");
+        first.started.insert(file_name(&gemma));
+        assert!(!first.is_new("elsewhere/Gemma-4-12B-it-F8.basalt"));
+        first.started.clear();
+        first.memory.insert(file_name(&gemma), Default::default());
+        assert!(!first.is_new(&gemma), "it has started here before");
         // the same file in another folder keeps everything
         c.use_model("elsewhere/Qwen4-35B-A3B-NVFP4.basalt");
         assert_eq!(value(&c, "alias"), "qwen4");

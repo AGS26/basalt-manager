@@ -7,7 +7,7 @@ use crate::folder::{self, Change, Line};
 pub(super) const WIDTH: f32 = 480.0;
 /// With less than this there is nothing to see.
 pub(super) const LEAST: f32 = 240.0;
-const ROW: f32 = 19.0;
+pub(super) const ROW: f32 = 19.0;
 const AROUND: usize = 6;
 
 pub(super) fn added() -> Color32 {
@@ -45,17 +45,66 @@ pub(super) fn line(ui: &Ui, row: Rect, kind: char, sign_x: f32) -> Color32 {
 /// The change that is being looked at.
 pub(super) struct Shown {
     pub change: Arc<Change>,
-    /// Width of the chat when it opened: what the window has besides is for this.
-    pub chat_width: f32,
-    pub opened: Instant,
     /// The whole file, and not only what is around what changed.
     whole: bool,
-    lines: Vec<Line>,
+    lines: Lines,
     new: usize,
     gone: usize,
+}
+
+/// Lines with their numbers, of which only those that are seen are laid out.
+pub(super) struct Lines {
+    lines: Vec<Line>,
     /// Where each line begins, and the end of the last one, in a column this wide: a long one takes several rows.
     tops: Vec<f32>,
     fitted: f32,
+}
+
+/// The letters of the code, and the width that one takes in a line: the one of the font, to whole pixels.
+pub(super) fn letters(ui: &Ui) -> (FontId, f32) {
+    let font = FontId::monospace(12.5);
+    let width = ui.painter().layout_no_wrap("0".repeat(100), font.clone(), fg()).size().x / 100.0;
+    (font, width)
+}
+
+/// Room for the numbers of the lines, the largest of which is this one.
+pub(super) fn gutter(last: usize, letter: f32) -> f32 {
+    last.to_string().len().max(3) as f32 * letter + 20.0
+}
+
+/// How much lower a text has to be in a row: egui puts the letters at the top of a taller one.
+fn down(ui: &Ui, font: &FontId) -> f32 {
+    ((ROW - ui.fonts(|f| f.row_height(font))) / 2.0).round()
+}
+
+/// The background of what goes between the folder and the chat, and its head, with a cross. Returns the head, what it has from the
+/// cross to the left, and whether the cross was clicked.
+pub(super) fn paper(ui: &mut Ui, rect: Rect, id: &str, close: &str) -> (Rect, Ui, bool) {
+    ui.painter().rect_filled(rect, 0.0, side());
+    ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0f32, rule()));
+    // the same head as the folder. The line under that of the chat is its context: there is none here
+    let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), TITLE_H));
+    if ui.interact(head, egui::Id::new((id, "drag")), Sense::click_and_drag()).drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    let head = Rect::from_min_max(head.min + Vec2::new(MARGIN, 0.0), head.max - Vec2::new(9.0, 0.0));
+    let mut right = ui.new_child(egui::UiBuilder::new().max_rect(head).id_salt((id, "head")).layout(Layout::right_to_left(Align::Center)));
+    right.spacing_mut().item_spacing.x = 10.0;
+    let (cross, resp) = right.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    tree::cross(&right, cross.center(), if resp.hovered() { accent() } else { fg3() });
+    let closed = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(close).clicked();
+    (head, right, closed)
+}
+
+/// The name of the file in that head, no further than `end`. Returns where it ends.
+pub(super) fn title(ui: &mut Ui, head: Rect, end: f32, path: &str) -> f32 {
+    let mut name = egui::text::LayoutJob::simple_singleline(path.rsplit('/').next().unwrap_or(path).into(), semibold(13.5), fg());
+    name.wrap = egui::text::TextWrapping::truncate_at_width((end - head.left()).max(20.0));
+    let name = ui.painter().layout_job(name);
+    let place = Rect::from_min_size(Pos2::new(head.left(), head.center().y - name.size().y / 2.0), name.size());
+    ui.painter().galley(place.min, name, fg());
+    ui.interact(place, egui::Id::new("changes-name"), Sense::hover()).on_hover_text(path);
+    place.right()
 }
 
 /// Columns of its indentation, that the rows of a long line keep: no more than half of the room.
@@ -74,13 +123,15 @@ fn rows_of(ui: &Ui, text: &str, indent: usize, font: &FontId, color: Color32, wi
 pub(super) enum Clicked {
     Close,
     Undo,
+    /// The file as it is now, to change it, from this line on.
+    Edit(usize),
     /// The change before it in the conversation, or the one after it.
     Move(isize),
 }
 
 impl Shown {
-    pub fn new(change: Arc<Change>, chat_width: f32) -> Self {
-        let mut s = Shown { change, chat_width, opened: Instant::now(), whole: false, lines: vec![], new: 0, gone: 0, tops: vec![], fitted: 0.0 };
+    pub fn new(change: Arc<Change>) -> Self {
+        let mut s = Shown { change, whole: false, lines: Lines::new(vec![]), new: 0, gone: 0 };
         s.read();
         s
     }
@@ -92,9 +143,21 @@ impl Shown {
     }
 
     fn read(&mut self) {
-        (self.lines, self.new, self.gone) = folder::difference(&self.change, (!self.whole).then_some(AROUND));
-        self.lines.iter_mut().filter(|l| l.text.contains('\t')).for_each(|l| l.text = l.text.replace('\t', "    "));
-        self.fitted = 0.0;
+        let lines;
+        (lines, self.new, self.gone) = folder::difference(&self.change, (!self.whole).then_some(AROUND));
+        self.lines = Lines::new(lines);
+    }
+}
+
+impl Lines {
+    pub fn new(mut lines: Vec<Line>) -> Self {
+        lines.iter_mut().filter(|l| l.text.contains('\t')).for_each(|l| l.text = l.text.replace('\t', "    "));
+        Lines { lines, tops: vec![], fitted: 0.0 }
+    }
+
+    /// A whole file, to read it.
+    pub fn of(text: &str) -> Self {
+        Self::new(text.lines().enumerate().map(|(i, l)| Line { kind: ' ', number: i + 1, text: l.into() }).collect())
     }
 
     /// Works out the rows of each line for that width, if it is another one.
@@ -120,82 +183,17 @@ impl Shown {
         self.tops.push(y);
     }
 
-    /// `at`: which one it is, and of how many. `undo`: whether it can be undone, or None if it already was.
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect, path: &str, at: (usize, usize), undo: Option<bool>, lang: Lang) -> Option<Clicked> {
-        let mut clicked = None;
-        ui.painter().rect_filled(rect, 0.0, side());
-        ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0f32, rule()));
-
-        // the same head as the folder. The line under that of the chat is its context: there is none here
-        let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), TITLE_H));
-        if ui.interact(head, egui::Id::new("changes-drag"), Sense::click_and_drag()).drag_started_by(egui::PointerButton::Primary) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-        let head = Rect::from_min_max(head.min + Vec2::new(MARGIN, 0.0), head.max - Vec2::new(9.0, 0.0));
-        let mut right = ui.new_child(egui::UiBuilder::new().max_rect(head).id_salt("changes-head").layout(Layout::right_to_left(Align::Center)));
-        right.spacing_mut().item_spacing.x = 10.0;
-        let (cross, resp) = right.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-        tree::cross(&right, cross.center(), if resp.hovered() { accent() } else { fg3() });
-        if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t(lang, "diff_close")).clicked() {
-            clicked = Some(Clicked::Close);
-        }
-        match undo {
-            Some(true) => {
-                if text_button(&mut right, t(lang, "folder_undo"), fg2()).clicked() {
-                    clicked = Some(Clicked::Undo);
-                }
-            }
-            Some(false) => {}
-            None => {
-                right.add(egui::Label::new(RichText::new(t(lang, "folder_undone")).size(12.5).color(fg3())).selectable(false));
-            }
-        }
-        if at.1 > 1 {
-            right.spacing_mut().item_spacing.x = 4.0;
-            for (by, open) in [(1, at.0 < at.1), (-1, at.0 > 1)] {
-                let (place, resp) = right.allocate_exact_size(Vec2::new(18.0, 24.0), if open { Sense::click() } else { Sense::hover() });
-                let color = match (open, resp.hovered()) {
-                    (false, _) => alpha(fg3(), 110),
-                    (_, true) => accent(),
-                    _ => fg2(),
-                };
-                let x = by as f32 * 2.5;
-                let points = [(-x, -5.0), (x, 0.0), (-x, 5.0)].map(|(x, y)| place.center() + Vec2::new(x, y));
-                right.painter().add(egui::Shape::line(points.to_vec(), Stroke::new(1.5f32, color)));
-                let resp = if open { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
-                if resp.on_hover_text(t(lang, if by > 0 { "diff_next" } else { "diff_before" })).clicked() {
-                    clicked = Some(Clicked::Move(by));
-                }
-                if by > 0 {
-                    right.add(egui::Label::new(RichText::new(format!("{}/{}", at.0, at.1)).size(12.0).color(fg3())).selectable(false));
-                }
-            }
-        }
-        let room = right.min_rect().left() - 14.0 - head.left();
-        let amounts = ui.painter().layout_job(amounts(self.new, self.gone, 12.5));
-        let mut name = egui::text::LayoutJob::simple_singleline(path.rsplit('/').next().unwrap_or(path).into(), semibold(13.5), fg());
-        name.wrap = egui::text::TextWrapping::truncate_at_width((room - amounts.size().x - 10.0).max(20.0));
-        let name = ui.painter().layout_job(name);
-        let place = Rect::from_min_size(Pos2::new(head.left(), head.center().y - name.size().y / 2.0), name.size());
-        ui.painter().galley(place.min, name, fg());
-        ui.interact(place, egui::Id::new("changes-name"), Sense::hover()).on_hover_text(path);
-        ui.painter().galley(Pos2::new(place.right() + 10.0, head.center().y - amounts.size().y / 2.0), amounts, fg3());
-
-        let font = FontId::monospace(12.5);
-        let letter = ui.fonts(|f| f.glyph_width(&font, '0'));
-        let digits = self.lines.iter().map(|l| l.number).max().unwrap_or(1).to_string().len().max(3);
-        let gutter = digits as f32 * letter + 20.0;
-        let list = Rect::from_min_max(Pos2::new(rect.left() + 1.0, head.bottom() + 4.0), rect.max - Vec2::new(2.0, 2.0));
+    /// Returns whether the lines that are missing were asked for.
+    pub fn show(&mut self, ui: &mut Ui, list: Rect, id: impl std::hash::Hash, lang: Lang) -> bool {
+        let (font, letter) = letters(ui);
+        let gutter = gutter(self.lines.iter().map(|l| l.number).max().unwrap_or(1), letter);
         let room = (list.width() - gutter - 16.0 - 12.0).max(60.0);
         self.fit(ui, &font, letter, room);
         let columns = (room / letter) as usize;
-        // (egui puts the letters at the top of a taller row: level with the number and the sign)
-        let down = ((ROW - ui.fonts(|f| f.row_height(&font))) / 2.0).round();
+        let down = down(ui, &font);
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(list).id_salt("changes").layout(Layout::top_down(Align::Min)));
         inner.visuals_mut().clip_rect_margin = 0.0; // not over the line that separates it from the chat
         let mut all = false;
-        // (each one begins at its top)
-        let id = ("changes", Arc::as_ptr(&self.change) as usize);
         egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show_viewport(&mut inner, |ui, seen| {
             let height = self.tops.last().copied().unwrap_or(0.0);
             let (whole, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
@@ -222,6 +220,59 @@ impl Shown {
                 ui.painter().galley(Pos2::new(row.left() + gutter + 16.0 + indent as f32 * letter, row.top() + down), code, color);
             }
         });
+        all
+    }
+}
+
+impl Shown {
+    /// `at`: which one it is, and of how many. `undo`: whether it can be undone, or None if it already was. `edit`: whether the
+    /// file can be opened.
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, path: &str, at: (usize, usize), undo: Option<bool>, edit: bool, lang: Lang) -> Option<Clicked> {
+        let (head, mut right, closed) = paper(ui, rect, "changes", t(lang, "diff_close"));
+        let mut clicked = closed.then_some(Clicked::Close);
+        match undo {
+            Some(true) => {
+                if text_button(&mut right, t(lang, "folder_undo"), fg2()).clicked() {
+                    clicked = Some(Clicked::Undo);
+                }
+            }
+            Some(false) => {}
+            None => {
+                right.add(egui::Label::new(RichText::new(t(lang, "folder_undone")).size(12.5).color(fg3())).selectable(false));
+            }
+        }
+        if edit && text_button(&mut right, t(lang, "file_edit"), fg2()).on_hover_text(t(lang, "file_edit_hint")).clicked() {
+            let first = self.lines.lines.iter().find(|l| matches!(l.kind, '+' | '-')).map_or(1, |l| l.number);
+            clicked = Some(Clicked::Edit(first));
+        }
+        if at.1 > 1 {
+            right.spacing_mut().item_spacing.x = 4.0;
+            for (by, open) in [(1, at.0 < at.1), (-1, at.0 > 1)] {
+                let (place, resp) = right.allocate_exact_size(Vec2::new(18.0, 24.0), if open { Sense::click() } else { Sense::hover() });
+                let color = match (open, resp.hovered()) {
+                    (false, _) => alpha(fg3(), 110),
+                    (_, true) => accent(),
+                    _ => fg2(),
+                };
+                let x = by as f32 * 2.5;
+                let points = [(-x, -5.0), (x, 0.0), (-x, 5.0)].map(|(x, y)| place.center() + Vec2::new(x, y));
+                right.painter().add(egui::Shape::line(points.to_vec(), Stroke::new(1.5f32, color)));
+                let resp = if open { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
+                if resp.on_hover_text(t(lang, if by > 0 { "diff_next" } else { "diff_before" })).clicked() {
+                    clicked = Some(Clicked::Move(by));
+                }
+                if by > 0 {
+                    right.add(egui::Label::new(RichText::new(format!("{}/{}", at.0, at.1)).size(12.0).color(fg3())).selectable(false));
+                }
+            }
+        }
+        let amounts = ui.painter().layout_job(amounts(self.new, self.gone, 12.5));
+        let end = title(ui, head, right.min_rect().left() - 14.0 - amounts.size().x - 10.0, path);
+        ui.painter().galley(Pos2::new(end + 10.0, head.center().y - amounts.size().y / 2.0), amounts, fg3());
+
+        let list = Rect::from_min_max(Pos2::new(rect.left() + 1.0, head.bottom() + 4.0), rect.max - Vec2::new(2.0, 2.0));
+        // (each one begins at its top)
+        let all = self.lines.show(ui, list, ("changes", Arc::as_ptr(&self.change) as usize), lang);
         if all {
             self.whole = true;
             self.read();
@@ -239,15 +290,14 @@ mod tests {
     fn long_lines_take_the_rows_they_need() {
         let long = format!("        let x = {};\n", "some_name + ".repeat(20));
         let change = Arc::new(Change { before: Some("a\n".into()), after: format!("a\n{long}b\n") });
-        let mut shown = Shown::new(change, 440.0);
+        let mut shown = Shown::new(change).lines;
         let ctx = egui::Context::default();
         load_fonts(&ctx, 0);
         let mut heights = vec![];
         for width in [300.0, 600.0, 4000.0] {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let font = FontId::monospace(12.5);
-                    let letter = ui.fonts(|f| f.glyph_width(&font, '0'));
+                    let (font, letter) = letters(ui);
                     shown.fit(ui, &font, letter, width);
                     let indent = indent(&shown.lines[1].text, (width / letter) as usize);
                     let code = rows_of(ui, &shown.lines[1].text, indent, &font, fg(), width - indent as f32 * letter);
@@ -260,5 +310,33 @@ mod tests {
         assert!(heights[0] > heights[1] && heights[1] > heights[2], "{heights:?}");
         assert_eq!(heights[2], ROW);
         assert_eq!(indent(&" ".repeat(90), 40), 20, "there is always room for the code");
+    }
+
+    /// Those that only just fit, or do not, have the rows that they are drawn with.
+    #[test]
+    fn lines_as_long_as_the_room() {
+        let text: String = (20..80).map(|n| format!("  {}\n", "word, ".repeat(n)[..n].trim_end())).collect();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut lines = Lines::of(&text);
+            let ctx = egui::Context::default();
+            load_fonts(&ctx, 0);
+            ctx.set_pixels_per_point(scale);
+            let draw = |ui: &mut Ui| {
+                let (font, letter) = letters(ui);
+                lines.fit(ui, &font, letter, 408.0);
+                for (i, l) in lines.lines.iter().enumerate() {
+                    let drawn = rows_of(ui, &l.text, 2, &font, fg(), 408.0 - 2.0 * letter).size().y;
+                    // (the height of a row is also to whole pixels)
+                    assert!((lines.tops[i + 1] - lines.tops[i] - drawn).abs() < 1.0, "{scale}: {}", l.text.len());
+                }
+            };
+            let mut draw = Some(draw);
+            for _ in 0..2 {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| if ctx.pixels_per_point() == scale { if let Some(mut d) = draw.take() { d(ui) } });
+                });
+            }
+            assert!(draw.is_none());
+        }
     }
 }

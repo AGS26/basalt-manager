@@ -5,6 +5,8 @@
 mod markdown;
 #[path = "changes.rs"]
 mod changes;
+#[path = "edit.rs"]
+mod edit;
 #[path = "spaces.rs"]
 mod spaces;
 #[path = "tree.rs"]
@@ -529,6 +531,8 @@ pub(super) enum Want {
     Models,
     /// Start Basalt with this model and this context.
     Use(String, u64),
+    /// Start Basalt with the model there is, that may be a new one.
+    Start,
 }
 
 enum Choice {
@@ -565,6 +569,12 @@ pub(super) struct ChatView {
     /// The changes of a file, between the folder and the chat, and the width they have there.
     changes: Option<changes::Shown>,
     changes_width: f32,
+    /// A file of the folder, in the same place: there is only one of them.
+    editor: Option<edit::Editor>,
+    /// Width of the chat when that place opened, and when: what the window has besides is for it.
+    beside: (f32, Instant),
+    /// The window was going to close, and nothing is left to save.
+    close_now: bool,
     /// Height of the conversation the last time it was drawn.
     talk_height: f32,
     /// Width that the window has for the folder and for the changes, and how far from its place it had to stay to fit with them.
@@ -572,6 +582,8 @@ pub(super) struct ChatView {
     moved: f32,
     /// Files whose changes were undone, to tell the model.
     undone: BTreeSet<String>,
+    /// Files that it knew and the user has changed by hand, for the same.
+    edited: BTreeSet<String>,
     pub wants: Option<Want>,
     summary: Option<Summary>,
     /// Something to say that is not a problem, and since when it is seen.
@@ -724,10 +736,14 @@ impl ChatView {
             tree: Default::default(),
             changes: None,
             changes_width: 0.0,
+            editor: None,
+            beside: (0.0, Instant::now()),
+            close_now: false,
             talk_height: 0.0,
             sides: (0.0, 0.0),
             moved: 0.0,
             undone: BTreeSet::new(),
+            edited: BTreeSet::new(),
             wants: None,
             summary: None,
             tip: None,
@@ -812,10 +828,13 @@ impl ChatView {
         let text = std::mem::take(&mut self.input).trim().to_string();
         let mut question = Message::new(true, text);
         question.files = std::mem::take(&mut self.files);
-        if !self.undone.is_empty() {
-            let files = std::mem::take(&mut self.undone).into_iter().collect::<Vec<_>>().join(", ");
-            question.aside = self.t("folder_undone_note").replace("{files}", &files);
+        let mut notes = vec![];
+        for (files, key) in [(std::mem::take(&mut self.undone), "folder_undone_note"), (std::mem::take(&mut self.edited), "folder_edited_note")] {
+            if !files.is_empty() {
+                notes.push(self.t(key).replace("{files}", &files.into_iter().collect::<Vec<_>>().join(", ")));
+            }
         }
+        question.aside = notes.join("\n");
         self.messages.push(question);
         self.used_before = self.used;
         self.ask(ctx);
@@ -1006,8 +1025,14 @@ impl ChatView {
     /// The window grows to the left to make room for the folder and the changes, so that the chat does not move, and goes back
     /// without them.
     fn fit_the_sides(&mut self, ctx: &egui::Context) {
-        let wanted = (if self.folder.is_some() { tree::WIDTH } else { 0.0 }, if self.changes.is_some() { changes::WIDTH } else { 0.0 });
+        let wanted = (if self.folder.is_some() { tree::WIDTH } else { 0.0 }, if self.changes.is_some() || self.editor.is_some() { changes::WIDTH } else { 0.0 });
         let had = std::mem::replace(&mut self.sides, wanted);
+        let had_file = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(edit::field()), self.editor.is_some()));
+        if had_file && self.editor.is_none() {
+            // what there was to go back to in it
+            egui::text_edit::TextEditState::default().store(ctx, edit::field());
+            self.rest = true;
+        }
         if wanted == had || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
             return;
         }
@@ -1043,11 +1068,37 @@ impl ChatView {
     /// Opens the changes of a step beside the chat, or closes them if they are there.
     fn see(&mut self, message: usize, step: usize, chat_width: f32) {
         let Some(change) = self.messages.get(message).and_then(|m| m.steps.get(step)).and_then(|s| s.change.clone()) else { return };
+        if !self.can_leave_file(|| edit::Next::See(change.clone())) {
+            return;
+        }
+        self.make_room(chat_width);
+        self.editor = None;
         match &mut self.changes {
             Some(c) if Arc::ptr_eq(&c.change, &change) => self.changes = None,
             Some(c) => c.turn_to(change),
-            None => self.changes = Some(changes::Shown::new(change, chat_width)),
+            None => self.changes = Some(changes::Shown::new(change)),
         }
+    }
+
+    /// Something is going to open beside the chat, that has this width, if there is nothing there yet.
+    fn make_room(&mut self, chat_width: f32) {
+        if self.changes.is_none() && self.editor.is_none() {
+            self.beside = (chat_width, Instant::now());
+        }
+    }
+
+    /// Width of what is beside the chat. None: the window is still growing.
+    fn panel_width(&mut self, ui: &Ui, room: Rect) -> Option<f32> {
+        let mut width = room.width() - self.beside.0;
+        if width < changes::LEAST {
+            if self.beside.1.elapsed() < Duration::from_millis(300) {
+                ui.ctx().request_repaint();
+                return None;
+            }
+            width = (room.width() / 2.0).min(changes::WIDTH);
+        }
+        self.changes_width = width;
+        Some(width)
     }
 
     /// Draws them in what the window has at the left of the chat. Returns the width they take.
@@ -1060,21 +1111,15 @@ impl ChatView {
             ui.ctx().request_repaint();
             return 0.0;
         };
-        let mut width = room.width() - shown.chat_width;
-        if width < changes::LEAST {
-            if shown.opened.elapsed() < Duration::from_millis(300) {
-                ui.ctx().request_repaint(); // the window is still growing
-                self.changes = Some(shown);
-                return 0.0;
-            }
-            width = (room.width() / 2.0).min(changes::WIDTH);
-        }
-        self.changes_width = width;
+        let Some(width) = self.panel_width(ui, room) else {
+            self.changes = Some(shown);
+            return 0.0;
+        };
         let rect = Rect::from_min_size(room.min, Vec2::new(width, room.height()));
         let (m, s) = all[at];
         let step = &self.messages[m].steps[s];
         let undo = (!step.undone).then(|| self.can_undo().contains(&(m, s)));
-        match shown.show(ui, rect, &step.path, (at + 1, all.len()), undo, self.server.lang) {
+        match shown.show(ui, rect, &step.path, (at + 1, all.len()), undo, self.folder.is_some(), self.server.lang) {
             Some(changes::Clicked::Close) => {
                 ui.ctx().request_repaint();
                 return width;
@@ -1083,6 +1128,13 @@ impl ChatView {
                 if self.undo(m, s) {
                     self.store();
                 }
+            }
+            Some(changes::Clicked::Edit(line)) => {
+                let path = step.path.clone();
+                self.changes = Some(shown);
+                self.open_file(&path, Some(line), 0.0);
+                ui.ctx().request_repaint();
+                return width;
             }
             Some(changes::Clicked::Move(by)) => {
                 let to = all.get(at.wrapping_add_signed(by)).and_then(|(m, s)| self.messages[*m].steps[*s].change.clone());
@@ -1141,7 +1193,7 @@ impl ChatView {
         }
         let to_space = std::mem::take(&mut *self.to_space.lock().unwrap_or_else(|e| e.into_inner()));
         to_space.iter().for_each(|f| self.add_to_edited(f));
-        let pasting = ctx.input(|i| i.focused) && platform::pasting();
+        let pasting = ctx.input(|i| i.focused) && platform::pasting() && !self.writes_in_file();
         if pasting && !std::mem::replace(&mut self.pasting, pasting) {
             self.refused = None;
             self.paste();
@@ -1383,6 +1435,7 @@ impl ChatView {
         self.id = None;
         self.panel = None;
         self.undone.clear();
+        self.edited.clear();
         // the folder is still the one of the work in hand
         if let Some(f) = self.folder.take() {
             let copies = self.copies();
@@ -1485,6 +1538,7 @@ impl ChatView {
         self.focus = true;
         self.tree = Default::default();
         self.undone.clear();
+        self.edited.clear();
         Conversation {
             id: std::mem::replace(&mut self.id, new.id),
             messages: std::mem::replace(&mut self.messages, new.messages),
@@ -1542,7 +1596,13 @@ impl ChatView {
                 self.rect = Some(Rect::from_min_size(outer.min, inner.size()));
             }
         });
-        if ctx.input(|i| i.viewport().close_requested()) {
+        #[cfg(windows)]
+        super::super::tray::UNSAVED.store(self.editor.as_ref().is_some_and(edit::Editor::unsaved), Ordering::SeqCst);
+        let close = ctx.input(|i| i.viewport().close_requested()) || std::mem::take(&mut self.close_now);
+        if close && !self.can_leave_file(|| edit::Next::Window) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.request_repaint();
+        } else if close {
             // what had arrived stays for when it opens again
             self.finish();
             self.summary = None;
@@ -1563,10 +1623,12 @@ impl ChatView {
             let side = Rect::from_min_size(all.min, Vec2::new(tree::WIDTH.min(all.width() / 2.0), all.height()));
             let marks = folder::marks(self.messages.iter().flat_map(|m| &m.steps));
             let busy = self.busy();
-            match self.tree.show(ui, side, &folder, &marks, busy, self.server.lang) {
+            let open = self.editor.as_ref().map(|e| e.path.clone());
+            match self.tree.show(ui, side, &folder, &marks, open.as_deref(), busy, self.server.lang) {
                 Some(tree::Clicked::Close) => self.leave_space(),
                 Some(tree::Clicked::Write(on)) => self.let_write(on),
-                Some(tree::Clicked::File(path)) => {
+                Some(tree::Clicked::File(path)) => self.open_file(&path, None, all.width() - side.width()),
+                Some(tree::Clicked::Mention(path)) => {
                     if !self.input.is_empty() && !self.input.ends_with([' ', '\n']) {
                         self.input.push(' ');
                     }
@@ -1579,7 +1641,7 @@ impl ChatView {
             }
             all.min.x = side.right();
         }
-        all.min.x += self.changes_panel(ui, all);
+        all.min.x += if self.editor.is_some() { self.file_panel(ui, all) } else { self.changes_panel(ui, all) };
         self.title(ui, Rect::from_min_size(all.min, Vec2::new(all.width(), TITLE_H)));
         let rest = Rect::from_min_max(all.min + Vec2::new(0.0, TITLE_H), all.max);
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rest).layout(Layout::top_down(Align::Min)));
@@ -2094,7 +2156,13 @@ impl ChatView {
         };
         let stopped = matches!(self.server.phase, Phase::Stopped | Phase::Error);
         if notice_card(ui, &text, None, |ui| stopped && small_button(ui, self.t("start"), true).clicked()) {
-            self.ctrl.send(Cmd::Start);
+            let cfg = self.ctrl.config();
+            if cfg.is_new(&cfg.model) {
+                self.wants = Some(Want::Start);
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            } else {
+                self.ctrl.send(Cmd::Start);
+            }
         }
     }
 
@@ -2139,7 +2207,8 @@ impl ChatView {
         let ctx = ui.ctx().clone();
         let id = egui::Id::new("chat-input");
         // what is typed always goes to the field, also after a click somewhere else
-        if std::mem::take(&mut self.focus) || ctx.memory(|m| m.focused().is_none() && !m.any_popup_open()) {
+        // (but not while a file is being written)
+        if (std::mem::take(&mut self.focus) && !self.writes_in_file()) || ctx.memory(|m| m.focused().is_none() && !m.any_popup_open()) {
             ctx.memory_mut(|m| m.request_focus(id));
         }
         let focused = ctx.memory(|m| m.has_focus(id));
@@ -2356,6 +2425,22 @@ impl ChatView {
         if std::env::var("MAGMA_CHAT_DEMO").is_ok_and(|d| d.ends_with("diff")) {
             self.see(1, 4, SIZE.x);
         }
+        // folder-file, or with something to save: folder-file-ask, folder-file-others; or that can only be read: folder-file-locked
+        if let Some(how) = std::env::var("MAGMA_CHAT_DEMO").unwrap_or_default().strip_prefix("folder-file") {
+            if how == "-locked" {
+                let _ = std::fs::write(dir.join("README.md"), "# Shop\r\n\r\nTwo kinds of line ends.\n");
+            }
+            self.open_file(if how == "-locked" { "README.md" } else { "src/prices.ts" }, (how != "-locked").then_some(4), SIZE.x);
+            if let Some(e) = self.editor.as_mut().filter(|_| how != "-locked" && !how.is_empty()) {
+                e.text = e.text.replace("(s, l)", "(sum, line)").replace("s + l.price * l.amount", "sum + line.price * line.amount * (1 - (line.discount ?? 0))");
+                if how == "-others" {
+                    let _ = std::fs::write(dir.join("src/prices.ts"), "export {};\n");
+                    e.looked = Instant::now() - Duration::from_secs(5);
+                } else {
+                    self.can_leave_file(|| edit::Next::Close);
+                }
+            }
+        }
     }
 
     /// Something to see without Basalt (`--chat` with `--snapshot`): MAGMA_CHAT_DEMO=talk|thoughts|thinking|live|reading|files|history|incognito|error|stopped, or a
@@ -2534,6 +2619,7 @@ mod tests {
         ctx: egui::Context,
         view: ChatView,
         time: f64,
+        size: Vec2,
     }
 
     impl Drop for Window {
@@ -2554,7 +2640,7 @@ mod tests {
             let ctrl = Controller::new(cfg, Lang::En, std::sync::Arc::new(|| {}));
             static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let dir = std::env::temp_dir().join(format!("magma-test-chats-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::SeqCst))).join("chats");
-            let mut w = Window { ctx: egui::Context::default(), view: ChatView::new(ctrl, server, dir), time: 0.0 };
+            let mut w = Window { ctx: egui::Context::default(), view: ChatView::new(ctrl, server, dir), time: 0.0, size: SIZE };
             load_fonts(&w.ctx, 0);
             w.frame(vec![], Modifiers::NONE);
             w
@@ -2563,7 +2649,7 @@ mod tests {
         fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) {
             self.time += 0.05;
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 events,
                 modifiers,
@@ -2581,6 +2667,14 @@ mod tests {
 
         fn write(&mut self, text: &str) {
             self.frame(vec![Event::Text(text.into())], Modifiers::NONE);
+        }
+    }
+
+    fn click(w: &mut Window, pos: Pos2) {
+        w.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            w.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }], Modifiers::NONE);
         }
     }
 
@@ -2761,13 +2855,6 @@ mod tests {
         let mut w = Window::new(Phase::Running);
         talk(&mut w, "q1", "a1");
         // the name at the top asks the app for the models
-        let click = |w: &mut Window, pos: Pos2| {
-            w.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE);
-            for pressed in [true, false] {
-                let button = egui::PointerButton::Primary;
-                w.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }], Modifiers::NONE);
-            }
-        };
         click(&mut w, Pos2::new(30.0, 18.0));
         assert!(matches!(w.view.wants.take(), Some(Want::Models)));
         let row = |path: &str, current, context| ModelRow {
@@ -2908,6 +2995,166 @@ mod tests {
         // (git may still be looking at it)
         let gone = (0..100).any(|_| std::fs::remove_dir_all(&dir).is_ok() || { std::thread::sleep(Duration::from_millis(50)); false });
         assert!(gone);
+    }
+
+    /// A chat with a folder that has these files.
+    fn with_files(name: &str, files: &[(&str, &str)]) -> (Window, PathBuf) {
+        let mut w = Window::new(Phase::Running);
+        let dir = std::env::temp_dir().join(format!("magma-test-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        files.iter().for_each(|(path, text)| std::fs::write(dir.join(path), text).unwrap());
+        w.size.x += tree::WIDTH + changes::WIDTH;
+        w.view.attach(&dir);
+        w.frame(vec![], Modifiers::NONE);
+        (w, dir)
+    }
+
+    /// Where the text of the open file begins.
+    const FILE: Pos2 = Pos2::new(tree::WIDTH + 70.0, TITLE_H + 14.0);
+
+    #[test]
+    fn a_file_changed_by_hand() {
+        let (mut w, dir) = with_files("by-hand", &[("a.txt", "one\r\ntwo\r\n"), ("b.txt", "other\n"), ("c.bin", "\0\u{1}")]);
+        let on_disk = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let editor = |w: &Window| w.view.editor.as_ref().map(|e| (e.path.clone(), e.text.clone(), e.unsaved()));
+        let wait = |w: &mut Window| {
+            // (as if a second had gone by)
+            w.view.editor.as_mut().unwrap().looked = Instant::now() - Duration::from_secs(5);
+            w.frame(vec![], Modifiers::NONE);
+        };
+        // a click on its row opens it, and the keyboard stays in the chat until there is a click in the text
+        let row = |n: f32| Pos2::new(80.0, TITLE_H + 6.0 + 28.0 + 8.0 + 12.0 + 28.0 * n);
+        click(&mut w, row(0.0));
+        w.view.beside.0 = SIZE.x; // (this window is already as wide as it would become)
+        assert_eq!(editor(&w), Some(("a.txt".into(), "one\ntwo\n".into(), false)));
+        for _ in 0..3 {
+            w.frame(vec![], Modifiers::NONE);
+        }
+        w.write("hello");
+        assert_eq!((w.view.input.as_str(), editor(&w).unwrap().2), ("hello", false));
+        // the "+" at the end names it in the message, and does not open it
+        click(&mut w, Pos2::new(tree::WIDTH - 18.0, row(1.0).y));
+        assert_eq!((w.view.input.as_str(), editor(&w).unwrap().0.as_str()), ("hello b.txt ", "a.txt"));
+        click(&mut w, FILE);
+        w.write("X");
+        w.key(Key::Enter, Modifiers::NONE);
+        let (_, text, unsaved) = editor(&w).unwrap();
+        assert!(unsaved && text.contains("X\n") && w.view.input == "hello b.txt " && w.view.messages.is_empty(), "{text:?}");
+        // Escape does not stop the model, nor takes the keyboard away
+        w.view.messages = vec![Message::new(true, "q".into()), Message::new(false, "half".into())];
+        w.view.running = Some(Request::demo("", "half", None));
+        w.key(Key::Escape, Modifiers::NONE);
+        w.write("Y");
+        assert!(w.view.running.is_some() && editor(&w).unwrap().1.contains("X\nY"));
+        w.view.running = None;
+        // saved with the line ends it had
+        w.key(Key::S, Modifiers::COMMAND);
+        assert!(!editor(&w).unwrap().2 && on_disk("a.txt") == editor(&w).unwrap().1.replace('\n', "\r\n"));
+        // somebody else changes it: without anything to save, it is read again
+        std::fs::write(dir.join("a.txt"), "of others\n").unwrap();
+        wait(&mut w);
+        assert_eq!(editor(&w).unwrap().1, "of others\n");
+        w.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(editor(&w).unwrap().1, "of others\n", "there is nothing to go back to: it is another text");
+        // with something to save, neither of the two is lost
+        click(&mut w, FILE);
+        w.write("mine ");
+        std::fs::write(dir.join("a.txt"), "of others again\n").unwrap();
+        w.key(Key::S, Modifiers::COMMAND);
+        assert!(editor(&w).unwrap().2 && on_disk("a.txt") == "of others again\n");
+        // nothing takes its place, nor closes the window, without asking
+        w.view.open_file("b.txt", None, SIZE.x);
+        assert_eq!(editor(&w).unwrap().0, "a.txt");
+        assert!(w.view.has_to_wait());
+        w.view.new_chat();
+        w.view.folder = None;
+        w.frame(vec![], Modifiers::NONE);
+        assert!(editor(&w).is_some_and(|e| e.2), "not even in another folder");
+        w.view.attach(&dir);
+        w.frame(vec![], Modifiers::NONE);
+        // a file that is not a text says so
+        w.view.editor = None;
+        w.view.open_file("c.bin", None, SIZE.x);
+        assert!(w.view.editor.is_none() && w.view.refused.as_ref().is_some_and(|r| r.contains("c.bin")));
+        let gone = (0..100).any(|_| std::fs::remove_dir_all(&dir).is_ok() || { std::thread::sleep(Duration::from_millis(50)); false });
+        assert!(gone);
+    }
+
+    #[test]
+    fn what_is_asked_before_closing_a_file() {
+        let (mut w, dir) = with_files("asked", &[("a.txt", "one\n"), ("b.txt", "other\n")]);
+        let on_disk = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        // (left to right, the buttons under the question)
+        let button = |n: usize| Pos2::new(tree::WIDTH + MARGIN + 12.0 + [20.0, 80.0, 170.0][n], TITLE_H + 4.0 + 10.0 + 17.0 + 8.0 + 12.0);
+        let write = |w: &mut Window| {
+            w.view.editor = None;
+            w.view.open_file("a.txt", Some(1), SIZE.x);
+            w.frame(vec![], Modifiers::NONE);
+            w.frame(vec![], Modifiers::NONE);
+            w.write("x");
+            assert!(w.view.editor.as_ref().is_some_and(edit::Editor::unsaved), "the cursor is at that line");
+            w.view.open_file("b.txt", None, SIZE.x);
+            w.frame(vec![], Modifiers::NONE);
+        };
+        let open = |w: &Window| w.view.editor.as_ref().map(|e| (e.path.clone(), e.unsaved()));
+        write(&mut w);
+        click(&mut w, button(2));
+        w.frame(vec![], Modifiers::NONE);
+        assert_eq!((open(&w), on_disk("a.txt").as_str()), (Some(("a.txt".into(), true)), "one\n"), "cancelled");
+        write(&mut w);
+        click(&mut w, button(1));
+        assert_eq!((open(&w), on_disk("a.txt").as_str()), (Some(("b.txt".into(), false)), "one\n"), "without saving");
+        write(&mut w);
+        click(&mut w, button(0));
+        assert_eq!((open(&w), on_disk("a.txt").as_str()), (Some(("b.txt".into(), false)), "xone\n"), "saved");
+        // the model hears of it only if it had seen the file
+        let ctx = w.ctx.clone();
+        assert!(w.view.edited.is_empty());
+        let step = Step { tool: "read_file".into(), path: "a.txt".into(), ..Default::default() };
+        w.view.messages = vec![Message::new(true, "q".into()), Message { steps: vec![step], text: "a".into(), ..Default::default() }];
+        write(&mut w);
+        click(&mut w, button(0));
+        w.view.input = "go on".into();
+        w.view.send(&ctx);
+        assert!(w.view.said()[2].text.contains("edited by hand: a.txt"));
+        w.view.finish();
+        // the window waits too, and closes when it is decided
+        w.view.editor = None;
+        w.view.open_file("a.txt", Some(1), SIZE.x);
+        w.frame(vec![], Modifiers::NONE);
+        w.frame(vec![], Modifiers::NONE);
+        w.write("y");
+        assert!(!w.view.can_leave_file(|| edit::Next::Window));
+        w.frame(vec![], Modifiers::NONE);
+        assert!(!w.view.closed);
+        click(&mut w, button(0));
+        w.frame(vec![], Modifiers::NONE);
+        assert!(w.view.closed && on_disk("a.txt").starts_with('y'));
+        let gone = (0..100).any(|_| std::fs::remove_dir_all(&dir).is_ok() || { std::thread::sleep(Duration::from_millis(50)); false });
+        assert!(gone);
+    }
+
+    /// `cargo test --release time_of_a_letter -- --ignored --nocapture`: where the limit of what can be changed comes from.
+    #[test]
+    #[ignore]
+    fn time_of_a_letter() {
+        for kb in [16, 64, 128, 256] {
+            let text = "    let value = compute(other_value, 12); // what it does\n".repeat(kb * 1024 / 58);
+            let (mut w, dir) = with_files("time", &[("a.txt", &text)]);
+            w.view.open_file("a.txt", Some(1), SIZE.x);
+            let time = |w: &mut Window, letter: bool| {
+                let mut all: Vec<f64> = (0..15).map(|_| {
+                    let t = Instant::now();
+                    if letter { w.write("x") } else { w.frame(vec![], Modifiers::NONE) }
+                    t.elapsed().as_secs_f64() * 1000.0
+                }).collect();
+                all.sort_by(f64::total_cmp);
+                all[7]
+            };
+            time(&mut w, false);
+            println!("{kb} KB: {:.1} ms with a letter, {:.1} ms without", time(&mut w, true), time(&mut w, false));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -3225,13 +3472,6 @@ mod tests {
         w.view.panel = Some(w.view.saved_chats());
         w.frame(vec![], Modifiers::NONE);
         w.frame(vec![], Modifiers::NONE);
-        let click = |w: &mut Window, pos: Pos2| {
-            w.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE);
-            for pressed in [true, false] {
-                let button = egui::PointerButton::Primary;
-                w.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }], Modifiers::NONE);
-            }
-        };
         let rect = w.ctx.memory(|m| m.area_rect(egui::Id::new("chat-history"))).unwrap();
         let second_row = rect.top() + 60.0 + 42.0 + 20.0;
         // the cross asks, and the question is answered in its place

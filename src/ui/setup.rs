@@ -911,6 +911,7 @@ impl BasaltApp {
                 if snap.phase.active() {
                     self.ctrl.send(Cmd::Stop);
                 }
+                self.then_start = false;
                 self.ctrl.send(Cmd::Test);
                 return true;
             }
@@ -1107,6 +1108,7 @@ impl BasaltApp {
         let port = setup::free_port(&self.cfg);
         self.cfg.set("port", port.to_string());
         (self.edit, self.installed, self.results) = (None, None, None);
+        self.cfg.started.insert(run.file.clone()); // (the test is offered when it ends)
         self.save();
         self.ctrl.send(Cmd::Probe);
         self.ctrl.send(Cmd::Start);

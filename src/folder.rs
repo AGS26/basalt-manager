@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 /// Largest file that is read or changed.
 const MAX_FILE: u64 = 2 << 20;
+/// The largest one that the user can change here: the whole text is laid out again with each letter, which takes 18 ms with this.
+const MAX_EDIT: usize = 256 << 10;
 /// Folders with what programs make or download, when there is no .gitignore to say it.
 const SKIPPED: &[&str] = &["node_modules", "target", "__pycache__", "venv", "dist", "build"];
 
@@ -86,6 +88,70 @@ pub struct Item {
     pub name: String,
     pub dir: bool,
     pub ignored: bool,
+}
+
+/// A file that the user has opened.
+pub struct Opened {
+    /// With "\n" at the end of the lines, whatever the file has.
+    pub text: String,
+    pub shape: Shape,
+    /// What there is in the disk (see `print_of`).
+    pub print: u64,
+    pub locked: Option<Locked>,
+}
+
+/// What the text does not say, and the file has to keep.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Shape {
+    mark: bool,
+    windows: bool,
+}
+
+impl Shape {
+    fn of(bytes: &[u8]) -> Self {
+        Shape { mark: bytes.starts_with(MARK), windows: bytes.windows(2).any(|w| w == b"\r\n") }
+    }
+
+    fn bytes(self, text: &str) -> Vec<u8> {
+        let text = if self.windows { text.replace('\n', "\r\n") } else { text.to_string() };
+        if self.mark { [MARK, text.as_bytes()].concat() } else { text.into_bytes() }
+    }
+}
+
+/// UTF-8 with its mark at the beginning.
+const MARK: &[u8] = b"\xef\xbb\xbf";
+
+/// Why a file can be seen but not changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Locked {
+    /// Saving it would change more than what is written: another encoding, or line ends of two kinds.
+    Shape,
+    Size,
+    /// Of git, or of this program.
+    Own,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Unreadable {
+    Missing,
+    TooLarge,
+    NotText,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum NotSaved {
+    /// Somebody else has changed it meanwhile, or it is not there any more.
+    Changed,
+    Gone,
+    Failed(String),
+}
+
+/// Tells apart what a file has in two moments.
+pub fn print_of(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
 }
 
 fn hash(text: &str) -> u64 {
@@ -252,6 +318,25 @@ impl Folder {
     /// Leaves the file as it was before a change. False: it has changed since then, or it cannot be written.
     pub fn undo(&self, path: &str, change: &Change) -> bool {
         self.split(path).is_ok_and(|(root, inside)| root.undo(&inside, change))
+    }
+
+    /// A file for the user, who can look at any and change those that stay as they were when they are saved.
+    pub fn open_file(&self, path: &str) -> Result<Opened, Unreadable> {
+        let (root, inside) = self.split(path).map_err(|_| Unreadable::Missing)?;
+        root.open_file(&inside)
+    }
+
+    /// Writes what the user has changed, and returns how it is in the disk. Not if somebody else has changed it since `known`,
+    /// unless it is None.
+    pub fn save_file(&self, path: &str, text: &str, shape: Shape, known: Option<u64>) -> Result<u64, NotSaved> {
+        let (root, inside) = self.split(path).map_err(NotSaved::Failed)?;
+        root.save_file(&inside, text, shape, known)
+    }
+
+    /// Where a file is, to see whether it changes.
+    pub fn full_path(&self, path: &str) -> Option<PathBuf> {
+        let (root, inside) = self.split(path).ok()?;
+        root.place(&inside).ok().map(|p| p.0)
     }
 
     /// How the tools are described to the model.
@@ -429,6 +514,11 @@ impl Root {
         if !self.can_write() {
             return Err("error: the user only lets you read this folder".into());
         }
+        self.place_to_change(path)
+    }
+
+    /// Whoever changes it: the user can do it when the model cannot.
+    fn place_to_change(&self, path: &str) -> Result<(PathBuf, String), String> {
         let (full, name) = self.place(path)?;
         if name.is_empty() || full.is_dir() {
             return Err(format!("error: {path} is a folder"));
@@ -460,6 +550,42 @@ impl Root {
         Self::read_text(full, name)?;
         let bytes = std::fs::read(full).map_err(|e| format!("error: {name}: {e}"))?;
         String::from_utf8(bytes).map_err(|_| format!("error: {name} is not UTF-8, so it cannot be changed"))
+    }
+
+    fn open_file(&self, path: &str) -> Result<Opened, Unreadable> {
+        let (full, _) = self.place(path).map_err(|_| Unreadable::Missing)?;
+        let about = std::fs::metadata(&full).ok().filter(|m| m.is_file()).ok_or(Unreadable::Missing)?;
+        if about.len() > MAX_FILE {
+            return Err(Unreadable::TooLarge);
+        }
+        let bytes = std::fs::read(&full).map_err(|_| Unreadable::Missing)?;
+        let text = crate::attach::text(&bytes).ok_or(Unreadable::NotText)?.replace("\r\n", "\n");
+        let shape = Shape::of(&bytes);
+        let locked = match () {
+            _ if self.place_to_change(path).is_err() => Some(Locked::Own),
+            _ if shape.bytes(&text) != bytes => Some(Locked::Shape),
+            _ if bytes.len() > MAX_EDIT => Some(Locked::Size),
+            _ => None,
+        };
+        Ok(Opened { text, shape, print: print_of(&bytes), locked })
+    }
+
+    fn save_file(&self, path: &str, text: &str, shape: Shape, known: Option<u64>) -> Result<u64, NotSaved> {
+        let (full, _) = self.place_to_change(path).map_err(NotSaved::Failed)?;
+        if let Some(known) = known {
+            match std::fs::read(&full) {
+                Ok(now) if print_of(&now) == known => {}
+                Ok(_) => return Err(NotSaved::Changed),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NotSaved::Gone),
+                Err(e) => return Err(NotSaved::Failed(e.to_string())),
+            }
+        }
+        // (what is pasted may have its own line ends)
+        let bytes = shape.bytes(&text.replace("\r\n", "\n"));
+        let folder = full.parent().map_or(Ok(()), std::fs::create_dir_all);
+        folder.and_then(|_| std::fs::write(&full, &bytes)).map_err(|e| NotSaved::Failed(e.to_string()))?;
+        // (what the model saw is not what there is now: it will have to read it again)
+        Ok(print_of(&bytes))
     }
 
     fn items(&self, dir: &str, rules: &RootRules) -> Vec<Item> {
@@ -984,6 +1110,58 @@ mod tests {
         assert!(run(&f, "replace", json!({"path": "old.txt", "old": "a", "new": "b"})).1.contains("not UTF-8"));
         std::fs::write(p.0.join("project/x.bin"), [0, 1, 2]).unwrap();
         assert!(run(&f, "read_file", json!({"path": "x.bin"})).1.contains("not a text"));
+    }
+
+    #[test]
+    fn what_the_user_changes_by_hand() {
+        let p = Place::new("hand");
+        p.put("project/own/magma.json", "{}");
+        let f = p.open(false); // the model can only read: the user goes on being able to write
+        let raw = |path: &str| std::fs::read(p.0.join("project").join(path)).unwrap();
+        // each file keeps its line ends and its mark, and one that is not touched is the same
+        for (bytes, after) in [
+            (&b"a\r\nb\r\n"[..], &b"a\r\nb\r\nc\r\nd"[..]),
+            (b"a\nb\n", b"a\nb\nc\nd"),
+            (b"\xef\xbb\xbfa\r\nb\r\n", b"\xef\xbb\xbfa\r\nb\r\nc\r\nd"),
+            (b"", b"c\nd"),
+        ] {
+            std::fs::write(p.0.join("project/x.txt"), bytes).unwrap();
+            let o = f.open_file("x.txt").unwrap();
+            assert!(o.locked.is_none() && !o.text.contains(['\r', '\u{feff}']), "{:?}", o.text);
+            let print = f.save_file("x.txt", &o.text, o.shape, Some(o.print)).unwrap();
+            assert_eq!((raw("x.txt").as_slice(), print), (bytes, o.print));
+            f.save_file("x.txt", &format!("{}c\r\nd", o.text), o.shape, Some(print)).unwrap();
+            assert_eq!(raw("x.txt"), after);
+        }
+        // those that would not stay as they are can only be seen
+        let large = "line\n".repeat(60_000);
+        let locked = [("old.txt", &b"a\xf1o\n"[..], Locked::Shape), ("wide.txt", b"\xff\xfea\0", Locked::Shape), ("two.txt", b"a\r\nb\n", Locked::Shape), ("big.txt", large.as_bytes(), Locked::Size), ("own/magma.json", b"{}", Locked::Own), (".git/config", b"x", Locked::Own)];
+        for (path, bytes, why) in locked {
+            let full = p.0.join("project").join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, bytes).unwrap();
+            assert_eq!(f.open_file(path).unwrap().locked, Some(why), "{path}");
+        }
+        assert!(matches!(f.save_file("own/magma.json", "x", Shape::default(), None), Err(NotSaved::Failed(_))));
+        std::fs::write(p.0.join("project/x.bin"), [0, 1, 2]).unwrap();
+        assert_eq!(f.open_file("x.bin").err(), Some(Unreadable::NotText));
+        for path in ["gone.txt", "src", "../secret.txt"] {
+            assert_eq!(f.open_file(path).err(), Some(Unreadable::Missing), "{path}");
+        }
+        // what others did meanwhile is not lost without asking
+        let o = f.open_file("README.md").unwrap();
+        p.put("project/README.md", "of others");
+        assert_eq!(f.save_file("README.md", "mine", o.shape, Some(o.print)), Err(NotSaved::Changed));
+        assert_eq!(p.get("project/README.md"), "of others");
+        std::fs::remove_file(p.0.join("project/README.md")).unwrap();
+        assert_eq!(f.save_file("README.md", "mine", o.shape, Some(o.print)), Err(NotSaved::Gone));
+        assert!(f.save_file("README.md", "mine", o.shape, None).is_ok() && p.get("project/README.md") == "mine");
+        // and the model has to read it again before it changes it
+        f.set_write(true);
+        run(&f, "read_file", json!({"path": "src/a.rs"}));
+        let o = f.open_file("src/a.rs").unwrap();
+        f.save_file("src/a.rs", &o.text.replace("one", "mine"), o.shape, Some(o.print)).unwrap();
+        assert!(run(&f, "replace", json!({"path": "src/a.rs", "old": "fn", "new": "x"})).1.contains("has changed"));
     }
 
     #[test]

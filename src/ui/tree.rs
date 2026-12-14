@@ -29,7 +29,9 @@ pub(super) struct Tree {
 pub(super) enum Clicked {
     Close,
     Write(bool),
+    /// To open it, or to name it in the message.
     File(String),
+    Mention(String),
     UndoAll,
 }
 
@@ -70,7 +72,7 @@ impl Tree {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect, folder: &Folder, marks: &BTreeMap<String, char>, busy: bool, lang: Lang) -> Option<Clicked> {
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, folder: &Folder, marks: &BTreeMap<String, char>, open: Option<&str>, busy: bool, lang: Lang) -> Option<Clicked> {
         self.refresh(folder);
         ui.ctx().request_repaint_after(FRESH);
         let ctx = ui.ctx().clone();
@@ -121,8 +123,9 @@ impl Tree {
         egui::ScrollArea::vertical().id_salt("chat-tree").auto_shrink([false, false]).show_rows(&mut inner, ROW, self.rows.len(), |ui, rows| {
             for row in &self.rows[rows] {
                 let (place, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 4.0, ROW), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(place, 5.0, alpha(raised(), 140));
+                let over = ui.rect_contains_pointer(place);
+                if over || open == Some(row.path.as_str()) {
+                    ui.painter().rect_filled(place, 5.0, if over { alpha(raised(), 140) } else { raised() });
                 }
                 let (x, y) = (place.left() + 10.0 + row.level as f32 * 14.0, place.center().y);
                 // a folder shows that there is something new inside
@@ -147,7 +150,7 @@ impl Tree {
                 let name = ui.painter().layout_job(name);
                 ui.painter().galley(Pos2::new(x + 15.0, y - name.size().y / 2.0), name, color);
                 let end = Pos2::new(place.right() - 12.0, y);
-                match mark.filter(|_| !row.dir) {
+                match mark.filter(|_| !row.dir && !over) {
                     Some('r') => {
                         ui.painter().circle_filled(end, 2.5, fg3());
                     }
@@ -163,7 +166,19 @@ impl Tree {
                     if resp.clicked() {
                         toggled = Some(row.path.clone());
                     }
-                } else if resp.on_hover_text(format!("{}\n{}", row.path, t(lang, "folder_mention"))).clicked() {
+                    continue;
+                }
+                if over {
+                    let plus = Rect::from_center_size(end, Vec2::new(24.0, ROW));
+                    let resp = ui.interact(plus, ui.id().with(("mention", &row.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                    let s = Stroke::new(1.5f32, if resp.hovered() { accent() } else { fg2() });
+                    ui.painter().line_segment([end - Vec2::new(4.5, 0.0), end + Vec2::new(4.5, 0.0)], s);
+                    ui.painter().line_segment([end - Vec2::new(0.0, 4.5), end + Vec2::new(0.0, 4.5)], s);
+                    if resp.on_hover_text(t(lang, "folder_mention")).clicked() {
+                        clicked = Some(Clicked::Mention(row.path.clone()));
+                    }
+                }
+                if resp.on_hover_text(format!("{}\n{}", row.path, t(lang, "folder_open_file"))).clicked() {
                     clicked = Some(Clicked::File(row.path.clone()));
                 }
             }
