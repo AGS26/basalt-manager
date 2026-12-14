@@ -87,10 +87,12 @@ impl BasaltApp {
     pub(super) fn settings_view(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            let install = if ui.available_width() < 430.0 { "tab_install_short" } else { "tab_install" };
             for (tab, key) in [
                 (SettingsTab::Basalt, "tab_basalt"),
+                (SettingsTab::Chat, "chat"),
                 (SettingsTab::App, "tab_app"),
-                (SettingsTab::Install, "tab_install"),
+                (SettingsTab::Install, install),
             ] {
                 if tab_button(ui, t(self.lang, key), self.tab == tab).clicked() && self.tab != tab {
                     self.tab = tab;
@@ -117,6 +119,7 @@ impl BasaltApp {
                     egui::Frame::default().inner_margin(egui::Margin { left: 0, right: 10, top: 0, bottom: 0 }).show(ui, |ui| {
                         match tab {
                             SettingsTab::Basalt => self.tab_basalt(ui, snap),
+                            SettingsTab::Chat => self.tab_chat(ui),
                             SettingsTab::App => self.tab_app(ui),
                             SettingsTab::Install => self.tab_install(ui, snap),
                         }
@@ -219,7 +222,8 @@ impl BasaltApp {
     fn slider_limits(&mut self, ui: &mut egui::Ui) -> bool {
         let lang = self.lang;
         let mut changed = false;
-        let max = self.cfg.family().map_or(u64::MAX, |f| f.max_context);
+        let max = self.cfg.model_max_context();
+        let best = self.best_context;
         for o in self.cfg.options.iter_mut().filter(|o| o.widget == "slider") {
             let limits: Vec<u64> = o.limit_choices().into_iter().filter(|l| o.key != "context" || *l <= max).collect();
             if limits.is_empty() {
@@ -250,9 +254,28 @@ impl BasaltApp {
                     }
                 }
             });
-            ui.with_layout(Layout::top_down(Align::Min), |ui| ui.label(RichText::new(t(lang, "limit_note")).size(11.5).color(fg3())));
+            let note = match best {
+                _ if o.key != "context" => String::new(),
+                Some(b) if b < max => t(lang, "limit_note").replace("{best}", &short_tokens(&b.to_string())),
+                Some(_) => t(lang, "limit_note_all").into(),
+                None => t(lang, "limit_note_model").into(), // still finding out
+            };
+            let note = note.replace("{max}", &short_tokens(&max.to_string()));
+            ui.add(egui::Label::new(RichText::new(note).size(11.5).color(fg3())).wrap());
             ui.add_space(4.0);
         }
+        section(ui, t(lang, "sec_context_shared"));
+        ui.horizontal_wrapped(|ui| {
+            for (shared, key) in [(false, "context_own"), (true, "context_shared")] {
+                let chosen = self.cfg.context_shared == shared;
+                if chip(ui, t(lang, key), chosen).clicked() && !chosen {
+                    self.cfg.context_shared = shared;
+                    self.cfg.remember_context();
+                    changed = true;
+                }
+            }
+        });
+        ui.add_space(4.0);
         changed
     }
 
@@ -322,7 +345,7 @@ impl BasaltApp {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    for (color, key) in [(error_color(), "color_error"), (good(), "color_good"), (mem_fixed(), "color_memory")] {
+                    for (color, key) in [(error_color(), "color_error"), (good(), "color_good"), (mem_fixed(), "color_memory"), (incognito_color(), "color_incognito")] {
                         let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                         ui.painter().rect_filled(dot, 2.5, color);
                         ui.label(RichText::new(t(lang, key)).size(12.0).color(fg2()));
@@ -357,6 +380,67 @@ impl BasaltApp {
         );
         if changed.get() {
             COLOR_BLIND.store(self.cfg.ui.color_blind, std::sync::atomic::Ordering::Relaxed);
+            self.save();
+        }
+    }
+
+    fn tab_chat(&mut self, ui: &mut egui::Ui) {
+        const GAP: f32 = 24.0;
+        let lang = self.lang;
+        let changed = std::cell::Cell::new(false);
+        let check = |ui: &mut egui::Ui, value: &mut bool, key: &str| {
+            if ui.checkbox(value, RichText::new(t(lang, key)).size(13.0).color(fg())).changed() {
+                changed.set(true);
+            }
+        };
+        self.halves(
+            ui,
+            Guide::Right,
+            |app, ui| {
+                section(ui, t(lang, "chat_history"));
+                check(ui, &mut app.cfg.ui.chat_history, "set_chat_history");
+                ui.add_space(GAP);
+                app.line_up(ui, 0);
+                section(ui, t(lang, "sec_chat_context"));
+                ui.horizontal_wrapped(|ui| {
+                    for (percent, key) in [(false, "set_chat_tokens"), (true, "set_chat_percent")] {
+                        let chosen = app.cfg.ui.chat_percent == percent;
+                        if chip(ui, t(lang, key), chosen).clicked() && !chosen {
+                            app.cfg.ui.chat_percent = percent;
+                            changed.set(true);
+                        }
+                    }
+                });
+                ui.add_space(GAP);
+            },
+            |app, ui| {
+                section(ui, t(lang, "sec_chat_start"));
+                check(ui, &mut app.cfg.ui.chat_at_start, "set_chat_start");
+                ui.add_space(GAP);
+                app.marks.push(ui.cursor().top());
+                section(ui, t(lang, "sec_chat_size"));
+                ui.horizontal_wrapped(|ui| {
+                    for (size, key) in [(14.0, "set_size_normal"), (16.0, "set_size_large"), (18.0, "set_size_larger")] {
+                        let chosen = app.cfg.ui.chat_size == size;
+                        if chip(ui, t(lang, key), chosen).clicked() && !chosen {
+                            app.cfg.ui.chat_size = size;
+                            changed.set(true);
+                        }
+                    }
+                });
+                ui.add_space(GAP);
+            },
+        );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t(lang, "sec_chat_instructions")).font(semibold(13.5)).color(fg()));
+            help_button(ui, "chat_instructions", t(lang, "sec_chat_instructions"), t(lang, "set_instructions_note"), 290.0);
+        });
+        let edit = egui::TextEdit::multiline(&mut self.cfg.ui.chat_instructions)
+            .hint_text(RichText::new(t(lang, "set_instructions_hint")).size(12.5).color(fg3()))
+            .font(egui::FontId::proportional(13.0))
+            .desired_rows(4)
+            .desired_width(f32::INFINITY);
+        if ui.add(edit).lost_focus() || changed.get() {
             self.save();
         }
     }

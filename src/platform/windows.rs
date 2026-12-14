@@ -179,6 +179,23 @@ pub fn commit_mib() -> Option<(u64, u64)> {
     (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| (m.ullTotalPageFile / MIB, m.ullAvailPageFile / MIB))
 }
 
+/// A file to read without copying it: only the parts that are used take memory. It stays open until the program ends.
+pub fn map_file(path: &std::path::Path) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Memory::*;
+    let file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok().filter(|n| *n > 0)?;
+    unsafe {
+        let map = CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+        if map.is_null() {
+            return None;
+        }
+        let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(map); // the view keeps it
+        (!view.Value.is_null()).then(|| std::slice::from_raw_parts(view.Value as *const u8, len))
+    }
+}
+
 /// Build of Windows: 18362 is 10 1903, 22000 the first 11.
 pub fn system_build() -> Option<u32> {
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
@@ -226,6 +243,93 @@ pub fn copy_text(text: &str) -> bool {
         CloseClipboard();
         ok
     }
+}
+
+/// Runs `read` with the data of the clipboard in that format.
+fn clipboard_data<T>(format: u32, read: impl FnOnce(HANDLE, &[u8]) -> Option<T>) -> Option<T> {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+    unsafe {
+        if IsClipboardFormatAvailable(format) == 0 || OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let data = GetClipboardData(format);
+        let mut out = None;
+        if !data.is_null() {
+            let p = GlobalLock(data) as *const u8;
+            if !p.is_null() {
+                out = read(data, std::slice::from_raw_parts(p, GlobalSize(data)));
+                GlobalUnlock(data);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+pub fn clipboard_has_files() -> bool {
+    use windows_sys::Win32::System::{DataExchange::IsClipboardFormatAvailable, Ole::CF_HDROP};
+    unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) != 0 }
+}
+
+/// Files copied in the Explorer.
+pub fn clipboard_files() -> Vec<PathBuf> {
+    use windows_sys::Win32::UI::Shell::DragQueryFileW;
+    let files = clipboard_data(windows_sys::Win32::System::Ole::CF_HDROP as u32, |data, _| {
+        let count = unsafe { DragQueryFileW(data as _, u32::MAX, std::ptr::null_mut(), 0) };
+        let name = |i| {
+            let mut buf = vec![0u16; unsafe { DragQueryFileW(data as _, i, std::ptr::null_mut(), 0) } as usize + 1];
+            let n = unsafe { DragQueryFileW(data as _, i, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+        };
+        Some((0..count).map(name).collect())
+    });
+    files.unwrap_or_default()
+}
+
+fn png_format() -> u32 {
+    unsafe { windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(wide("PNG").as_ptr()) }
+}
+
+/// Is there an image, and not a text that also comes as one (a table of Excel)?
+pub fn clipboard_has_image() -> bool {
+    use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    use windows_sys::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+    let has = |format| unsafe { IsClipboardFormatAvailable(format) != 0 };
+    !has(CF_UNICODETEXT as u32) && (has(png_format()) || has(CF_DIB as u32))
+}
+
+/// The image of the clipboard, as PNG.
+pub fn clipboard_image() -> Option<Vec<u8>> {
+    if !clipboard_has_image() {
+        return None;
+    }
+    clipboard_data(png_format(), |_, b| Some(b.to_vec()))
+        .or_else(|| clipboard_data(windows_sys::Win32::System::Ole::CF_DIB as u32, |_, b| crate::attach::dib_to_png(b)))
+}
+
+/// Are Ctrl and V pressed? (egui only tells about pasted texts)
+pub fn pasting() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
+    unsafe { GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(b'V' as i32) < 0 }
+}
+
+/// Where the Camera app leaves the photos. It is not there until the first one, and without that flag Windows does not say.
+fn camera_folder() -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_CameraRoll, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY};
+    let mut path: *mut u16 = std::ptr::null_mut();
+    unsafe {
+        let ok = SHGetKnownFolderPath(&FOLDERID_CameraRoll, KF_FLAG_DONT_VERIFY as u32, std::ptr::null_mut(), &mut path) == 0;
+        let len = (0..).take_while(|i| ok && *path.add(*i) != 0).count();
+        let dir = ok.then(|| PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(path, len))));
+        windows_sys::Win32::System::Com::CoTaskMemFree(path as *const c_void);
+        dir
+    }
+}
+
+/// Opens the Camera app and returns the folder where it leaves the photos.
+pub fn open_camera() -> Option<PathBuf> {
+    camera_folder().filter(|_| open("microsoft.windows.camera:"))
 }
 
 /// Opens a URL or a path with the associated program.
@@ -458,6 +562,24 @@ pub fn round_own_window(title: &str, dark: bool) {
     }
 }
 
+/// Left and right ends of the screen where a window of this process is, without the taskbar, in pixels.
+pub fn screen_of_own_window(title: &str) -> Option<(f32, f32)> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let name = wide(title);
+    let mut pid = 0u32;
+    unsafe {
+        let h = FindWindowW(std::ptr::null(), name.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        GetWindowThreadProcessId(h, &mut pid);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let known = pid == std::process::id() && GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info) != 0;
+        known.then_some((info.rcWork.left as f32, info.rcWork.right as f32))
+    }
+}
+
 /// Whether Windows draws its part of the window (edge, shadow) for a dark one.
 pub fn dark_title_bar(hwnd: isize, dark: bool) {
     use windows_sys::Win32::Graphics::Dwm::*;
@@ -469,5 +591,16 @@ pub fn dark_title_bar(hwnd: isize, dark: bool) {
             &on as *const i32 as *const c_void,
             4,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folder_of_the_camera_before_the_first_photo() {
+        // (in a computer without photos it does not exist)
+        assert!(camera_folder().is_some_and(|d| d.is_absolute() && d.parent().is_some()));
     }
 }

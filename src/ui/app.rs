@@ -1,6 +1,8 @@
 //! The window: header, status, main button, /v1/status data, launch settings, footer with Auto/Test and the
 //! gear that switches to the settings view (settings.rs).
 
+#[path = "chat.rs"]
+mod chat_window;
 #[path = "models.rs"]
 mod models;
 #[path = "results.rs"]
@@ -29,6 +31,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq)]
 enum SettingsTab {
     Basalt,
+    Chat,
     App,
     Install,
 }
@@ -107,6 +110,16 @@ impl OwnWindow {
     }
 }
 
+/// The chat. It stays here when its window closes: the conversation is the same when it opens again.
+struct Chat {
+    view: std::sync::Arc<std::sync::Mutex<chat_window::ChatView>>,
+    open: bool,
+    /// The main window has to go to the tray, as soon as the one of the chat can be seen.
+    hide: bool,
+    /// The main window comes back when the one of the chat closes.
+    back: bool,
+}
+
 pub struct BasaltApp {
     ctx: egui::Context,
     ctrl: Controller,
@@ -142,6 +155,8 @@ pub struct BasaltApp {
     downloading: Option<PathBuf>,
     /// Model chosen while Basalt runs, waiting for a yes to start again with it.
     switching: Option<String>,
+    /// The context recommended for the model in this computer.
+    best_context: Option<u64>,
     /// What the context limit was last calculated for.
     limit_for: String,
     show_notice: bool,
@@ -176,6 +191,11 @@ pub struct BasaltApp {
     setup_snapshot: bool,
     /// `--results`: opens that window with the saved results (with `--snapshot`, in the main window).
     results_snapshot: bool,
+    chat: Option<Chat>,
+    /// `--chat`: opens it as soon as Basalt is up (with `--snapshot`, in the main window).
+    chat_wanted: bool,
+    /// Basalt was loading in the last update.
+    was_loading: bool,
     snapshot: Option<PathBuf>,
     started: Instant,
     shot_sent: bool,
@@ -291,6 +311,7 @@ impl BasaltApp {
             installed: None,
             downloading: None,
             switching: None,
+            best_context: None,
             limit_for: String::new(),
             show_notice: false,
             // `--settings [basalt|app|install]`: open straight into the settings view (up to 0.6: advanced, install, about)
@@ -302,6 +323,7 @@ impl BasaltApp {
             {
                 Some("install" | "about") => SettingsTab::Install,
                 Some("app") => SettingsTab::App,
+                Some("chat") => SettingsTab::Chat,
                 _ => SettingsTab::Basalt,
             },
             quitting: false,
@@ -326,6 +348,9 @@ impl BasaltApp {
             setup_view: None,
             setup_run: None,
             setup_snapshot: show_setup && snapshot_mode,
+            chat: None,
+            chat_wanted: std::env::args().any(|a| a == "--chat"),
+            was_loading: false,
         };
         if show_models {
             app.open_models();
@@ -361,6 +386,7 @@ impl BasaltApp {
         }
         self.limit_for = key;
         let Some(limit) = crate::recommend::context_limit(&self.cfg, pack, machine.as_ref()) else { return };
+        self.best_context = Some(limit);
         let option = self.cfg.options.iter_mut().find(|o| o.key == "context" && !o.fixed_limit && o.limit != limit.to_string());
         if let Some(o) = option {
             o.limit = limit.to_string();
@@ -740,7 +766,11 @@ fn toggle_maximized(ctx: &egui::Context) {
 
 /// Drawn window button (minimize, maximize/restore, close) in the app's style; close turns red.
 fn window_button(ui: &mut egui::Ui, kind: WinButton) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 30.0), Sense::click());
+    tall_window_button(ui, kind, 30.0)
+}
+
+fn tall_window_button(ui: &mut egui::Ui, kind: WinButton, height: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, height), Sense::click());
     let hover = resp.hovered();
     let p = ui.painter();
     if hover {
@@ -961,6 +991,12 @@ impl Scale<'_> {
 /// Slider: orange while dragged, grey at rest. While `value` is empty (Basalt's default) the knob is hollow and rests at
 /// `rest`; a double click goes back to it. Returns true on release if the value changed.
 fn slider(ui: &mut egui::Ui, id_key: &str, value: &mut String, scale: &Scale, rest: Option<u64>, width: f32, enabled: bool) -> bool {
+    tinted_slider(ui, id_key, value, scale, rest, width, enabled, orange())
+}
+
+/// The same with another colour in the place of the orange.
+#[allow(clippy::too_many_arguments)]
+fn tinted_slider(ui: &mut egui::Ui, id_key: &str, value: &mut String, scale: &Scale, rest: Option<u64>, width: f32, enabled: bool, tint: Color32) -> bool {
     let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), sense);
     let track = egui::Rect::from_center_size(rect.center(), Vec2::new(width - 16.0, 4.0));
@@ -993,7 +1029,7 @@ fn slider(ui: &mut egui::Ui, id_key: &str, value: &mut String, scale: &Scale, re
     let p = ui.painter();
     p.rect_filled(track, 2.0, alpha(raised(), 220));
     let fill_col = if active {
-        orange()
+        tint
     } else if enabled && !by_default {
         fg3()
     } else {
@@ -1009,10 +1045,10 @@ fn slider(ui: &mut egui::Ui, id_key: &str, value: &mut String, scale: &Scale, re
         }
     }
     if active {
-        p.circle_filled(knob, 11.0, alpha(orange(), 45));
+        p.circle_filled(knob, 11.0, alpha(tint, 45));
     }
     let knob_col = match (active, hover, enabled) {
-        (true, ..) => orange(),
+        (true, ..) => tint,
         (_, true, _) => fg(),
         (_, _, true) => fg2(),
         _ => fg3(),
@@ -1363,6 +1399,12 @@ fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption
 // ------------------------------------------------------------------------------------------------ eframe::App
 
 impl eframe::App for BasaltApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.snapshot.is_none() {
+            crate::attach::forget_pasted();
+        }
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         if self.translucent {
             [0.0, 0.0, 0.0, 0.0]
@@ -1410,8 +1452,13 @@ impl eframe::App for BasaltApp {
             if super::tray::QUIT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 self.quitting = true;
             }
+            self.chat_wanted |= super::tray::CHAT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst);
         }
         self.handle_snapshot(ctx);
+        if self.chat_wanted && self.snapshot.is_some() {
+            self.chat_in_main(ctx, &snap);
+            return;
+        }
         if self.results_snapshot {
             self.results_in_main(ctx, &snap);
             return;
@@ -1438,6 +1485,7 @@ impl eframe::App for BasaltApp {
         self.models_window(ctx, &snap);
         self.versions_window(ctx, &snap);
         self.setup_window(ctx, &snap);
+        self.chat_window(ctx, &snap);
         resize_edges(ctx);
 
         let fast = !self.in_tray
@@ -1464,7 +1512,173 @@ impl BasaltApp {
         }
         #[cfg(not(windows))]
         let _ = frame;
+        ctx.request_repaint_of(chat_window::id());
+    }
+
+    fn chat_server(&self, snap: &Snapshot) -> chat_window::Server {
+        let name = config::file_name(&self.cfg.model).trim_end_matches(".basalt").to_string();
+        chat_window::Server {
+            phase: snap.phase,
+            restarting: snap.restarting,
+            percent: snap.health.percent.map(f64::round),
+            model: snap.health.model.clone().unwrap_or_else(|| name.clone()),
+            name,
+            context: snap.health.max_context,
+            lang: self.lang,
+            percent_used: self.cfg.ui.chat_percent,
+            size: self.cfg.ui.chat_size.clamp(10.0, 30.0),
+        }
+    }
+
+    /// Opens the chat, or brings it to the front. The main window goes to the tray meanwhile.
+    fn open_chat(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        let server = self.chat_server(snap);
+        let dir = self.cfg_path.with_file_name("chats");
+        let chat = self.chat.get_or_insert_with(|| Chat {
+            view: std::sync::Arc::new(std::sync::Mutex::new(chat_window::ChatView::new(self.ctrl.clone(), server, dir))),
+            open: false,
+            hide: false,
+            back: false,
+        });
+        if chat.open {
+            ctx.send_viewport_cmd_to(chat_window::id(), egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(chat_window::id(), egui::ViewportCommand::Focus);
+        } else {
+            let mut view = chat.view.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(debug_assertions)]
+            view.demo(ctx);
+            view.open();
+            drop(view);
+            chat.open = true;
+        }
+        chat.hide = !self.in_tray;
+        chat.back |= chat.hide;
         ctx.request_repaint();
+    }
+
+    fn chat_window(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        let loading = snap.phase == Phase::Starting;
+        let loaded = std::mem::replace(&mut self.was_loading, loading) && snap.phase == Phase::Running;
+        self.chat_wanted |= loaded && self.cfg.ui.chat_at_start;
+        if self.chat_wanted && snap.phase == Phase::Running {
+            self.chat_wanted = false;
+            self.open_chat(ctx, snap);
+        }
+        let server = self.chat_server(snap);
+        let Some(chat) = self.chat.as_mut().filter(|c| c.open) else { return };
+        let mut view = chat.view.lock().unwrap_or_else(|e| e.into_inner());
+        if view.follow(server) {
+            ctx.request_repaint_of(chat_window::id());
+        }
+        let effort = std::mem::take(&mut view.effort_changed).then(|| view.effort.clone());
+        let wants = view.wants.take();
+        if std::mem::take(&mut view.rest) || view.closed {
+            self.free_memory_at = Some(Instant::now() + Duration::from_secs(2));
+        }
+        if view.closed {
+            drop(view);
+            chat.open = false;
+            #[cfg(windows)]
+            if let Some(h) = self.hwnd.filter(|_| std::mem::take(&mut chat.back)) {
+                platform::show_window(h);
+            }
+            self.save_effort(effort);
+            return;
+        }
+        let hide = view.frames >= 3 && std::mem::take(&mut chat.hide);
+        let builder = view.builder(ctx.input(|i| i.viewport().outer_rect));
+        drop(view);
+        let view = chat.view.clone();
+        ctx.show_viewport_deferred(chat_window::id(), builder, move |ctx, class| {
+            view.lock().unwrap_or_else(|e| e.into_inner()).show(ctx, class);
+        });
+        if hide {
+            self.hide_to_tray();
+        }
+        self.save_effort(effort);
+        match wants {
+            Some(chat_window::Want::Models) => {
+                let models = self.models_for_chat(snap);
+                if let Some(chat) = &self.chat {
+                    chat.view.lock().unwrap_or_else(|e| e.into_inner()).show_models(models);
+                    ctx.request_repaint_of(chat_window::id());
+                }
+            }
+            Some(chat_window::Want::Use(path, context)) => self.use_from_chat(&path, context, snap),
+            None => {}
+        }
+    }
+
+    /// The models on the disk with the context each one admits, the recommended one and the one it would have.
+    fn models_for_chat(&self, snap: &Snapshot) -> Vec<chat_window::ModelRow> {
+        let machine = crate::memory::idle_machine(snap);
+        let current = self.cfg.model.trim();
+        let mut files = crate::catalog::installed(&self.cfg.models_dir());
+        if !current.is_empty() && !files.iter().any(|f| f.as_path() == std::path::Path::new(current)) {
+            files.insert(0, current.into());
+        }
+        let row = |file: &PathBuf| {
+            let path = file.to_string_lossy().to_string();
+            let mut cfg = self.cfg.clone();
+            cfg.use_model(&path);
+            let pack = crate::memory::read_pack(file);
+            let fits = pack.as_ref().zip(machine.as_ref()).and_then(|(p, m)| crate::recommend::context_that_fits(&cfg, p, m));
+            let value = cfg.option("context").map(|o| o.value.clone()).unwrap_or_default();
+            let max = cfg.model_max_context();
+            chat_window::ModelRow {
+                current: path == current,
+                name: config::file_name(&path).trim_end_matches(".basalt").to_string(),
+                max,
+                recommended: crate::recommend::context_limit(&cfg, pack.as_ref(), machine.as_ref()).filter(|_| machine.is_some()),
+                // (the one in use is the one that is running, even if it was chosen by hand)
+                context: if path == current { value.parse().unwrap_or(0) } else { fits.unwrap_or(value).parse().unwrap_or(0) },
+                stops: cfg.option("context").map(|o| o.all_stops().into_iter().filter(|s| *s <= max).collect()).unwrap_or_default(),
+                path,
+            }
+        };
+        files.iter().map(row).collect()
+    }
+
+    /// Starts Basalt again with the model and the context chosen in the chat.
+    fn use_from_chat(&mut self, path: &str, context: u64, snap: &Snapshot) {
+        let up = matches!(snap.phase, Phase::Running | Phase::Idle);
+        if snap.phase.active() && !up {
+            return; // starting, stopping or testing
+        }
+        if up {
+            self.ctrl.send(Cmd::Stop);
+        }
+        if path != self.cfg.model.trim() {
+            let pack = crate::memory::read_pack(std::path::Path::new(path));
+            self.switch_model(path, pack.as_ref(), snap);
+        }
+        self.cfg.choose_context(context);
+        self.save();
+        self.ctrl.send(Cmd::Start);
+    }
+
+    /// The level of thinking chosen in the chat is the one it has the next time.
+    fn save_effort(&mut self, effort: Option<String>) {
+        if let Some(effort) = effort {
+            self.cfg.ui.chat_effort = effort;
+            self.save();
+        }
+    }
+
+    /// `--chat` with `--snapshot`.
+    fn chat_in_main(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        let server = self.chat_server(snap);
+        if self.chat.is_none() {
+            #[allow(unused_mut)]
+            let mut view = chat_window::ChatView::new(self.ctrl.clone(), server, self.cfg_path.with_file_name("chats"));
+            #[cfg(debug_assertions)]
+            view.demo(ctx);
+            self.chat = Some(Chat { view: std::sync::Arc::new(std::sync::Mutex::new(view)), open: false, hide: false, back: false });
+        }
+        let Some(chat) = &self.chat else { return };
+        egui::CentralPanel::default().frame(egui::Frame::default().fill(bg())).show(ctx, |ui| {
+            chat.view.lock().unwrap_or_else(|e| e.into_inner()).content(ui);
+        });
     }
 
     /// What is drawn only when it can be seen.
@@ -1960,6 +2174,27 @@ impl BasaltApp {
         if self.setup_button(ui, snap, height) {
             return;
         }
+        if snap.phase == Phase::Running {
+            // two buttons: stop, and a square one for the chat
+            let gap = 8.0;
+            let side = height.max(56.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+            let stop = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - side - gap, rect.bottom()));
+            let chat = egui::Rect::from_min_max(egui::pos2(rect.right() - side, rect.top()), rect.max);
+            let button = |ui: &mut egui::Ui, rect, key, primary| {
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
+                tall_button(&mut ui, t(self.lang, key), primary, !self.quitting, height).clicked()
+            };
+            let stop = button(ui, stop, "stop", false);
+            let chat = button(ui, chat, "chat", true);
+            if stop {
+                self.ctrl.send(Cmd::Stop);
+            }
+            if chat {
+                self.open_chat(&ui.ctx().clone(), snap);
+            }
+            return;
+        }
         let (text, primary, enabled) = match snap.phase {
             Phase::Stopped | Phase::Error => (self.t("start"), true, !snap.probing),
             Phase::Starting | Phase::Running | Phase::Idle => (self.t("stop"), false, true),
@@ -2271,7 +2506,12 @@ impl BasaltApp {
             let choices = self.cfg.choices_for(o);
             // nothing to choose with this model
             let locked = locked || self.cfg.family().is_some_and(|f| f.ignores(&o.key));
-            changed |= option_row(ui, lang, &mut self.cfg.options[*i], &choices, label_w, locked, &limits);
+            if option_row(ui, lang, &mut self.cfg.options[*i], &choices, label_w, locked, &limits) {
+                changed = true;
+                if self.cfg.options[*i].key == "context" {
+                    self.cfg.remember_context();
+                }
+            }
             // notices under the control, aligned with it
             if let Some((text, col)) = note {
                 ui.horizontal(|ui| {
@@ -2365,6 +2605,7 @@ impl BasaltApp {
                 o.value = v.clone();
             }
         }
+        self.cfg.remember_context();
         self.save();
     }
 
@@ -2507,7 +2748,7 @@ mod tests {
             let mut option = Config::default().option(key).unwrap().clone();
             option.value = value.into();
             let mut r = Row { ctx: egui::Context::default(), option, time: 0.0, saves: 0 };
-            load_fonts(&r.ctx);
+            load_fonts(&r.ctx, 0);
             r.frame(vec![]);
             r
         }

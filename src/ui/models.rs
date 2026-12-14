@@ -686,7 +686,7 @@ mod tests {
     #[test]
     fn the_help_fits() {
         let ctx = egui::Context::default();
-        load_fonts(&ctx);
+        load_fonts(&ctx, 0);
         for lang in [Lang::Es, Lang::En] {
             let mut height = 0.0;
             for _ in 0..2 {

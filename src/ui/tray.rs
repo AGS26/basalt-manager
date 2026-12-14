@@ -12,10 +12,13 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 /// "Quit and stop Basalt" requested from the tray: the window sees it on its next update.
 pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// The same for opening the chat.
+pub static CHAT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 struct TrayState {
     icon: TrayIcon,
     start_stop: MenuItem,
+    chat: MenuItem,
     web: MenuItem,
     copy: MenuItem,
     quit: MenuItem,
@@ -47,13 +50,14 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
     };
 
     let start_stop = MenuItem::with_id("startstop", t(lang, "start"), true, None);
+    let chat = MenuItem::with_id("chat", t(lang, "chat"), false, None);
     let web = MenuItem::with_id("web", t(lang, "open_web"), true, None);
     let copy = MenuItem::with_id("copy", t(lang, "tray_copy_api"), true, None);
     let quit = MenuItem::with_id("quit", t(lang, "tray_quit"), true, None);
     let menu = Menu::new();
     let separator = PredefinedMenuItem::separator();
     if menu
-        .append_items(&[&start_stop, &web, &copy, &separator, &quit])
+        .append_items(&[&start_stop, &chat, &web, &copy, &separator, &quit])
         .is_err()
     {
         return false;
@@ -71,6 +75,7 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
         *s.borrow_mut() = Some(TrayState {
             icon: tray,
             start_stop,
+            chat,
             web,
             copy,
             quit,
@@ -105,6 +110,7 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
                 Phase::Stopped | Phase::Error => ctrl.send(Cmd::Start),
                 Phase::Stopping | Phase::Testing => {}
             },
+            "chat" => CHAT_REQUESTED.store(true, Ordering::SeqCst),
             "web" => {
                 platform::open(&format!("{}/", cfg.base_url()));
             }
@@ -118,6 +124,7 @@ pub fn create(ctrl: Controller, ctx: egui::Context, hwnd: isize, lang: Lang) -> 
                     platform::show_window(hwnd);
                 } else {
                     remove();
+                    crate::attach::forget_pasted();
                     std::process::exit(0);
                 }
             }
@@ -148,6 +155,7 @@ pub fn refresh(ctrl: &Controller) {
         }
         st.last = key;
         let _ = st.icon.set_tooltip(Some(&tip));
+        st.chat.set_enabled(snap.phase == Phase::Running);
         st.web.set_text(t(lang, "open_web"));
         st.copy.set_text(t(lang, "tray_copy_api"));
         let (label, enabled) = match snap.phase {

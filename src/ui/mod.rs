@@ -1,7 +1,6 @@
 //! Window (egui) with the look of basalt.jgulfo.com: black, orange accents and a translucent background. Or in cream (`colors`).
 
 mod app;
-#[allow(dead_code)] // the others are those of the chat
 mod colors;
 #[cfg(windows)]
 mod tray;
@@ -36,7 +35,41 @@ pub fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((rgba, info.width, info.height))
 }
 
-fn load_fonts(ctx: &egui::Context) {
+/// Scripts the usual fonts do not have: (first and last characters, fonts of Windows that do, the first one found is used).
+/// Those of the last ones go before the fonts of egui, that also have some, less clear. They are large, so each one is loaded when a text needs it.
+const SCRIPTS: [(&[(char, char)], &[&str]); 4] = [
+    // Chinese and Japanese
+    (&[('\u{2e80}', '\u{312f}'), ('\u{31a0}', '\u{9fff}'), ('\u{f900}', '\u{faff}'), ('\u{ff00}', '\u{ffef}')], &["msyh.ttc", "YuGothR.ttc", "msgothic.ttc"]),
+    // Korean
+    (&[('\u{1100}', '\u{11ff}'), ('\u{3130}', '\u{318f}'), ('\u{ac00}', '\u{d7af}')], &["malgun.ttf"]),
+    // arrows, mathematics and other symbols
+    (&[('\u{2100}', '\u{214f}'), ('\u{2190}', '\u{2bff}'), ('\u{1d400}', '\u{1d7ff}')], &["seguisym.ttf"]),
+    // emojis (in one colour: egui does not draw the others)
+    (&[('\u{2600}', '\u{27bf}'), ('\u{1f000}', '\u{1faff}')], &["seguiemj.ttf"]),
+];
+
+/// Bit `i`: the text needs `SCRIPTS[i]`.
+fn scripts(text: &str) -> u8 {
+    if text.is_ascii() {
+        return 0;
+    }
+    let has = |ranges: &[(char, char)]| text.chars().any(|c| ranges.iter().any(|r| (r.0..=r.1).contains(&c)));
+    SCRIPTS.iter().enumerate().map(|(i, s)| (has(s.0) as u8) << i).sum()
+}
+
+/// Loads the fonts a text needs, if they are not there yet.
+pub(crate) fn fonts_for(ctx: &egui::Context, text: &str) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static LOADED: AtomicU8 = AtomicU8::new(0);
+    let needed = scripts(text);
+    let loaded = LOADED.fetch_or(needed, Ordering::SeqCst);
+    if needed & !loaded != 0 {
+        load_fonts(ctx, loaded | needed);
+    }
+}
+
+/// `scripts`: those wanted besides the usual ones (see `SCRIPTS`).
+fn load_fonts(ctx: &egui::Context, scripts: u8) {
     let mut fonts = FontDefinitions::default();
     let dir = if cfg!(windows) {
         std::env::var("WINDIR")
@@ -45,11 +78,11 @@ fn load_fonts(ctx: &egui::Context) {
     } else {
         std::path::PathBuf::new()
     };
-    let try_load = |names: &[&str]| names.iter().find_map(|n| std::fs::read(dir.join(n)).ok());
+    let try_load = |names: &[&str]| names.iter().find_map(|n| crate::platform::map_file(&dir.join(n)));
     if let Some(b) = try_load(&["segoeui.ttf"]) {
         fonts
             .font_data
-            .insert("ui".into(), Arc::new(FontData::from_owned(b)));
+            .insert("ui".into(), Arc::new(FontData::from_static(b)));
         fonts
             .families
             .entry(FontFamily::Proportional)
@@ -59,17 +92,31 @@ fn load_fonts(ctx: &egui::Context) {
     if let Some(b) = try_load(&["seguisb.ttf", "segoeuib.ttf"]) {
         fonts
             .font_data
-            .insert("ui-semibold".into(), Arc::new(FontData::from_owned(b)));
+            .insert("ui-semibold".into(), Arc::new(FontData::from_static(b)));
     }
     if let Some(b) = try_load(&["CascadiaMono.ttf", "consola.ttf"]) {
         fonts
             .font_data
-            .insert("mono".into(), Arc::new(FontData::from_owned(b)));
+            .insert("mono".into(), Arc::new(FontData::from_static(b)));
         fonts
             .families
             .entry(FontFamily::Monospace)
             .or_default()
             .insert(0, "mono".into());
+    }
+    for (i, (_, files)) in SCRIPTS.iter().enumerate().filter(|(i, _)| scripts & (1 << i) != 0) {
+        let Some((name, bytes)) = files.iter().find_map(|f| Some((*f, crate::platform::map_file(&dir.join(f))?))) else { continue };
+        let mut font = FontData::from_static(bytes);
+        if i == 3 {
+            // the emojis are larger than the letters
+            font = font.tweak(egui::FontTweak { scale: 0.88, y_offset_factor: 0.08, ..Default::default() });
+        }
+        fonts.font_data.insert(name.into(), Arc::new(font));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let list = fonts.families.entry(family).or_default();
+            let at = if i >= 2 { list.len().min(1) } else { list.len() };
+            list.insert(at, name.into());
+        }
     }
     let mut semi: Vec<String> = vec![];
     if fonts.font_data.contains_key("ui-semibold") {
@@ -182,10 +229,25 @@ pub fn run(snapshot: Option<std::path::PathBuf>) {
         crate::platform::WINDOW_TITLE,
         options,
         Box::new(move |cc| {
-            load_fonts(&cc.egui_ctx);
+            load_fonts(&cc.egui_ctx, 0);
             Ok(Box::new(app::BasaltApp::new(cc, snapshot)))
         }),
     );
 }
 
 pub(crate) use apply_theme as theme;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fonts_only_when_needed() {
+        assert_eq!(scripts("ñandú — “Straße” 3 €"), 0);
+        assert_eq!(scripts("hola こんにちは"), 1);
+        assert_eq!(scripts("你好"), 1);
+        assert_eq!(scripts("안녕"), 2);
+        assert_eq!(scripts("x ∈ ℝ → 日"), 5);
+        assert_eq!(scripts("😀"), 8);
+    }
+}

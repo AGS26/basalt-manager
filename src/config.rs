@@ -57,6 +57,10 @@ pub struct Config {
     pub models: std::collections::BTreeMap<String, ModelSettings>,
     /// First installation (setup.rs).
     pub setup: SetupCfg,
+    /// The same context with every model, instead of the one each had.
+    pub context_shared: bool,
+    /// The one wanted then: a model that admits less, or that fits less, does not change it.
+    pub context_wanted: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -336,6 +340,18 @@ pub struct UiPrefs {
     pub check_updates: bool,
     /// Newest version of Basalt there was when the user chose an older one: it is not announced again.
     pub passed_over: String,
+    /// How much the model thinks in the chat: the last level chosen ("none", "low", "high"…, "on" in models without levels).
+    pub chat_effort: String,
+    /// Keep the chats, in the folder `chats` beside this file.
+    pub chat_history: bool,
+    /// Context used as a percentage, instead of "3.2K / 128K".
+    pub chat_percent: bool,
+    /// Open the chat as soon as Basalt has loaded.
+    pub chat_at_start: bool,
+    /// Size of the text of the chat, in points.
+    pub chat_size: f32,
+    /// Instructions for the model, in every conversation.
+    pub chat_instructions: String,
     /// Colours for people who do not tell some of them apart.
     pub color_blind: bool,
 }
@@ -353,6 +369,12 @@ impl Default for UiPrefs {
             close_action: "tray".into(),
             check_updates: true,
             passed_over: String::new(),
+            chat_effort: "high".into(),
+            chat_history: true,
+            chat_percent: false,
+            chat_at_start: false,
+            chat_size: 14.0,
+            chat_instructions: String::new(),
             color_blind: false,
         }
     }
@@ -486,6 +508,8 @@ impl Default for Config {
             models_dir: String::new(),
             models: Default::default(),
             setup: Default::default(),
+            context_shared: false,
+            context_wanted: String::new(),
         }
         .with_more_options()
     }
@@ -790,6 +814,61 @@ impl Config {
     /// Changes the model. Its settings come back if it was used before; if not, the ones of the previous model that it
     /// does not accept, or that only made sense with it, go back to their default.
     pub fn use_model(&mut self, path: &str) {
+        const LIMIT: &str = "context_limit"; // the one set by hand, among the settings of a model
+        let (old, new) = (file_name(&self.model), file_name(path));
+        let limit_of_new = self.models.get(&new).and_then(|m| m.values.get(LIMIT).cloned());
+        let Some((value, limit, fixed)) = self.option("context").map(|o| (o.value.clone(), o.limit.clone(), o.fixed_limit)) else {
+            return self.settings_of_model(path);
+        };
+        self.settings_of_model(path);
+        if old == new || new.is_empty() {
+            return;
+        }
+        if let Some(m) = self.models.get_mut(&old).filter(|_| fixed) {
+            m.values.insert(LIMIT.into(), limit.clone());
+        }
+        let max = self.model_max_context();
+        let at_most = |n: &str| n.trim().parse::<u64>().map_or_else(|_| n.to_string(), |v| v.min(max).to_string());
+        if self.context_shared {
+            let wanted = if self.context_wanted.trim().is_empty() { value } else { self.context_wanted.clone() };
+            self.set("context", at_most(&wanted));
+        }
+        // without one of its own, the limit is the recommended one (calculated later)
+        let limit = if self.context_shared { fixed.then_some(limit) } else { limit_of_new };
+        if let Some(o) = self.options.iter_mut().find(|o| o.key == "context") {
+            o.fixed_limit = limit.is_some();
+            if let Some(l) = limit {
+                o.limit = at_most(&l);
+            }
+        }
+    }
+
+    /// The most the model admits, whatever fits in this computer.
+    pub fn model_max_context(&self) -> u64 {
+        let all = self.option("context").and_then(|o| o.all_stops().into_iter().max()).unwrap_or(u64::MAX);
+        self.family().map_or(all, |f| f.max_context)
+    }
+
+    /// A context chosen by its amount, that can be more than the slider offers: then the limit goes up with it.
+    pub fn choose_context(&mut self, tokens: u64) {
+        let tokens = tokens.min(self.model_max_context());
+        if let Some(o) = self.options.iter_mut().find(|o| o.key == "context") {
+            o.value = tokens.to_string();
+            if o.limit.trim().parse::<u64>().is_ok_and(|l| l < tokens) {
+                (o.limit, o.fixed_limit) = (tokens.to_string(), true);
+            }
+        }
+        self.remember_context();
+    }
+
+    /// The user changed the context: it is the one for all the models, if they share it.
+    pub fn remember_context(&mut self) {
+        if let Some(value) = self.option("context").map(|o| o.value.clone()).filter(|_| self.context_shared) {
+            self.context_wanted = value;
+        }
+    }
+
+    fn settings_of_model(&mut self, path: &str) {
         let (old, new) = (file_name(&self.model), file_name(path));
         let old_family = self.family();
         self.model = path.trim().to_string();
@@ -1467,5 +1546,56 @@ mod tests {
         assert_eq!(c.port(), 9000);
         assert_eq!(c.serve_args, vec!["serve"]);
         assert!(c.ui.check_updates, "on for settings saved by older versions");
+    }
+
+    #[test]
+    fn context_of_each_model_or_of_all() {
+        let (qwen, gemma) = ("m/Qwen4-35B-A3B-NVFP4.basalt", "m/Gemma-4-31B-it-NVFP4-F8.basalt");
+        let context = |c: &Config| c.option("context").map(|o| (o.value.clone(), o.limit.clone(), o.fixed_limit)).unwrap();
+        let fix = |c: &mut Config, limit: &str| {
+            let o = c.options.iter_mut().find(|o| o.key == "context").unwrap();
+            (o.limit, o.fixed_limit) = (limit.into(), true);
+        };
+        let mut c = Config { model: qwen.into(), ..Default::default() };
+        fix(&mut c, "1048576");
+        c.set("context", "524288".into());
+        // each one its own, the limit set by hand too
+        c.use_model(gemma);
+        assert_eq!((context(&c).0.as_str(), context(&c).2), ("262144", false));
+        c.set("context", "32768".into());
+        c.use_model(qwen);
+        assert_eq!(context(&c), ("524288".into(), "1048576".into(), true));
+        c.use_model(gemma);
+        assert_eq!((context(&c).0.as_str(), context(&c).2), ("32768", false));
+        // the same for all, as far as each one goes
+        c.use_model(qwen);
+        c.context_shared = true;
+        c.remember_context();
+        c.use_model(gemma);
+        assert_eq!(context(&c), ("262144".into(), "262144".into(), true));
+        c.use_model(qwen);
+        assert_eq!(context(&c).0, "524288", "a smaller model does not lower it for the others");
+        c.set("context", "65536".into());
+        c.remember_context();
+        c.use_model(gemma);
+        assert_eq!(context(&c).0, "65536");
+        assert_eq!(c.model_max_context(), 262_144);
+    }
+
+    #[test]
+    fn a_context_chosen_in_the_chat() {
+        let mut c = Config { model: "m/Gemma-4-31B-it-NVFP4-F8.basalt".into(), ..Default::default() };
+        let set_limit = |c: &mut Config| {
+            let o = c.options.iter_mut().find(|o| o.key == "context").unwrap();
+            (o.limit, o.fixed_limit) = ("65536".into(), false);
+        };
+        let context = |c: &Config| c.option("context").map(|o| (o.value.clone(), o.limit.clone(), o.fixed_limit)).unwrap();
+        set_limit(&mut c);
+        c.choose_context(32_768);
+        assert_eq!(context(&c), ("32768".into(), "65536".into(), false));
+        c.choose_context(131_072);
+        assert_eq!(context(&c), ("131072".into(), "131072".into(), true), "more than recommended: the slider reaches it");
+        c.choose_context(1_048_576);
+        assert_eq!(context(&c).0, "262144", "never more than the model admits");
     }
 }

@@ -139,6 +139,14 @@ pub fn disk_free(dir: &std::path::Path) -> Option<u64> {
     ok.then(|| s.f_bavail as u64 * s.f_frsize as u64)
 }
 
+pub fn map_file(path: &std::path::Path) -> Option<&'static [u8]> {
+    std::fs::read(path).ok().map(|b| &*b.leak())
+}
+
+pub fn screen_of_own_window(_title: &str) -> Option<(f32, f32)> {
+    None
+}
+
 pub fn system_is_spanish() -> bool {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
@@ -164,6 +172,30 @@ pub fn copy_text(text: &str) -> bool {
         }
     }
     false
+}
+
+pub fn clipboard_files() -> Vec<PathBuf> {
+    vec![] // to do, as the rest of what the chat takes from the desktop
+}
+
+pub fn clipboard_has_files() -> bool {
+    false
+}
+
+pub fn clipboard_has_image() -> bool {
+    false
+}
+
+pub fn clipboard_image() -> Option<Vec<u8>> {
+    None
+}
+
+pub fn pasting() -> bool {
+    false
+}
+
+pub fn open_camera() -> Option<PathBuf> {
+    None
 }
 
 pub fn open(target: &str) -> bool {

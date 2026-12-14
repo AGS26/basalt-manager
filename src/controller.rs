@@ -136,7 +136,6 @@ pub struct Controller {
     shared: Arc<Mutex<Snapshot>>,
     tx: Sender<Cmd>,
     cancel: Arc<AtomicBool>,
-    #[cfg_attr(not(windows), allow(dead_code))] // used by the tray (Windows only for now)
     cfg: Arc<Mutex<Config>>,
     notify: Notify,
 }
@@ -212,7 +211,6 @@ impl Controller {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn config(&self) -> Config {
         self.cfg.lock().map(|c| c.clone()).unwrap_or_default()
     }
