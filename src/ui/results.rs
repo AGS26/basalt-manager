@@ -9,7 +9,6 @@ const WIDTH: f32 = 700.0;
 const ROW_H: f32 = 30.0;
 /// Right edges of the figures, from the right: load time, prose, code, mean.
 const COLUMNS: [f32; 4] = [8.0, 74.0, 139.0, 209.0];
-const BAR_COLOR: Color32 = Color32::from_rgb(0x5d, 0x7a, 0x96);
 
 /// Row of the recommendation: the last one whose values are all in it (the second phase comes last, with more values).
 fn recommended(rec: &AutoRec) -> Option<usize> {
@@ -54,7 +53,7 @@ impl BasaltApp {
     /// `--results --snapshot`: the same content in the main window, as egui cannot capture a secondary one.
     pub(super) fn results_in_main(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         let rec = self.cfg.auto.clone().unwrap_or_default();
-        let frame = egui::Frame::default().fill(BG).inner_margin(WINDOW_MARGIN);
+        let frame = egui::Frame::default().fill(bg()).inner_margin(WINDOW_MARGIN);
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.results_content(ui, &rec, snap));
     }
 
@@ -65,12 +64,12 @@ impl BasaltApp {
             let s = format!("{x:.decimals$}");
             if lang == Lang::Es { s.replace('.', ",") } else { s }
         };
-        ui.label(RichText::new(t(lang, "results_title")).font(semibold(18.0)).color(FG));
+        ui.label(RichText::new(t(lang, "results_title")).font(semibold(18.0)).color(fg()));
         let context = self.cfg.option("context").map(|o| self.value_label(o, &o.value)).unwrap_or_default();
         let model = snap.pack.as_ref().map(|p| p.name.trim_end_matches(".basalt").to_string());
         let about: Vec<String> =
             [model, Some(format!("{} {context}", t(lang, "results_context"))), Some(rec.at.clone())].into_iter().flatten().collect();
-        ui.label(RichText::new(about.join("  ·  ")).size(12.0).color(FG3));
+        ui.label(RichText::new(about.join("  ·  ")).size(12.0).color(fg3()));
         ui.add_space(8.0);
 
         // table: combination, bar, and the figures on the right
@@ -80,7 +79,7 @@ impl BasaltApp {
         let (head, _) = ui.allocate_exact_size(Vec2::new(full, 18.0), Sense::hover());
         for (key, from_right) in ["results_load", "results_prose", "results_code", "results_mean"].iter().zip(COLUMNS) {
             let at = egui::pos2(head.right() - from_right, head.center().y);
-            ui.painter().text(at, egui::Align2::RIGHT_CENTER, t(lang, key), small.clone(), FG3);
+            ui.painter().text(at, egui::Align2::RIGHT_CENTER, t(lang, key), small.clone(), fg3());
         }
         let winner = recommended(rec);
         let top = fastest(&rec.results).max(1.0);
@@ -89,7 +88,7 @@ impl BasaltApp {
         let label_w = rec
             .results
             .iter()
-            .map(|r| ui.painter().layout_no_wrap(self.combination(r), semibold(13.0), FG).size().x)
+            .map(|r| ui.painter().layout_no_wrap(self.combination(r), semibold(13.0), fg()).size().x)
             .fold(120.0f32, f32::max)
             .min(300.0)
             + 24.0;
@@ -98,12 +97,12 @@ impl BasaltApp {
             let p = ui.painter_at(r.expand(2.0));
             let best = winner == Some(i);
             if best {
-                p.rect_filled(r.expand2(Vec2::new(2.0, 0.0)), 6.0, alpha(ACCENT, 22));
+                p.rect_filled(r.expand2(Vec2::new(2.0, 0.0)), 6.0, alpha(orange(), 22));
             }
             let y = r.center().y;
             let name = self.combination(row);
             let font = if best { semibold(13.0) } else { egui::FontId::proportional(13.0) };
-            p.text(egui::pos2(r.left() + 8.0, y), egui::Align2::LEFT_CENTER, name, font, if best { FG } else { FG2 });
+            p.text(egui::pos2(r.left() + 8.0, y), egui::Align2::LEFT_CENTER, name, font, if best { fg() } else { fg2() });
             let Some(speed) = row.tok_s else {
                 let error = if crate::api::is_low_ram(&row.error) {
                     t(lang, "results_low_ram").to_string()
@@ -111,19 +110,19 @@ impl BasaltApp {
                     crate::i18n::reason(lang, row.error.lines().next().unwrap_or("")).chars().take(80).collect::<String>()
                 };
                 let text = format!("{}: {error}", t(lang, "results_failed"));
-                p.text(egui::pos2(r.left() + label_w, y), egui::Align2::LEFT_CENTER, text, small.clone(), ERROR);
+                p.text(egui::pos2(r.left() + label_w, y), egui::Align2::LEFT_CENTER, text, small.clone(), error_color());
                 continue;
             };
             let (from, to) = (r.left() + label_w, r.right() - COLUMNS[3] - 62.0);
             let end = from + (to - from) * (speed / top) as f32;
             let bar = egui::Rect::from_min_max(egui::pos2(from, y - 6.0), egui::pos2(end, y + 6.0));
             let round = egui::CornerRadius { nw: 0, sw: 0, ne: 4, se: 4 };
-            p.rect_filled(bar, round, if best { ACCENT } else { BAR_COLOR });
+            p.rect_filled(bar, round, if best { flame() } else { plain() });
             let figures = [
-                (row.load_s.map(|x| format!("{x:.0} s")), FG2),
-                (row.speeds.get(1).map(|x| number(*x, 1)), FG2),
-                (row.speeds.first().map(|x| number(*x, 1)), FG2),
-                (Some(number(speed, 1)), FG),
+                (row.load_s.map(|x| format!("{x:.0} s")), fg2()),
+                (row.speeds.get(1).map(|x| number(*x, 1)), fg2()),
+                (row.speeds.first().map(|x| number(*x, 1)), fg2()),
+                (Some(number(speed, 1)), fg()),
             ];
             for ((text, col), from_right) in figures.into_iter().zip(COLUMNS) {
                 let at = egui::pos2(r.right() - from_right, y);
@@ -132,7 +131,7 @@ impl BasaltApp {
         }
         ui.add_space(8.0);
         ui.spacing_mut().item_spacing.y = 5.0;
-        ui.label(RichText::new(t(lang, "results_units")).size(11.5).color(FG3));
+        ui.label(RichText::new(t(lang, "results_units")).size(11.5).color(fg3()));
         if let Some(row) = winner.map(|i| &rec.results[i]) {
             ui.add_space(4.0);
             let is_fastest = row.tok_s.unwrap_or(0.0) >= top - 1e-9;
@@ -140,7 +139,7 @@ impl BasaltApp {
             let why = if only { "results_only" } else if is_fastest { "results_fastest" } else { "results_tie" };
             let margin = number(self.cfg.autotest.tie_percent, 0);
             let text = format!("{}: {}. {}", t(lang, "results_best"), self.combination(row), t(lang, why).replace("{}", &margin));
-            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(FG)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(fg())).wrap());
         }
 
         // what applying it would change
@@ -148,16 +147,16 @@ impl BasaltApp {
         section(ui, t(lang, "results_changes"));
         let changes = self.changes(&self.auto_values(snap).0);
         if changes.is_empty() {
-            ui.label(RichText::new(t(lang, "results_no_changes")).size(12.5).color(FG2));
+            ui.label(RichText::new(t(lang, "results_no_changes")).size(12.5).color(fg2()));
         }
         egui::Grid::new("results-changes").num_columns(4).spacing([14.0, 5.0]).show(ui, |ui| {
             for pair in changes.chunks(2) {
                 for (name, old, new) in pair {
-                    ui.label(RichText::new(name).size(12.5).color(FG2));
+                    ui.label(RichText::new(name).size(12.5).color(fg2()));
                     ui.horizontal(|ui| {
                         ui.set_min_width(170.0);
-                        ui.label(RichText::new(format!("{old}  →")).size(12.5).color(FG3));
-                        ui.label(RichText::new(new).size(12.5).color(FG));
+                        ui.label(RichText::new(format!("{old}  →")).size(12.5).color(fg3()));
+                        ui.label(RichText::new(new).size(12.5).color(fg()));
                     });
                 }
                 ui.end_row();

@@ -1,7 +1,7 @@
 //! Window of the first installation: the computer, the model and the installation itself, that goes on by itself to a
 //! Basalt that answers. Part of app.rs (it uses its state).
 
-use super::models::{decimal, fit_reason, row_button, step_label, type_labels, GOOD};
+use super::models::{decimal, fit_reason, row_button, step_label, type_labels};
 use super::versions_window::{failure_label, size_label, stage_label};
 use super::*;
 use crate::catalog::{self, Local};
@@ -157,16 +157,16 @@ fn mark(ui: &mut egui::Ui, what: Mark) {
     };
     match what {
         Mark::Pending => {
-            p.circle_stroke(c, 5.0, Stroke::new(1.3f32, FG3));
+            p.circle_stroke(c, 5.0, Stroke::new(1.3f32, fg3()));
         }
         Mark::Going => {
-            p.circle_filled(c, 9.0, alpha(ACCENT, 45));
-            p.circle_filled(c, 4.5, ACCENT);
+            p.circle_filled(c, 9.0, alpha(orange(), 45));
+            p.circle_filled(c, 4.5, orange());
         }
-        Mark::Done => lines(&[(-5.0, 0.0), (-1.5, 4.0), (5.5, -4.5)], GOOD),
+        Mark::Done => lines(&[(-5.0, 0.0), (-1.5, 4.0), (5.5, -4.5)], good()),
         Mark::Bad => {
-            lines(&[(-4.0, -4.0), (4.0, 4.0)], ERROR);
-            lines(&[(-4.0, 4.0), (4.0, -4.0)], ERROR);
+            lines(&[(-4.0, -4.0), (4.0, 4.0)], error_color());
+            lines(&[(-4.0, 4.0), (4.0, -4.0)], error_color());
         }
     }
 }
@@ -300,7 +300,7 @@ impl BasaltApp {
                 self.setup_run = Some(self.new_run(view.home.clone(), "Qwen4-35B-A3B-NVFP4.basalt".into(), Status::Going));
             }
         }
-        let frame = egui::Frame::default().fill(BG).inner_margin(WINDOW_MARGIN);
+        let frame = egui::Frame::default().fill(bg()).inner_margin(WINDOW_MARGIN);
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.setup_content(ui, &mut view, snap));
         self.setup_view = Some(view);
     }
@@ -310,7 +310,7 @@ impl BasaltApp {
         let lang = self.lang;
         let closed = ui
             .horizontal(|ui| {
-                ui.label(RichText::new(t(lang, "setup_title")).font(semibold(18.0)).color(FG));
+                ui.label(RichText::new(t(lang, "setup_title")).font(semibold(18.0)).color(fg()));
                 help_button(ui, "setup", t(lang, "setup_title"), t(lang, "setup_help"), HELP_W);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| window_button(ui, WinButton::Close).clicked()).inner
             })
@@ -330,13 +330,13 @@ impl BasaltApp {
     fn setup_computer(&self, ui: &mut egui::Ui, view: &SetupView, found: Option<&Found>, snap: &Snapshot) -> Option<Action> {
         let lang = self.lang;
         let mut action = None;
-        text(ui, t(lang, "setup_1"), 12.0, FG3);
+        text(ui, t(lang, "setup_1"), 12.0, fg3());
         ui.add_space(8.0);
         card(false).show(ui, |ui| {
             ui.set_width(ui.available_width());
             section(ui, t(lang, "setup_computer"));
             let Some(f) = found else {
-                text(ui, t(lang, "checking"), 12.5, FG2);
+                text(ui, t(lang, "checking"), 12.5, fg2());
                 return;
             };
             for c in f.pc.checks() {
@@ -350,15 +350,15 @@ impl BasaltApp {
                         Item::Ram => "setup_ram",
                     };
                     let (r, _) = ui.allocate_exact_size(Vec2::new(96.0, 20.0), Sense::hover());
-                    ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, t(lang, key), egui::FontId::proportional(13.0), FG2);
+                    ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, t(lang, key), egui::FontId::proportional(13.0), fg2());
                     let value = if c.value.is_empty() { "—" } else { c.value.as_str() };
-                    ui.label(RichText::new(value).size(13.0).color(FG));
+                    ui.label(RichText::new(value).size(13.0).color(fg()));
                 });
                 let Some(why) = c.problem else { continue };
                 ui.horizontal_top(|ui| {
                     ui.add_space(28.0);
                     ui.vertical(|ui| {
-                        text(ui, t(lang, why), 12.0, ERROR);
+                        text(ui, t(lang, why), 12.0, error_color());
                         let link = match why {
                             "setup_no_gpu" | "setup_old_driver" => Some(("setup_get_driver", DRIVERS)),
                             "setup_ada_gpu" => Some(("setup_see_ada", BASALT_ADA)),
@@ -383,17 +383,17 @@ impl BasaltApp {
                         action = Some(Action::Folder);
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(view.home.to_string_lossy()).monospace().size(12.5).color(FG)).truncate());
+                        ui.add(egui::Label::new(RichText::new(view.home.to_string_lossy()).monospace().size(12.5).color(fg())).truncate());
                     });
                 });
             });
             let free = catalog::disk_free(&view.home).map(|f| format!("{} {}. ", size_label(lang, f), t(lang, "models_free")));
-            text(ui, format!("{}{}", free.unwrap_or_default(), t(lang, "setup_folder_hint")), 12.0, FG3);
+            text(ui, format!("{}{}", free.unwrap_or_default(), t(lang, "setup_folder_hint")), 12.0, fg3());
             if let Some(i) = found.and_then(|f| f.here.iter().find(|i| i.ready)) {
-                text(ui, t(lang, "setup_here").replace("{}", &label(i.version)), 12.0, GOOD);
+                text(ui, t(lang, "setup_here").replace("{}", &label(i.version)), 12.0, good());
             }
             if let Some(e) = &view.folder_error {
-                text(ui, format!("{}: {e}", t(lang, "setup_folder_bad")), 12.0, ERROR);
+                text(ui, format!("{}: {e}", t(lang, "setup_folder_bad")), 12.0, error_color());
             }
         });
         ui.add_space(12.0);
@@ -427,7 +427,7 @@ impl BasaltApp {
     fn setup_model(&self, ui: &mut egui::Ui, view: &mut SetupView, found: Option<&Found>, snap: &Snapshot) -> Option<Action> {
         let lang = self.lang;
         let mut action = None;
-        text(ui, t(lang, "setup_2"), 12.0, FG3);
+        text(ui, t(lang, "setup_2"), 12.0, fg3());
         ui.add_space(8.0);
         let state = self.catalog.state();
         if state.loading || view.list.as_ref().is_none_or(|l| l.at.elapsed() > Duration::from_secs(2)) {
@@ -446,13 +446,13 @@ impl BasaltApp {
         // the order would change while they arrive
         let waiting = state.loading || needs.is_none() || !snap.memory_ready;
         if let Some(e) = error {
-            text(ui, format!("{}: {}", t(lang, "setup_no_network"), crate::i18n::reason(lang, e)), 13.0, ERROR);
+            text(ui, format!("{}: {}", t(lang, "setup_no_network"), crate::i18n::reason(lang, e)), 13.0, error_color());
             ui.add_space(6.0);
             if small_button(ui, t(lang, "models_retry"), true).clicked() {
                 action = Some(Action::Refresh);
             }
         } else if waiting || list.is_empty() {
-            text(ui, t(lang, if waiting { "models_loading" } else { "models_none" }), 13.0, FG2);
+            text(ui, t(lang, if waiting { "models_loading" } else { "models_none" }), 13.0, fg2());
         }
         let picked = view.chosen.as_ref().and_then(|f| list.iter().find(|c| c.model.file == *f));
         let chosen = picked.or(list.first()).filter(|_| !waiting && error.is_none());
@@ -480,7 +480,7 @@ impl BasaltApp {
                 if list.len() > FEW {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let s = format!("{} ({})", t(lang, "setup_all"), list.len());
-                        ui.checkbox(&mut view.all, RichText::new(s).size(12.5).color(FG2));
+                        ui.checkbox(&mut view.all, RichText::new(s).size(12.5).color(fg2()));
                     });
                 }
             });
@@ -489,26 +489,26 @@ impl BasaltApp {
                 ui.set_width(ui.available_width());
                 let row = |ui: &mut egui::Ui, name: &str, value: String, col: Color32| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).size(12.5).color(FG2));
+                        ui.label(RichText::new(name).size(12.5).color(fg2()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(value).size(12.5).color(col)));
                     });
                 };
                 let amount = |n: u64| if n == 0 { t(lang, "setup_have_it").to_string() } else { size_label(lang, n) };
-                row(ui, t(lang, "setup_basalt_all"), amount(needs.unwrap_or_default().download()), FG);
-                row(ui, t(lang, "setup_the_model"), amount(model_left(chosen)), FG);
-                row(ui, t(lang, "setup_disk"), free.map_or("—".into(), |f| size_label(lang, f)), if chosen.short.is_some() { ERROR } else { FG });
+                row(ui, t(lang, "setup_basalt_all"), amount(needs.unwrap_or_default().download()), fg());
+                row(ui, t(lang, "setup_the_model"), amount(model_left(chosen)), fg());
+                row(ui, t(lang, "setup_disk"), free.map_or("—".into(), |f| size_label(lang, f)), if chosen.short.is_some() { error_color() } else { fg() });
                 if let Some(n) = chosen.short {
-                    text(ui, t(lang, "models_no_space").replace("{}", &size_label(lang, n)), 12.0, ERROR);
+                    text(ui, t(lang, "models_no_space").replace("{}", &size_label(lang, n)), 12.0, error_color());
                 }
             });
             if let Some(n) = found.and_then(|f| f.pc.commit_missing(&self.cfg, &chosen.usage)) {
                 ui.add_space(6.0);
-                text(ui, t(lang, "setup_commit").replace("{}", &decimal(lang, n)), 12.0, ACCENT);
+                text(ui, t(lang, "setup_commit").replace("{}", &decimal(lang, n)), 12.0, orange());
             }
         }
         ui.add_space(12.0);
         if snap.phase.active() {
-            text(ui, t(lang, "setup_stop_first"), 12.0, ACCENT);
+            text(ui, t(lang, "setup_stop_first"), 12.0, orange());
         }
         let total = chosen.map_or(0, |c| model_left(c) + needs.map_or(0, |n| n.download()));
         let go = match total {
@@ -535,21 +535,21 @@ impl BasaltApp {
         let p = ui.painter_at(r);
         let area = r.shrink2(Vec2::new(0.0, 3.0));
         let (fill, line) = match (chosen, resp.hovered()) {
-            (true, _) => (alpha(ACCENT, 10), ACCENT),
-            (_, true) => (alpha(RAISED, 110), LINE),
-            _ => (PANEL, LINE),
+            (true, _) => (alpha(orange(), 10), orange()),
+            (_, true) => (alpha(raised(), 110), rule()),
+            _ => (panel(), rule()),
         };
         p.rect_filled(area, 7.0, fill);
         p.rect_stroke(area, 7.0, Stroke::new(1.0f32, line), egui::StrokeKind::Inside);
         let dot = egui::pos2(r.left() + 20.0, r.center().y);
-        p.circle_stroke(dot, 6.5, Stroke::new(1.4f32, if chosen { ACCENT } else { FG3 }));
+        p.circle_stroke(dot, 6.5, Stroke::new(1.4f32, if chosen { orange() } else { fg3() }));
         if chosen {
-            p.circle_filled(dot, 3.5, ACCENT);
+            p.circle_filled(dot, 3.5, orange());
         }
         let (x, right) = (r.left() + 40.0, r.right() - 14.0);
         let (line1, line2) = (r.center().y - 9.0, r.center().y + 9.0);
-        let name = p.text(egui::pos2(x, line1), egui::Align2::LEFT_CENTER, c.model.name(), semibold(13.5), FG);
-        let tag = if best { Some(("setup_best", ACCENT)) } else { c.model.community.then_some(("models_community", FG2)) };
+        let name = p.text(egui::pos2(x, line1), egui::Align2::LEFT_CENTER, c.model.name(), semibold(13.5), fg());
+        let tag = if best { Some(("setup_best", orange())) } else { c.model.community.then_some(("models_community", fg2())) };
         if let Some((key, col)) = tag {
             let word = p.layout_no_wrap(t(lang, key).to_string(), egui::FontId::proportional(11.0), col);
             let pill = egui::Rect::from_min_size(egui::pos2(name.right() + 10.0, line1 - 8.5), word.size() + Vec2::new(14.0, 3.0));
@@ -559,16 +559,16 @@ impl BasaltApp {
         let (kind, params) = type_labels(lang, &c.model);
         let about = [format!("{kind} {params}").trim().to_string(), fit_reason(lang, &c.usage)];
         let about: Vec<String> = about.into_iter().filter(|s| !s.is_empty()).collect();
-        p.text(egui::pos2(x, line2), egui::Align2::LEFT_CENTER, about.join("  ·  "), egui::FontId::proportional(11.5), if chosen { FG2 } else { FG3 });
+        p.text(egui::pos2(x, line2), egui::Align2::LEFT_CENTER, about.join("  ·  "), egui::FontId::proportional(11.5), if chosen { fg2() } else { fg3() });
         let have = match c.local {
             Local::Ready => Some("setup_have_it"),
             Local::Partial(_) => Some("setup_half"),
             _ => None,
         };
         let y = if have.is_some() { line1 } else { r.center().y };
-        p.text(egui::pos2(right, y), egui::Align2::RIGHT_CENTER, size_label(lang, c.model.size), egui::FontId::proportional(13.0), FG2);
+        p.text(egui::pos2(right, y), egui::Align2::RIGHT_CENTER, size_label(lang, c.model.size), egui::FontId::proportional(13.0), fg2());
         if let Some(key) = have {
-            p.text(egui::pos2(right, line2), egui::Align2::RIGHT_CENTER, t(lang, key), egui::FontId::proportional(11.5), GOOD);
+            p.text(egui::pos2(right, line2), egui::Align2::RIGHT_CENTER, t(lang, key), egui::FontId::proportional(11.5), good());
         }
         resp.on_hover_cursor(CursorIcon::PointingHand).clicked().then(|| Action::Choose(c.model.file.clone()))
     }
@@ -630,11 +630,11 @@ impl BasaltApp {
         let run = self.setup_run.as_ref()?;
         let done = run.step == Step::Done;
         let (about, col) = match &run.status {
-            _ if run.undoing => ("setup_undoing", FG2),
-            _ if done => ("setup_done", GOOD),
-            Status::Going => ("setup_going", FG3),
-            Status::Stopped => ("setup_stopped", FG2),
-            Status::Failed(_) => ("setup_failed", ERROR),
+            _ if run.undoing => ("setup_undoing", fg2()),
+            _ if done => ("setup_done", good()),
+            Status::Going => ("setup_going", fg3()),
+            Status::Stopped => ("setup_stopped", fg2()),
+            Status::Failed(_) => ("setup_failed", error_color()),
         };
         let mut action = None;
         text(ui, t(lang, about), 12.0, col);
@@ -646,9 +646,9 @@ impl BasaltApp {
                     mark(ui, line.mark);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.label(RichText::new(line.name).font(semibold(13.5)).color(if line.mark == Mark::Pending { FG2 } else { FG }));
+                        ui.label(RichText::new(line.name).font(semibold(13.5)).color(if line.mark == Mark::Pending { fg2() } else { fg() }));
                         if line.mark == Mark::Bad {
-                            text(ui, line.about, 12.0, ERROR);
+                            text(ui, line.about, 12.0, error_color());
                             // the reason is usually some lines before the last one
                             let log = snap.log_path.as_ref().filter(|_| run.step == Step::Start);
                             if log.is_some() && ui.link(RichText::new(t(lang, "view_log")).size(12.0)).clicked() {
@@ -657,15 +657,15 @@ impl BasaltApp {
                         } else {
                             // always as tall, so that the window does not jump from one step to the next
                             let about = if line.about.is_empty() { " ".to_string() } else { line.about };
-                            let col = if line.mark == Mark::Going { FG2 } else { FG3 };
+                            let col = if line.mark == Mark::Going { fg2() } else { fg3() };
                             ui.add(egui::Label::new(RichText::new(about).size(12.0).color(col)).truncate());
                         }
                         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), Sense::hover());
                         ui.add_space(3.0);
                         if let Some(f) = line.fraction {
-                            ui.painter().rect_filled(r, 1.5, RAISED);
+                            ui.painter().rect_filled(r, 1.5, raised());
                             let part = egui::Rect::from_min_size(r.min, Vec2::new(r.width() * f.clamp(0.0, 1.0), r.height()));
-                            ui.painter().rect_filled(part, 1.5, ACCENT);
+                            ui.painter().rect_filled(part, 1.5, orange());
                         }
                     });
                 });
@@ -686,7 +686,7 @@ impl BasaltApp {
         }
         if let Some(freed) = asking {
             let key = if self.cfg.setup.new_basalt { "setup_undo_all" } else { "setup_undo_model" };
-            text(ui, t(lang, key).replace("{}", &size_label(lang, freed)), 12.5, ERROR);
+            text(ui, t(lang, key).replace("{}", &size_label(lang, freed)), 12.5, error_color());
             ui.add_space(6.0);
             // the one that deletes is not where the one that asked was: a double click does nothing
             return match plain_buttons(ui, &[t(lang, "models_keep")], (t(lang, "setup_undo_yes"), true, true), W) {

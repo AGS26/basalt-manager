@@ -1,7 +1,7 @@
 //! Window with the versions of Magma and of Basalt: what the new ones bring, installing them and, with Basalt, changing from
 //! one to another; and the notice about them in the header. Part of app.rs (it uses its state).
 
-use super::models::{bin_button, decimal, duration_label, row_button, GOOD};
+use super::models::{bin_button, decimal, duration_label, row_button};
 use super::*;
 use crate::download::Step;
 use crate::versions::{self, label, Active, Env, Failure, Installed, Needs, Release, Stage, State, Target, Version};
@@ -163,13 +163,13 @@ fn needs_label(lang: Lang, n: &Needs) -> String {
 fn note_line(ui: &mut egui::Ui, text: &str) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        ui.label(RichText::new("•").size(12.5).color(ACCENT));
+        ui.label(RichText::new("•").size(12.5).color(orange()));
         let mut job = egui::text::LayoutJob::default();
         for s in versions::spans(text) {
             let (font, color) = match (s.code, s.strong) {
-                (true, _) => (egui::FontId::monospace(11.5), FG),
-                (_, true) => (semibold(12.5), FG),
-                _ => (egui::FontId::proportional(12.5), FG2),
+                (true, _) => (egui::FontId::monospace(11.5), fg()),
+                (_, true) => (semibold(12.5), fg()),
+                _ => (egui::FontId::proportional(12.5), fg2()),
             };
             job.append(&s.text, 0.0, egui::TextFormat { font_id: font, color, ..Default::default() });
         }
@@ -182,19 +182,19 @@ fn note_line(ui: &mut egui::Ui, text: &str) {
 fn row_name(ui: &mut egui::Ui, r: egui::Rect, name: &str, page: Option<&str>, newer: bool, lang: Lang) -> bool {
     let p = ui.painter_at(r);
     let y = r.top() + 15.0;
-    let galley = p.layout_no_wrap(name.to_string(), semibold(13.5), FG);
+    let galley = p.layout_no_wrap(name.to_string(), semibold(13.5), fg());
     let at = egui::Rect::from_min_size(egui::pos2(r.left(), y - galley.size().y / 2.0), galley.size());
-    p.galley(at.min, galley, FG);
+    p.galley(at.min, galley, fg());
     if newer {
-        let tag = p.layout_no_wrap(t(lang, "ver_new").to_string(), egui::FontId::proportional(11.0), ACCENT);
+        let tag = p.layout_no_wrap(t(lang, "ver_new").to_string(), egui::FontId::proportional(11.0), orange());
         let pill = egui::Rect::from_min_size(egui::pos2(at.right() + 10.0, y - 8.5), tag.size() + Vec2::new(14.0, 3.0));
-        p.rect_stroke(pill, 8.0, Stroke::new(1.0f32, alpha(ACCENT, 140)), egui::StrokeKind::Inside);
-        p.galley(pill.center() - tag.size() / 2.0, tag, ACCENT);
+        p.rect_stroke(pill, 8.0, Stroke::new(1.0f32, alpha(orange(), 140)), egui::StrokeKind::Inside);
+        p.galley(pill.center() - tag.size() / 2.0, tag, orange());
     }
     let Some(page) = page else { return false };
     let link = ui.interact(at, ui.id().with(("version-page", name)), Sense::click());
     if link.hovered() {
-        p.line_segment([at.left_bottom(), at.right_bottom()], Stroke::new(1.0f32, FG2));
+        p.line_segment([at.left_bottom(), at.right_bottom()], Stroke::new(1.0f32, fg2()));
     }
     link.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("{}\n{page}", t(lang, "ver_page"))).clicked()
 }
@@ -215,8 +215,8 @@ fn row_line(ui: &mut egui::Ui, r: egui::Rect, end: f32, text: &str, col: Color32
 /// Progress, along the bottom of a row.
 fn row_bar(p: &egui::Painter, r: egui::Rect, fraction: f32) {
     let bar = egui::Rect::from_min_max(egui::pos2(r.left(), r.bottom() - 4.0), egui::pos2(r.right() - SIZE_RIGHT, r.bottom() - 2.0));
-    p.rect_filled(bar, 1.0, RAISED);
-    p.rect_filled(egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * fraction, bar.height())), 1.0, ACCENT);
+    p.rect_filled(bar, 1.0, raised());
+    p.rect_filled(egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * fraction, bar.height())), 1.0, orange());
 }
 
 impl BasaltApp {
@@ -249,7 +249,7 @@ impl BasaltApp {
     pub(super) fn versions_in_main(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         let Some(mut view) = self.versions_view.take() else { return };
         view.all = std::env::args().any(|a| a == "--all");
-        let frame = egui::Frame::default().fill(BG).inner_margin(WINDOW_MARGIN);
+        let frame = egui::Frame::default().fill(bg()).inner_margin(WINDOW_MARGIN);
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.versions_content(ui, &mut view, snap));
         self.versions_view = Some(view);
     }
@@ -276,23 +276,23 @@ impl BasaltApp {
         let button = |ui: &mut egui::Ui, width: f32, enabled: bool| {
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, H), if enabled { Sense::click() } else { Sense::hover() });
             if enabled && resp.hovered() {
-                ui.painter().rect_filled(rect, 0.0, alpha(RAISED, 170));
+                ui.painter().rect_filled(rect, 0.0, alpha(raised(), 170));
             }
             (rect, if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp })
         };
         let mut bar = |ui: &mut egui::Ui, fraction: f32, tip: String| {
             let (rect, resp) = button(ui, 48.0, true);
             let line = egui::Rect::from_center_size(rect.center(), Vec2::new(34.0, 4.0));
-            ui.painter().rect_filled(line, 2.0, Color32::from_rgb(0x3a, 0x45, 0x50));
+            ui.painter().rect_filled(line, 2.0, raised());
             let done = egui::Rect::from_min_size(line.min, Vec2::new(line.width() * fraction.clamp(0.0, 1.0), line.height()));
-            ui.painter().rect_filled(done, 2.0, ACCENT);
+            ui.painter().rect_filled(done, 2.0, orange());
             open |= resp.on_hover_text(tip).clicked();
         };
         let (mut news, mut failed) = (vec![], None);
         match self.upd.state() {
             State::Ready(r) => {
                 let can = self.can_restart(snap);
-                let col = if can { ACCENT } else { FG3 };
+                let col = if can { orange() } else { fg3() };
                 let galley = ui.painter().layout_no_wrap(t(lang, "upd_restart_short").to_string(), semibold(12.5), col);
                 let (rect, resp) = button(ui, galley.size().x + 20.0, can);
                 ui.painter().galley(rect.center() - galley.size() / 2.0, galley, col);
@@ -316,18 +316,18 @@ impl BasaltApp {
         }
         if !news.is_empty() {
             let text = news.join("  ·  ");
-            let galley = ui.painter().layout_no_wrap(text.clone(), semibold(12.5), ACCENT);
+            let galley = ui.painter().layout_no_wrap(text.clone(), semibold(12.5), orange());
             let whole = galley.size().x + 44.0;
             let fits = whole <= ui.available_width();
             let (rect, resp) = button(ui, if fits { whole } else { 42.0 }, true);
-            let (c, s) = (egui::pos2(if fits { rect.left() + 18.0 } else { rect.center().x }, rect.center().y), Stroke::new(1.6f32, ACCENT));
+            let (c, s) = (egui::pos2(if fits { rect.left() + 18.0 } else { rect.center().x }, rect.center().y), Stroke::new(1.6f32, orange()));
             let p = ui.painter();
             p.line_segment([c + Vec2::new(0.0, -6.0), c + Vec2::new(0.0, 2.5)], s);
             p.line_segment([c + Vec2::new(-3.8, -1.2), c + Vec2::new(0.0, 2.6)], s);
             p.line_segment([c + Vec2::new(3.8, -1.2), c + Vec2::new(0.0, 2.6)], s);
             p.line_segment([c + Vec2::new(-5.5, 6.0), c + Vec2::new(5.5, 6.0)], s);
             if fits {
-                p.galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, ACCENT);
+                p.galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, orange());
             }
             let mut tip = format!("{} {text}\n{}", t(lang, "upd_available"), t(lang, "upd_click_see"));
             if let Some(e) = failed {
@@ -363,18 +363,18 @@ impl BasaltApp {
         }
         let have = t(lang, "upd_you_have").replace("{}", env!("CARGO_PKG_VERSION"));
         let (text, col) = match &state {
-            State::Idle => (String::new(), FG3),
-            State::Checking => (t(lang, "checking").into(), FG3),
-            State::UpToDate => (t(lang, "upd_latest").into(), FG3),
-            State::CheckFailed(e) => (format!("{}: {}", t(lang, "upd_check_failed"), crate::i18n::reason(lang, e)), ERROR),
-            State::Available(_, Some(e)) => (format!("{}: {}", t(lang, "upd_failed"), crate::i18n::reason(lang, e)), ERROR),
-            State::Available(r, None) => (format!("{have}  ·  {} {}", t(lang, "ver_date"), r.date), FG3),
+            State::Idle => (String::new(), fg3()),
+            State::Checking => (t(lang, "checking").into(), fg3()),
+            State::UpToDate => (t(lang, "upd_latest").into(), fg3()),
+            State::CheckFailed(e) => (format!("{}: {}", t(lang, "upd_check_failed"), crate::i18n::reason(lang, e)), error_color()),
+            State::Available(_, Some(e)) => (format!("{}: {}", t(lang, "upd_failed"), crate::i18n::reason(lang, e)), error_color()),
+            State::Available(r, None) => (format!("{have}  ·  {} {}", t(lang, "ver_date"), r.date), fg3()),
             State::Downloading(r, f) => {
                 let done = format!("{:.0}", r.file.size as f64 * *f as f64 / 1e6);
                 let of = t(lang, "models_of").replace("{a}", &done).replace("{b}", &size_label(lang, r.file.size));
-                (format!("{}  ·  {of}", t(lang, "upd_downloading")), FG2)
+                (format!("{}  ·  {of}", t(lang, "upd_downloading")), fg2())
             }
-            State::Ready(_) => (format!("{have}  ·  {}", t(lang, if can_restart { "upd_ready_hint" } else { "upd_wait" })), FG2),
+            State::Ready(_) => (format!("{have}  ·  {}", t(lang, if can_restart { "upd_ready_hint" } else { "upd_wait" })), fg2()),
         };
         row_line(ui, r, r.right() - SIZE_RIGHT - 70.0, &text, col);
         if let State::Downloading(_, f) = &state {
@@ -382,7 +382,7 @@ impl BasaltApp {
         }
         if let State::Available(new, _) = &state {
             let right = egui::pos2(r.right() - SIZE_RIGHT, r.center().y);
-            ui.painter().text(right, egui::Align2::RIGHT_CENTER, size_label(lang, new.file.size), egui::FontId::proportional(13.0), FG2);
+            ui.painter().text(right, egui::Align2::RIGHT_CENTER, size_label(lang, new.file.size), egui::FontId::proportional(13.0), fg2());
         }
         let place = egui::Rect::from_center_size(egui::pos2(r.right() - BUTTON_W / 2.0, r.center().y), Vec2::new(BUTTON_W, 28.0));
         let (key, primary, enabled) = match &state {
@@ -391,7 +391,7 @@ impl BasaltApp {
             State::Ready(_) => ("upd_restart_short", true, can_restart),
             State::CheckFailed(_) => ("models_retry", false, true),
             _ => {
-                ui.painter().text(place.center(), egui::Align2::CENTER_CENTER, t(lang, "models_in_use"), semibold(13.0), GOOD);
+                ui.painter().text(place.center(), egui::Align2::CENTER_CENTER, t(lang, "models_in_use"), semibold(13.0), good());
                 return action;
             }
         };
@@ -414,7 +414,7 @@ impl BasaltApp {
 
         let closed = ui
             .horizontal(|ui| {
-                ui.label(RichText::new(t(lang, "ver_title")).font(semibold(18.0)).color(FG));
+                ui.label(RichText::new(t(lang, "ver_title")).font(semibold(18.0)).color(fg()));
                 help_button(ui, "versions", t(lang, "ver_title"), t(lang, "ver_help"), HELP_W);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| window_button(ui, WinButton::Close).clicked()).inner
             })
@@ -430,10 +430,10 @@ impl BasaltApp {
         .chain(newest.map(|r| format!("Basalt {}", label(r.version))))
         .collect();
         let (about, col) = match &state.error {
-            Some(e) => (format!("{}: {}", t(lang, "upd_check_failed"), crate::i18n::reason(lang, e)), ERROR),
-            _ if !news.is_empty() => (format!("{} {}", t(lang, "upd_available"), news.join("  ·  ")), ACCENT),
-            _ if state.checking || state.releases.is_empty() => (t(lang, "checking").into(), FG3),
-            _ => (t(lang, "upd_to_date").into(), FG3),
+            Some(e) => (format!("{}: {}", t(lang, "upd_check_failed"), crate::i18n::reason(lang, e)), error_color()),
+            _ if !news.is_empty() => (format!("{} {}", t(lang, "upd_available"), news.join("  ·  ")), orange()),
+            _ if state.checking || state.releases.is_empty() => (t(lang, "checking").into(), fg3()),
+            _ => (t(lang, "upd_to_date").into(), fg3()),
         };
         ui.label(RichText::new(about).size(12.0).color(col));
         ui.add_space(8.0);
@@ -470,14 +470,14 @@ impl BasaltApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if others > 0 {
                     let text = format!("{} ({others})", t(lang, "ver_show_all"));
-                    ui.checkbox(&mut view.all, RichText::new(text).size(12.5).color(FG2));
+                    ui.checkbox(&mut view.all, RichText::new(text).size(12.5).color(fg2()));
                 }
                 if state.error.is_some() && !state.checking && small_button(ui, t(lang, "models_retry"), true).clicked() {
                     action = Some(Action::Refresh);
                 }
                 let home = self.cfg.basalt_home();
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(home.to_string_lossy()).size(12.0).color(FG3)).truncate());
+                    ui.add(egui::Label::new(RichText::new(home.to_string_lossy()).size(12.0).color(fg3())).truncate());
                 });
             });
         });
@@ -525,10 +525,10 @@ impl BasaltApp {
                     if i > 0 {
                         ui.add_space(12.0);
                     }
-                    ui.label(RichText::new(t(lang, "ver_notes").replace("{}", &name)).font(semibold(14.0)).color(FG));
+                    ui.label(RichText::new(t(lang, "ver_notes").replace("{}", &name)).font(semibold(14.0)).color(fg()));
                     for (key, points) in sections.iter().filter(|s| !s.1.is_empty()) {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(t(lang, key)).size(12.0).color(ACCENT));
+                        ui.label(RichText::new(t(lang, key)).size(12.0).color(orange()));
                         points.iter().for_each(|p| note_line(ui, p));
                     }
                     ui.add_space(2.0);
@@ -567,7 +567,7 @@ impl BasaltApp {
         let p = ui.painter_at(r);
         if i > 0 || updater::SUPPORTED {
             // (Magma is above the first one)
-            p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0f32, alpha(LINE, 160)));
+            p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0f32, alpha(rule(), 160)));
         }
         let y = r.center().y;
         let active = state.active.as_ref().filter(|a| a.version == row.version);
@@ -585,17 +585,17 @@ impl BasaltApp {
         let failed = state.failed.as_ref().filter(|f| f.0 == row.version);
         let date = row.release.as_ref().map(|r| format!("{} {}", t(lang, "ver_date"), r.date));
         let (text, col) = match (active, asking, failed) {
-            (Some(a), ..) => (stage_label(lang, a), FG2),
-            (_, Some((_, Question::Switch, _)), _) => (t(lang, "ver_switch_ask").into(), ACCENT),
+            (Some(a), ..) => (stage_label(lang, a), fg2()),
+            (_, Some((_, Question::Switch, _)), _) => (t(lang, "ver_switch_ask").into(), orange()),
             (_, Some((_, Question::Delete, _)), _) => {
                 let size = row.installed.as_ref().map_or(0, |i| i.size);
                 let own = row.installed.as_ref().is_some_and(|i| i.dir.join(".venv").is_dir());
-                (t(lang, if own { "ver_delete_ask_venv" } else { "models_delete_ask" }).replace("{}", &size_label(lang, size)), ERROR)
+                (t(lang, if own { "ver_delete_ask_venv" } else { "models_delete_ask" }).replace("{}", &size_label(lang, size)), error_color())
             }
-            (_, _, Some((_, f))) => (failure_label(lang, f), ERROR),
-            _ if !lost.is_empty() => (format!("{}: {}", t(lang, "ver_lost"), lost.join(", ")), ACCENT),
-            _ if row.installed.as_ref().is_some_and(|i| !i.ready) => (t(lang, "ver_not_ready").into(), FG2),
-            _ => (date.unwrap_or_default(), FG3),
+            (_, _, Some((_, f))) => (failure_label(lang, f), error_color()),
+            _ if !lost.is_empty() => (format!("{}: {}", t(lang, "ver_lost"), lost.join(", ")), orange()),
+            _ if row.installed.as_ref().is_some_and(|i| !i.ready) => (t(lang, "ver_not_ready").into(), fg2()),
+            _ => (date.unwrap_or_default(), fg3()),
         };
         let end = if asking.is_some() { r.right() - 2.0 * ANSWER_W - 16.0 } else { r.right() - SIZE_RIGHT - 70.0 };
         row_line(ui, r, end, &text, col);
@@ -637,7 +637,7 @@ impl BasaltApp {
             _ => String::new(),
         };
         let right = egui::pos2(r.right() - SIZE_RIGHT, y);
-        let drawn = p.text(right, egui::Align2::RIGHT_CENTER, size, egui::FontId::proportional(13.0), FG2);
+        let drawn = p.text(right, egui::Align2::RIGHT_CENTER, size, egui::FontId::proportional(13.0), fg2());
         if let Some(n) = needs.filter(|n| n.download() > 0) {
             ui.interact(drawn.expand(6.0), ui.id().with(("version-size", row.version)), Sense::hover()).on_hover_text(needs_label(lang, &n));
         }
@@ -653,7 +653,7 @@ impl BasaltApp {
             return action;
         }
         if row.current && row.target().is_none() {
-            let (key, col) = if snap.phase == Phase::Running { ("models_in_use", GOOD) } else { ("ver_current", FG2) };
+            let (key, col) = if snap.phase == Phase::Running { ("models_in_use", good()) } else { ("ver_current", fg2()) };
             ui.painter().text(place.center(), egui::Align2::CENTER_CENTER, t(lang, key), semibold(13.0), col);
             return action;
         }

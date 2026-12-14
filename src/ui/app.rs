@@ -79,7 +79,7 @@ impl OwnWindow {
                 });
                 return;
             }
-            let frame = egui::Frame::default().fill(BG).inner_margin(WINDOW_MARGIN).stroke(Stroke::new(1.0f32, LINE));
+            let frame = egui::Frame::default().fill(bg()).inner_margin(WINDOW_MARGIN).stroke(Stroke::new(1.0f32, rule()));
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                 let drag = ui.interact(
                     egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(self.width, 56.0)),
@@ -101,7 +101,7 @@ impl OwnWindow {
         #[cfg(windows)]
         if self.frames < 3 {
             self.frames += 1;
-            platform::round_own_window(title);
+            platform::round_own_window(title, !is_light());
         }
         close
     }
@@ -189,6 +189,7 @@ impl BasaltApp {
             Err(e) => (Config::default(), Some(e)),
         };
         let lang = Lang::from_pref(&cfg.ui.language);
+        COLOR_BLIND.store(cfg.ui.color_blind, std::sync::atomic::Ordering::Relaxed);
 
         // HWND (Windows): to show/hide from the tray and for the window chrome
         #[allow(unused_mut)]
@@ -202,11 +203,12 @@ impl BasaltApp {
                 }
             }
         }
+        use_light(wants_light(&cfg.ui.theme, &cc.egui_ctx));
         let translucent = apply_backdrop(cc, &cfg.ui.backdrop);
         if let Some(h) = hwnd {
             #[cfg(windows)]
             {
-                platform::dark_title_bar(h);
+                platform::dark_title_bar(h, !is_light());
                 platform::borderless_chrome(h);
             }
             let _ = h;
@@ -462,13 +464,26 @@ impl BasaltApp {
     }
 }
 
+/// `theme`: dark | light | auto.
+fn wants_light(theme: &str, ctx: &egui::Context) -> bool {
+    match theme {
+        "light" => true,
+        "auto" => ctx.system_theme() == Some(egui::Theme::Light),
+        _ => false,
+    }
+}
+
 /// Windows 11 Acrylic/Mica backdrop. Returns whether the window ends up translucent.
-fn apply_backdrop(cc: &eframe::CreationContext<'_>, mode: &str) -> bool {
+fn apply_backdrop(cc: &impl raw_window_handle::HasWindowHandle, mode: &str) -> bool {
     #[cfg(windows)]
     {
         let ok = match mode {
-            "mica" => window_vibrancy::apply_mica(cc, Some(true)).is_ok(),
-            "acrylic" => window_vibrancy::apply_acrylic(cc, Some((14, 17, 20, 150))).is_ok(),
+            "mica" => window_vibrancy::apply_mica(cc, Some(!is_light())).is_ok(),
+            "acrylic" => {
+                // (a light window lets less through: what is behind is usually dark)
+                let c = bg();
+                window_vibrancy::apply_acrylic(cc, Some((c.r(), c.g(), c.b(), if is_light() { 225 } else { 150 }))).is_ok()
+            }
             _ => false,
         };
         return ok;
@@ -490,20 +505,20 @@ const CARD_FRAME: f32 = 2.0 * CARD_MARGIN + 2.0;
 fn card(translucent: bool) -> egui::Frame {
     egui::Frame::default()
         .fill(if translucent {
-            alpha(PANEL, 240)
+            alpha(panel(), 240)
         } else {
-            PANEL
+            panel()
         })
-        .stroke(Stroke::new(1.0f32, LINE))
+        .stroke(Stroke::new(1.0f32, rule()))
         .corner_radius(8.0)
         .inner_margin(egui::Margin::same(CARD_MARGIN as i8))
 }
 
 fn phase_color(p: Phase) -> Color32 {
     match p {
-        Phase::Stopped => FG3,
-        Phase::Error => ERROR,
-        _ => ACCENT,
+        Phase::Stopped => fg3(),
+        Phase::Error => error_color(),
+        _ => orange(),
     }
 }
 
@@ -550,24 +565,24 @@ fn tall_button(ui: &mut egui::Ui, text: &str, primary: bool, enabled: bool, heig
     let hover = enabled && resp.hovered();
     let p = ui.painter();
     let (fill, stroke, fg) = match (primary, enabled) {
-        (_, false) => (alpha(RAISED, 120), Stroke::new(1.0f32, LINE), FG3),
+        (_, false) => (alpha(raised(), 120), Stroke::new(1.0f32, rule()), fg3()),
         (true, true) => (
             if hover {
-                Color32::from_rgb(0xff, 0x8d, 0x5a)
+                flame_hover()
             } else {
-                ACCENT
+                flame()
             },
             Stroke::NONE,
-            ON_ACCENT,
+            on_flame(),
         ),
         (false, true) => (
             if hover {
-                alpha(ACCENT, 30)
+                alpha(orange(), 30)
             } else {
-                alpha(PANEL, 140)
+                alpha(panel(), 140)
             },
-            Stroke::new(1.0f32, if hover { ACCENT } else { alpha(ACCENT, 115) }),
-            FG,
+            Stroke::new(1.0f32, if hover { orange() } else { alpha(orange(), 115) }),
+            fg(),
         ),
     };
     p.rect_filled(rect, 7.0, fill);
@@ -652,15 +667,13 @@ enum Bar {
 }
 
 fn progress_bar(ui: &mut egui::Ui, text: &str, fraction: f32, height: f32, bar: Bar) -> egui::Response {
-    /// The empty part, over the window.
-    const EMPTY: Color32 = Color32::from_rgb(0x22, 0x2a, 0x31);
     let emptying = bar == Bar::Emptying;
     let sense = if matches!(bar, Bar::Emptying | Bar::Waiting) { Sense::hover() } else { Sense::click() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), sense);
     let p = ui.painter();
-    let full = if !emptying && resp.hovered() { Color32::from_rgb(0xff, 0x8d, 0x5a) } else { ACCENT };
-    let (done, rest) = if emptying { (EMPTY, full) } else { (full, EMPTY) };
-    let (on_done, on_rest) = if emptying { (FG, ON_ACCENT) } else { (ON_ACCENT, FG) };
+    let full = if !emptying && resp.hovered() { flame_hover() } else { flame() };
+    let (done, rest) = if emptying { (empty(), full) } else { (full, empty()) };
+    let (on_done, on_rest) = if emptying { (fg(), on_flame()) } else { (on_flame(), fg()) };
     p.rect_filled(rect, 7.0, rest);
     if matches!(bar, Bar::Beginning | Bar::Waiting) {
         let half = rect.width() * 0.22;
@@ -670,7 +683,7 @@ fn progress_bar(ui: &mut egui::Ui, text: &str, fraction: f32, height: f32, bar: 
         let most = (85.0 * (t * std::f32::consts::PI).sin()) as u8; // it comes and goes softly at the ends
         for (dx, strength) in [(-half, 0), (0.0, most), (half, 0)] {
             for y in [rect.top(), rect.bottom()] {
-                light.colored_vertex(egui::pos2(x + dx, y), alpha(ACCENT, strength));
+                light.colored_vertex(egui::pos2(x + dx, y), alpha(flame(), strength));
             }
         }
         for [a, b, c] in [[0, 1, 2], [1, 2, 3], [2, 3, 4], [3, 4, 5]] {
@@ -692,7 +705,7 @@ fn progress_bar(ui: &mut egui::Ui, text: &str, fraction: f32, height: f32, bar: 
     p.rect_stroke(
         rect,
         7.0,
-        Stroke::new(1.0f32, alpha(ACCENT, 140)),
+        Stroke::new(1.0f32, alpha(orange(), 140)),
         egui::StrokeKind::Inside,
     );
     // two-colour text: dark over the filled part, light over the empty part
@@ -701,7 +714,7 @@ fn progress_bar(ui: &mut egui::Ui, text: &str, fraction: f32, height: f32, bar: 
         job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 28.0);
         ui.painter().layout_job(job)
     };
-    let pos = rect.center() - galley(FG).size() / 2.0;
+    let pos = rect.center() - galley(fg()).size() / 2.0;
     ui.painter()
         .with_clip_rect(fill)
         .galley(pos, galley(on_done), on_done);
@@ -731,10 +744,10 @@ fn window_button(ui: &mut egui::Ui, kind: WinButton) -> egui::Response {
     let hover = resp.hovered();
     let p = ui.painter();
     if hover {
-        let fill = if kind == WinButton::Close { Color32::from_rgb(0xc4, 0x2b, 0x1c) } else { alpha(RAISED, 170) };
+        let fill = if kind == WinButton::Close { Color32::from_rgb(0xc4, 0x2b, 0x1c) } else { alpha(raised(), 170) };
         p.rect_filled(rect, 0.0, fill);
     }
-    let col = if hover { FG } else { FG2 };
+    let col = if hover { fg() } else { fg2() };
     let s = Stroke::new(1.0f32, col);
     let c = rect.center();
     match kind {
@@ -787,7 +800,7 @@ fn resize_edges(ctx: &egui::Context) {
 
 /// Section title inside a card.
 fn section(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).font(semibold(13.5)).color(FG));
+    ui.label(RichText::new(text).font(semibold(13.5)).color(fg()));
     ui.add_space(2.0);
 }
 
@@ -800,11 +813,11 @@ fn gear_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
         rect,
         6.0,
         if active {
-            alpha(ACCENT, 40)
+            alpha(orange(), 40)
         } else if hover {
-            alpha(RAISED, 140)
+            alpha(raised(), 140)
         } else {
-            alpha(PANEL, 120)
+            alpha(panel(), 120)
         },
     );
     p.rect_stroke(
@@ -813,16 +826,16 @@ fn gear_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
         Stroke::new(
             1.0f32,
             if active {
-                ACCENT
+                orange()
             } else if hover {
-                alpha(ACCENT, 110)
+                alpha(orange(), 110)
             } else {
-                LINE
+                rule()
             },
         ),
         egui::StrokeKind::Inside,
     );
-    let col = if active || hover { ACCENT } else { FG2 };
+    let col = if active || hover { orange() } else { fg2() };
     let c = rect.center();
     let stroke = Stroke::new(1.6f32, col);
     for k in 0..8 {
@@ -840,10 +853,11 @@ fn small_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response 
     let b = egui::Button::new(
         RichText::new(text)
             .size(12.5)
-            .color(if enabled { FG } else { FG3 }),
+            .color(if enabled { fg() } else { fg3() }),
     )
-    .fill(alpha(PANEL, 120))
-    .stroke(Stroke::new(1.0f32, LINE))
+    // (in cream, a veil that fades when it is disabled would end up brighter than the others)
+    .fill(if is_light() { panel() } else { alpha(panel(), 120) })
+    .stroke(Stroke::new(1.0f32, rule()))
     .corner_radius(6.0);
     let r = ui.add_enabled(enabled, b);
     if enabled {
@@ -854,7 +868,7 @@ fn small_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response 
 }
 
 fn question_mark(ui: &egui::Ui, rect: egui::Rect, active: bool) {
-    let col = if active { ACCENT } else { FG3 };
+    let col = if active { orange() } else { fg3() };
     ui.painter().circle_stroke(rect.center(), 8.0, Stroke::new(1.2f32, col));
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "?", semibold(11.5), col);
 }
@@ -977,38 +991,38 @@ fn slider(ui: &mut egui::Ui, id_key: &str, value: &mut String, scale: &Scale, re
     let shown = value.trim().parse().ok().or(rest.map(|r| r as f64)).unwrap_or(0.0);
     let knob = egui::pos2(track.left() + track.width() * scale.position(shown), track.center().y);
     let p = ui.painter();
-    p.rect_filled(track, 2.0, alpha(RAISED, 220));
+    p.rect_filled(track, 2.0, alpha(raised(), 220));
     let fill_col = if active {
-        ACCENT
+        orange()
     } else if enabled && !by_default {
-        FG3
+        fg3()
     } else {
-        alpha(FG3, 110)
+        alpha(fg3(), 110)
     };
     p.rect_filled(egui::Rect::from_min_max(track.left_top(), egui::pos2(knob.x, track.bottom())), 2.0, fill_col);
     {
         let (Scale::Stops(marks) | Scale::Linear(_, _, marks)) = scale;
         for s in *marks {
             let x = track.left() + track.width() * scale.position(*s as f64);
-            let c = if x <= knob.x + 0.5 { fill_col } else { alpha(FG3, 150) };
+            let c = if x <= knob.x + 0.5 { fill_col } else { alpha(fg3(), 150) };
             p.circle_filled(egui::pos2(x, track.center().y), 2.2, c);
         }
     }
     if active {
-        p.circle_filled(knob, 11.0, alpha(ACCENT, 45));
+        p.circle_filled(knob, 11.0, alpha(orange(), 45));
     }
     let knob_col = match (active, hover, enabled) {
-        (true, ..) => ACCENT,
-        (_, true, _) => FG,
-        (_, _, true) => FG2,
-        _ => FG3,
+        (true, ..) => orange(),
+        (_, true, _) => fg(),
+        (_, _, true) => fg2(),
+        _ => fg3(),
     };
     if by_default && !active {
-        p.circle_filled(knob, 7.0, PANEL);
-        p.circle_stroke(knob, 6.2, Stroke::new(1.6f32, if hover { FG2 } else { FG3 }));
+        p.circle_filled(knob, 7.0, panel());
+        p.circle_stroke(knob, 6.2, Stroke::new(1.6f32, if hover { fg2() } else { fg3() }));
     } else {
         p.circle_filled(knob, 7.0, knob_col);
-        p.circle_stroke(knob, 7.0, Stroke::new(1.0f32, alpha(BG, 200)));
+        p.circle_stroke(knob, 7.0, Stroke::new(1.0f32, alpha(bg(), 200)));
     }
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -1026,8 +1040,8 @@ fn amount_box(ui: &mut egui::Ui, lang: Lang, id_key: &str, value: &mut String, u
         config::format_amount(if by_default { empty.unwrap_or("") } else { value }, unit)
     });
     let col = match (enabled, by_default && editing.is_none()) {
-        (true, false) => FG,
-        _ => FG3,
+        (true, false) => fg(),
+        _ => fg3(),
     };
     let resp = ui
         .allocate_ui(size, |ui| {
@@ -1072,11 +1086,6 @@ fn amount_box(ui: &mut egui::Ui, lang: Lang, id_key: &str, value: &mut String, u
     false
 }
 
-/// Colours of the parts of the memory bars (checked for contrast and colour-blind separation on the card).
-const MEM_OTHERS: Color32 = Color32::from_rgb(0x56, 0x60, 0x6a);
-const MEM_FIXED: Color32 = Color32::from_rgb(0x4d, 0x8f, 0xcb);
-const MEM_EXPERTS: Color32 = ACCENT;
-const MEM_KV: Color32 = Color32::from_rgb(0x2f, 0xae, 0x86);
 
 /// One memory: name, bar by parts (fractions of the total; the empty end is what stays free) and "used / total". The
 /// parts grow smoothly to their size. Without a value yet, an orange highlight runs along the empty bar.
@@ -1086,12 +1095,12 @@ fn memory_bar(ui: &mut egui::Ui, name: &str, value: Option<&str>, parts: &[(f64,
     let p = ui.painter();
     let y = rect.center().y;
     let mono = egui::FontId::monospace(12.0);
-    p.text(egui::pos2(rect.left(), y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), FG2);
+    p.text(egui::pos2(rect.left(), y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), fg2());
     if let Some(value) = value {
-        p.text(egui::pos2(rect.right(), y), egui::Align2::RIGHT_CENTER, value, mono, FG);
+        p.text(egui::pos2(rect.right(), y), egui::Align2::RIGHT_CENTER, value, mono, fg());
     }
     let bar = egui::Rect::from_min_max(egui::pos2(rect.left() + 44.0, y - 5.0), egui::pos2(rect.right() - 108.0, y + 5.0));
-    p.rect_filled(bar, 3.0, alpha(RAISED, 150));
+    p.rect_filled(bar, 3.0, alpha(raised(), 150));
     let mut x = bar.left();
     for (i, (fraction, col)) in parts.iter().enumerate() {
         let shown = ui.ctx().animate_value_with_time(egui::Id::new(("memory-bar", name, i)), *fraction as f32, 0.35);
@@ -1110,7 +1119,7 @@ fn memory_bar(ui: &mut egui::Ui, name: &str, value: Option<&str>, parts: &[(f64,
         let mut mesh = egui::Mesh::default();
         for (dx, a) in [(-half, 0), (0.0, 210), (half, 0)] {
             for y in [bar.top(), bar.bottom()] {
-                mesh.colored_vertex(egui::pos2(center + dx, y), alpha(ACCENT, a));
+                mesh.colored_vertex(egui::pos2(center + dx, y), alpha(orange(), a));
             }
         }
         for i in [0, 2] {
@@ -1134,7 +1143,7 @@ fn short_tokens(v: &str) -> String {
 }
 
 fn help_body(ui: &mut egui::Ui, title: &str, text: &str) {
-    ui.label(RichText::new(title).font(semibold(14.0)).color(FG));
+    ui.label(RichText::new(title).font(semibold(14.0)).color(fg()));
     ui.add_space(2.0);
     for line in text.lines() {
         let line = line.trim();
@@ -1144,18 +1153,18 @@ fn help_body(ui: &mut egui::Ui, title: &str, text: &str) {
             let (value, expl) = rest.split_once(':').unwrap_or((rest, ""));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                ui.label(RichText::new("•  ").size(12.5).color(ACCENT));
-                ui.label(RichText::new(value.trim()).size(12.5).color(FG));
+                ui.label(RichText::new("•  ").size(12.5).color(orange()));
+                ui.label(RichText::new(value.trim()).size(12.5).color(fg()));
                 if !expl.is_empty() {
                     ui.label(
                         RichText::new(format!(": {}", expl.trim()))
                             .size(12.5)
-                            .color(FG2),
+                            .color(fg2()),
                     );
                 }
             });
         } else {
-            ui.label(RichText::new(line).size(12.5).color(FG2));
+            ui.label(RichText::new(line).size(12.5).color(fg2()));
         }
     }
 }
@@ -1181,9 +1190,6 @@ fn columns(ctx: &egui::Context, base: f32, right: f32) {
     const W: f32 = 19.0;
     const TOP_H: f32 = 3.6;
     const ROWS: i32 = 3;
-    const SIDES: [Color32; 3] = [Color32::from_rgb(0x1a, 0x20, 0x26), Color32::from_rgb(0x2a, 0x32, 0x3a), Color32::from_rgb(0x20, 0x27, 0x2e)];
-    const STONE: Color32 = Color32::from_rgb(0x4a, 0x56, 0x61);
-    const EDGE: Color32 = Color32::from_rgb(0x0b, 0x0e, 0x11);
     // (the title and, in the settings, the tabs are on the left)
     let left = (ctx.screen_rect().width() * 0.46).max(TITLE_W + 110.0);
     let right = right - 6.0; // the corner of the card is round
@@ -1192,6 +1198,7 @@ fn columns(ctx: &egui::Context, base: f32, right: f32) {
     }
     // behind everything else, over the header and the content
     let p = ctx.layer_painter(egui::LayerId::background()).with_clip_rect(egui::Rect::from_min_max(egui::pos2(left, TOP), egui::pos2(right, base)));
+    let stones = stone();
     for row in 0..ROWS {
         // the ones at the back first: higher, and darker
         let depth = row as f32;
@@ -1203,15 +1210,15 @@ fn columns(ctx: &egui::Context, base: f32, right: f32) {
             // the first ones only show their top from behind the card. (Nothing fades out: the background is translucent, so
             // there is no colour to fade to, and see-through columns would show the ones behind)
             let y = base - height + TOP_H + 1.0;
-            let shade = |c: Color32| mix(BG, c, 0.55 + 0.22 * depth);
-            let edge = Stroke::new(1.0f32, shade(EDGE));
+            let shade = |c: Color32| mix(bg(), c, 0.55 + 0.22 * depth);
+            let edge = Stroke::new(1.0f32, shade(stones[4]));
             let (a, b) = (W * 0.5, W * 0.225);
             for (side, (from, to)) in [((-a, 0.0), (-b, TOP_H)), ((-b, TOP_H), (b, TOP_H)), ((b, TOP_H), (a, 0.0))].into_iter().enumerate() {
                 let corners = vec![egui::pos2(x + from.0, y + from.1), egui::pos2(x + to.0, y + to.1), egui::pos2(x + to.0, base), egui::pos2(x + from.0, base)];
-                p.add(egui::Shape::convex_polygon(corners, shade(SIDES[side]), edge));
+                p.add(egui::Shape::convex_polygon(corners, shade(stones[side]), edge));
             }
             let hot = noise(i * 13 + row * 57 + 5) > 0.83;
-            let top = if hot { mix(BG, ACCENT, 0.85) } else { shade(STONE) };
+            let top = if hot { mix(bg(), flame(), 0.85) } else { shade(stones[3]) };
             let corners = [(-a, 0.0), (-b, -TOP_H), (b, -TOP_H), (a, 0.0), (b, TOP_H), (-b, TOP_H)].map(|(dx, dy)| egui::pos2(x + dx, y + dy));
             p.add(egui::Shape::convex_polygon(corners.to_vec(), top, edge));
         }
@@ -1239,7 +1246,7 @@ fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption
                 egui::Align2::LEFT_CENTER,
                 option_label(lang, o),
                 egui::FontId::proportional(13.0),
-                FG2,
+                fg2(),
             );
             let w = (ui.available_width() - SIDE).max(80.0);
             let stops = o.slider_stops();
@@ -1289,7 +1296,7 @@ fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption
                             v => format!("{}: {v}", t(lang, "by_default")),
                         };
                         let field = egui::TextEdit::singleline(&mut o.value)
-                            .hint_text(RichText::new(hint).color(FG3))
+                            .hint_text(RichText::new(hint).color(fg3()))
                             .vertical_align(Align::Center);
                         let r = ui.add_sized([if path { w - 36.0 } else { w }, 26.0], field);
                         if o.widget == "number" && r.changed() {
@@ -1360,11 +1367,12 @@ impl eframe::App for BasaltApp {
         if self.translucent {
             [0.0, 0.0, 0.0, 0.0]
         } else {
-            egui::Rgba::from(BG).to_array()
+            egui::Rgba::from(bg()).to_array()
         }
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.follow_theme(ctx, frame);
         let snap = self.ctrl.snapshot();
         debug_log_pointer(ctx);
         // new test result: it becomes Auto's recommendation (saved to the JSON)
@@ -1441,6 +1449,24 @@ impl eframe::App for BasaltApp {
 }
 
 impl BasaltApp {
+    /// Dark or light, as chosen in the settings or, if so chosen, as the system is now.
+    fn follow_theme(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if !use_light(wants_light(&self.cfg.ui.theme, ctx)) {
+            return;
+        }
+        super::theme(ctx, self.translucent);
+        if self.translucent {
+            apply_backdrop(frame, &self.cfg.ui.backdrop);
+        }
+        #[cfg(windows)]
+        if let Some(h) = self.hwnd {
+            platform::dark_title_bar(h, !is_light());
+        }
+        #[cfg(not(windows))]
+        let _ = frame;
+        ctx.request_repaint();
+    }
+
     /// What is drawn only when it can be seen.
     fn main_window(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         let time = ctx.input(|i| i.time);
@@ -1716,7 +1742,7 @@ impl BasaltApp {
         }
         ui.vertical(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new("Magma").font(semibold(22.0)).color(FG));
+            ui.label(RichText::new("Magma").font(semibold(22.0)).color(fg()));
             let (ver, warn) = match snap.probe.as_ref().and_then(|p| p.version.clone()) {
                 Some(v) => {
                     let differs = crate::probe::parse_version(&v)
@@ -1731,9 +1757,9 @@ impl BasaltApp {
                 RichText::new(format!("Basalt {ver}  ·  {}", self.cfg.shared_url().trim_start_matches("http://")))
                     .monospace()
                     .size(12.0)
-                    .color(FG2);
+                    .color(fg2());
             if warn {
-                line = line.color(ACCENT);
+                line = line.color(orange());
             }
             let r = ui.label(line);
             if warn {
@@ -1756,14 +1782,14 @@ impl BasaltApp {
                 egui::Align2::LEFT_CENTER,
                 label,
                 egui::FontId::proportional(12.5),
-                FG2,
+                fg2(),
             );
             // (the address in the network can be longer: a bit smaller, rather than cut)
             let font = egui::TextStyle::Monospace.resolve(ui.style());
-            let wide = ui.painter().layout_no_wrap(value.clone(), font.clone(), FG).size().x;
+            let wide = ui.painter().layout_no_wrap(value.clone(), font.clone(), fg()).size().x;
             let room = ui.available_width() - 70.0;
             let size = (font.size * (room / wide).min(1.0)).max(9.5);
-            ui.label(RichText::new(&value).monospace().size(size).color(FG));
+            ui.label(RichText::new(&value).monospace().size(size).color(fg()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let done = self.copied.as_ref().map_or(false, |(v, at)| {
                     *v == value && at.elapsed() < Duration::from_millis(1500)
@@ -1796,9 +1822,9 @@ impl BasaltApp {
                 let word = if almost { self.t("almost").into() } else { snap.word(self.lang) };
                 ui.label(RichText::new(word).font(semibold(16.0)).color(
                     if snap.phase == Phase::Error {
-                        ERROR
+                        error_color()
                     } else {
-                        FG
+                        fg()
                     },
                 ));
                 // what it is doing now, on the same line: the card does not grow and everything keeps fitting in the window
@@ -1813,7 +1839,7 @@ impl BasaltApp {
                 let mono = notice.is_none();
                 if let Some(line) = notice.or(doing) {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let text = RichText::new(&line).size(if mono { 11.0 } else { 12.0 }).color(if mono { FG3 } else { FG2 });
+                        let text = RichText::new(&line).size(if mono { 11.0 } else { 12.0 }).color(if mono { fg3() } else { fg2() });
                         let text = if mono { text.monospace() } else { text };
                         ui.add(egui::Label::new(text).truncate()).on_hover_text(line);
                     });
@@ -1825,7 +1851,7 @@ impl BasaltApp {
             let up = matches!(snap.phase, Phase::Running | Phase::Idle | Phase::Starting);
             ui.add_enabled_ui(true, |ui| {
                 if !up {
-                    ui.style_mut().visuals.override_text_color = Some(FG3);
+                    ui.style_mut().visuals.override_text_color = Some(fg3());
                 }
                 self.copy_row(ui, self.t("address"), format!("{base}/"));
                 self.copy_row(ui, self.t("api"), format!("{base}/v1"));
@@ -1851,7 +1877,7 @@ impl BasaltApp {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::new(70.0, 26.0), Sense::hover());
             let font = egui::FontId::proportional(12.5);
-            ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, t(lang, "model_short"), font, FG2);
+            ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, t(lang, "model_short"), font, fg2());
             let locked = snap.phase.active() && !matches!(snap.phase, Phase::Running | Phase::Idle);
             let current = name(&self.cfg.model);
             let shown = if current.is_empty() { t(lang, "pick_model").to_string() } else { current.clone() };
@@ -1954,7 +1980,7 @@ impl BasaltApp {
             ui.label(
                 RichText::new(text)
                     .size(12.5)
-                    .color(if *err { ERROR } else { FG2 }),
+                    .color(if *err { error_color() } else { fg2() }),
             );
         }
         // that there is no model is already said above, where it is chosen
@@ -1963,11 +1989,11 @@ impl BasaltApp {
         if !snap.phase.active() && !problems.is_empty() && !snap.probing && !self.needs_setup(snap) {
             ui.add_space(6.0);
             for p in problems {
-                ui.label(RichText::new(format!("• {p}")).size(12.5).color(ACCENT));
+                ui.label(RichText::new(format!("• {p}")).size(12.5).color(orange()));
             }
         }
         if let Some(e) = &self.save_error {
-            ui.label(RichText::new(e).size(12.0).color(ERROR));
+            ui.label(RichText::new(e).size(12.0).color(error_color()));
         }
     }
 
@@ -1992,11 +2018,11 @@ impl BasaltApp {
                 .spacing([18.0, 6.0])
                 .show(ui, |ui| {
                     for f in &self.cfg.status_fields {
-                        ui.label(RichText::new(field_label(lang, f)).size(12.5).color(FG2));
+                        ui.label(RichText::new(field_label(lang, f)).size(12.5).color(fg2()));
                         ui.label(
                             RichText::new(api::format_field(status, f, comma))
                                 .monospace()
-                                .color(FG),
+                                .color(fg()),
                         );
                         ui.end_row();
                     }
@@ -2008,8 +2034,7 @@ impl BasaltApp {
     /// what it reported. Until there is something to show, the same bars with a highlight running along them.
     /// `column_h`: height the column must reach with this card (0 = only what it needs).
     fn memory_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot, column_h: f32) {
-        const PARTS: [(&str, Color32); 4] =
-            [("mem_others", MEM_OTHERS), ("mem_fixed", MEM_FIXED), ("mem_experts", MEM_EXPERTS), ("mem_kv", MEM_KV)];
+        let parts_of: [(&str, Color32); 4] = [("mem_others", others()), ("mem_fixed", mem_fixed()), ("mem_experts", flame()), ("mem_kv", good())];
         let lang = self.lang;
         let flags = snap.probe.as_ref().and_then(|p| p.flags.as_ref());
         let args = self.cfg.build_args(flags).0;
@@ -2030,10 +2055,10 @@ impl BasaltApp {
                 Some(_) => "mem_estimate",
             };
             ui.horizontal(|ui| {
-                ui.label(RichText::new(t(lang, "memory")).font(semibold(14.0)).color(FG));
+                ui.label(RichText::new(t(lang, "memory")).font(semibold(14.0)).color(fg()));
                 if !source.is_empty() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(t(lang, source)).size(11.5).color(FG3));
+                        ui.label(RichText::new(t(lang, source)).size(11.5).color(fg3()));
                     });
                 }
             });
@@ -2045,7 +2070,7 @@ impl BasaltApp {
                 } else {
                     "mem_no_gpu"
                 };
-                ui.add(egui::Label::new(RichText::new(t(lang, reason)).size(12.5).color(FG2)).wrap());
+                ui.add(egui::Label::new(RichText::new(t(lang, reason)).size(12.5).color(fg2())).wrap());
                 ui.add_space((missing - CARD_FRAME - ui.min_rect().height() - ui.spacing().item_spacing.y).max(0.0));
                 return;
             }
@@ -2054,17 +2079,17 @@ impl BasaltApp {
             let note = usage.as_ref().and_then(|u| {
                 let fill = |key: &str, x: &str| t(lang, key).replace("{}", x);
                 if let Some(x) = u.missing {
-                    Some((fill("mem_missing", &gb(x)), t(lang, "mem_missing_help"), ACCENT))
+                    Some((fill("mem_missing", &gb(x)), t(lang, "mem_missing_help"), orange()))
                 } else if let Some(x) = u.missing_ram {
-                    Some((fill("mem_no_ram", &gb(x)), t(lang, "mem_no_ram_help"), ACCENT))
+                    Some((fill("mem_no_ram", &gb(x)), t(lang, "mem_no_ram_help"), orange()))
                 } else if let Some(n) = u.context_fits {
-                    Some((fill("mem_ctx", &(n / 1024).to_string()), t(lang, "mem_ctx_help"), ACCENT))
+                    Some((fill("mem_ctx", &(n / 1024).to_string()), t(lang, "mem_ctx_help"), orange()))
                 } else if u.ram_short {
-                    Some((fill("mem_ram_short", ""), t(lang, "mem_ram_short_help"), ACCENT))
+                    Some((fill("mem_ram_short", ""), t(lang, "mem_ram_short_help"), orange()))
                 } else if u.kv_needless {
-                    Some((fill("mem_kv_needless", ""), t(lang, "mem_kv_needless_help"), ACCENT))
+                    Some((fill("mem_kv_needless", ""), t(lang, "mem_kv_needless_help"), orange()))
                 } else {
-                    u.kv_unknown.then(|| (fill("mem_kv_unknown", ""), t(lang, "mem_kv_unknown_help"), FG2))
+                    u.kv_unknown.then(|| (fill("mem_kv_unknown", ""), t(lang, "mem_kv_unknown_help"), fg2()))
                 }
             });
             // what is left to reach the height of the other column is shared out between the rows
@@ -2076,41 +2101,41 @@ impl BasaltApp {
                 ui.add_space(gap);
                 let split = usage.as_ref().map(|u| if name == "VRAM" { &u.vram } else { &u.ram });
                 let Some(s) = split else {
-                    memory_bar(ui, name, None, &[(0.0, FG3); 4]);
+                    memory_bar(ui, name, None, &[(0.0, fg3()); 4]);
                     continue;
                 };
                 let sizes = [s.others, s.fixed, s.experts, s.kv];
                 let value = format!("{} / {} GB", gb(s.used()), gb(s.total));
-                let parts: Vec<_> = sizes.iter().zip(PARTS).map(|(x, p)| (x / s.total.max(0.1), p.1)).collect();
+                let parts: Vec<_> = sizes.iter().zip(parts_of).map(|(x, p)| (x / s.total.max(0.1), p.1)).collect();
                 memory_bar(ui, name, Some(&value), &parts).on_hover_ui(|ui| {
                     ui.set_max_width(300.0);
                     egui::Grid::new(("mem-tip", name)).num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
-                        let keys = PARTS.iter().map(|p| p.0).chain(["mem_free"]);
+                        let keys = parts_of.iter().map(|p| p.0).chain(["mem_free"]);
                         for (key, x) in keys.zip(sizes.into_iter().chain([s.free()])) {
-                            ui.label(RichText::new(t(lang, key)).size(12.5).color(FG2));
-                            ui.label(RichText::new(format!("{} GB", gb(x))).monospace().size(12.5).color(FG));
+                            ui.label(RichText::new(t(lang, key)).size(12.5).color(fg2()));
+                            ui.label(RichText::new(format!("{} GB", gb(x))).monospace().size(12.5).color(fg()));
                             ui.end_row();
                         }
                     });
                     ui.add_space(4.0);
-                    ui.label(RichText::new(t(lang, "mem_hint")).size(12.0).color(FG2));
+                    ui.label(RichText::new(t(lang, "mem_hint")).size(12.0).color(fg2()));
                 });
             }
             if ssd {
                 ui.add_space(gap);
                 match &usage {
                     None => {
-                        memory_bar(ui, "SSD", None, &[(0.0, FG3)]);
+                        memory_bar(ui, "SSD", None, &[(0.0, fg3())]);
                     }
                     Some(u) => {
                         let amount = if u.tight { "<1".to_string() } else { gb(u.experts_ssd) };
                         let value = format!("{amount} / {} GB", gb(u.experts_total));
-                        let parts = [(u.experts_ssd / u.experts_total, MEM_EXPERTS)];
+                        let parts = [(u.experts_ssd / u.experts_total, flame())];
                         memory_bar(ui, "SSD", Some(&value), &parts).on_hover_ui(|ui| {
                             ui.set_max_width(300.0);
-                            ui.label(RichText::new(t(lang, "mem_ssd_hint")).size(12.0).color(FG2));
+                            ui.label(RichText::new(t(lang, "mem_ssd_hint")).size(12.0).color(fg2()));
                             if u.tight {
-                                ui.label(RichText::new(t(lang, "mem_tight")).size(12.0).color(FG));
+                                ui.label(RichText::new(t(lang, "mem_tight")).size(12.0).color(fg()));
                             }
                         });
                     }
@@ -2119,10 +2144,10 @@ impl BasaltApp {
             ui.add_space(gap);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                for (key, col) in PARTS {
+                for (key, col) in parts_of {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
                     ui.painter().rect_filled(egui::Rect::from_center_size(r.center(), Vec2::splat(8.0)), 2.0, col);
-                    ui.label(RichText::new(t(lang, key)).size(11.5).color(FG2));
+                    ui.label(RichText::new(t(lang, key)).size(11.5).color(fg2()));
                     ui.add_space(4.0);
                 }
             });
@@ -2136,7 +2161,7 @@ impl BasaltApp {
                 question_mark(ui, mark, resp.hovered());
                 resp.on_hover_ui(|ui| {
                     ui.set_max_width(290.0);
-                    ui.label(RichText::new(help).size(12.5).color(FG2));
+                    ui.label(RichText::new(help).size(12.5).color(fg2()));
                 });
             }
             let natural = ui.min_rect().height() + CARD_FRAME - gap * gaps;
@@ -2159,18 +2184,18 @@ impl BasaltApp {
         card(self.translucent).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(self.t("settings")).font(semibold(14.0)).color(FG));
+                ui.label(RichText::new(self.t("settings")).font(semibold(14.0)).color(fg()));
                 // on the title's line, so that they take no room: everything has to fit without scrolling
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.cfg.exposed_without_key() {
-                        let text = RichText::new(self.t("exposed")).size(11.5).color(ACCENT);
+                        let text = RichText::new(self.t("exposed")).size(11.5).color(orange());
                         let r = ui.add(egui::Label::new(text).truncate().selectable(false).sense(Sense::click()));
                         if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(self.t("exposed_hint")).clicked() {
                             self.view_settings = true;
                             self.tab = SettingsTab::Basalt;
                         }
                     } else if snap.phase.active() {
-                        ui.label(RichText::new(self.t("next_start")).size(11.5).color(FG3));
+                        ui.label(RichText::new(self.t("next_start")).size(11.5).color(fg3()));
                     }
                 });
             });
@@ -2225,7 +2250,7 @@ impl BasaltApp {
             .iter()
             .map(|i| {
                 ui.painter()
-                    .layout_no_wrap(option_label(lang, &self.cfg.options[*i]), egui::FontId::proportional(13.0), FG2)
+                    .layout_no_wrap(option_label(lang, &self.cfg.options[*i]), egui::FontId::proportional(13.0), fg2())
                     .size()
                     .x
             })
@@ -2239,9 +2264,9 @@ impl BasaltApp {
         for i in rows {
             let o = &self.cfg.options[*i];
             let note = if self.cfg.option_supported(o, flags) == Some(false) {
-                Some((t(lang, "unsupported").to_string(), ACCENT))
+                Some((t(lang, "unsupported").to_string(), orange()))
             } else {
-                (!o.note.is_empty()).then(|| (o.note.clone(), FG3))
+                (!o.note.is_empty()).then(|| (o.note.clone(), fg3()))
             };
             let choices = self.cfg.choices_for(o);
             // nothing to choose with this model
@@ -2416,10 +2441,10 @@ impl BasaltApp {
             let mut answer = None;
             let modal = egui::Modal::new(egui::Id::new("switch-model")).frame(card(false).inner_margin(20.0)).show(ctx, |ui| {
                 ui.set_width(360.0);
-                ui.label(RichText::new(self.t("switch_title")).font(semibold(16.0)).color(FG));
+                ui.label(RichText::new(self.t("switch_title")).font(semibold(16.0)).color(fg()));
                 ui.add_space(6.0);
                 let text = self.t("switch_text").replace("{}", &name);
-                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(FG2)).wrap());
+                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(fg2())).wrap());
                 ui.add_space(12.0);
                 ui.spacing_mut().item_spacing.x = 12.0;
                 ui.columns(2, |c| {

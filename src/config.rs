@@ -319,6 +319,8 @@ pub struct StatusField {
 pub struct UiPrefs {
     /// auto | es | en
     pub language: String,
+    /// dark | light | auto (that of the system)
+    pub theme: String,
     /// acrylic | mica | none
     pub backdrop: String,
     pub tray_notice_shown: bool,
@@ -334,12 +336,15 @@ pub struct UiPrefs {
     pub check_updates: bool,
     /// Newest version of Basalt there was when the user chose an older one: it is not announced again.
     pub passed_over: String,
+    /// Colours for people who do not tell some of them apart.
+    pub color_blind: bool,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             language: "auto".into(),
+            theme: "dark".into(),
             backdrop: "acrylic".into(),
             tray_notice_shown: false,
             settings_open: true,
@@ -348,6 +353,7 @@ impl Default for UiPrefs {
             close_action: "tray".into(),
             check_updates: true,
             passed_over: String::new(),
+            color_blind: false,
         }
     }
 }

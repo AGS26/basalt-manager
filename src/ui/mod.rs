@@ -1,23 +1,15 @@
-//! Window (egui) with the look of basalt.jgulfo.com: black, orange accents and a translucent background.
+//! Window (egui) with the look of basalt.jgulfo.com: black, orange accents and a translucent background. Or in cream (`colors`).
 
 mod app;
+#[allow(dead_code)] // the others are those of the chat
+mod colors;
 #[cfg(windows)]
 mod tray;
 
-use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
+use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 use std::sync::Arc;
 
-// Palette (CSS variables of basalt.jgulfo.com)
-pub const BG: Color32 = Color32::from_rgb(0x0e, 0x11, 0x14);
-pub const PANEL: Color32 = Color32::from_rgb(0x15, 0x1a, 0x1f);
-pub const RAISED: Color32 = Color32::from_rgb(0x2a, 0x33, 0x3c);
-pub const LINE: Color32 = Color32::from_rgb(0x28, 0x31, 0x3a);
-pub const FG: Color32 = Color32::from_rgb(0xe9, 0xec, 0xee);
-pub const FG2: Color32 = Color32::from_rgb(0x9a, 0xa4, 0xad);
-pub const FG3: Color32 = Color32::from_rgb(0x6f, 0x79, 0x82);
-pub const ACCENT: Color32 = Color32::from_rgb(0xff, 0x7a, 0x3d);
-pub const ON_ACCENT: Color32 = BG;
-pub const ERROR: Color32 = Color32::from_rgb(0xff, 0x5d, 0x5d);
+pub use colors::*;
 
 pub const ICON_256: &[u8] = include_bytes!("../../assets/magma-256.png");
 /// Basalt's own icon, beside its name in the About tab.
@@ -42,10 +34,6 @@ pub fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
         _ => return None,
     };
     Some((rgba, info.width, info.height))
-}
-
-pub fn alpha(c: Color32, a: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
 fn load_fonts(ctx: &egui::Context) {
@@ -105,35 +93,43 @@ pub fn semibold(size: f32) -> FontId {
 }
 
 pub(crate) fn apply_theme(ctx: &egui::Context, translucent: bool) {
-    ctx.set_theme(egui::Theme::Dark);
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = if translucent { alpha(BG, 222) } else { BG };
-    v.window_fill = PANEL;
-    v.window_stroke = egui::Stroke::new(1.0f32, alpha(ACCENT, 70));
-    v.extreme_bg_color = Color32::from_rgb(0x0a, 0x0c, 0x0f);
-    v.faint_bg_color = PANEL;
+    let light = is_light();
+    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
+    let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    // (what is behind would only make the cream look dirty)
+    v.panel_fill = if translucent { alpha(bg(), if light { 250 } else { 222 }) } else { bg() };
+    v.window_fill = panel();
+    v.window_stroke = egui::Stroke::new(1.0f32, alpha(orange(), 70));
+    v.extreme_bg_color = field();
+    v.faint_bg_color = panel();
     v.override_text_color = None;
-    v.hyperlink_color = ACCENT;
-    v.selection.bg_fill = alpha(ACCENT, 90);
-    v.selection.stroke = egui::Stroke::new(1.0f32, ACCENT);
+    v.hyperlink_color = orange();
+    // a still cursor: blinking draws the whole window twice a second
+    v.text_cursor.blink = false;
+    v.text_cursor.stroke = egui::Stroke::new(2.0f32, orange());
+    v.selection.bg_fill = alpha(orange(), 90);
+    v.selection.stroke = egui::Stroke::new(1.0f32, orange());
     let w = &mut v.widgets;
-    w.noninteractive.bg_stroke = egui::Stroke::new(1.0f32, LINE);
-    w.noninteractive.fg_stroke = egui::Stroke::new(1.0f32, FG2);
-    w.inactive.bg_fill = RAISED;
-    w.inactive.weak_bg_fill = alpha(RAISED, 160);
-    w.inactive.bg_stroke = egui::Stroke::new(1.0f32, LINE);
-    w.inactive.fg_stroke = egui::Stroke::new(1.0f32, FG);
-    w.hovered.bg_fill = Color32::from_rgb(0x33, 0x3d, 0x47);
-    w.hovered.weak_bg_fill = Color32::from_rgb(0x33, 0x3d, 0x47);
-    w.hovered.bg_stroke = egui::Stroke::new(1.0f32, alpha(ACCENT, 115));
-    w.hovered.fg_stroke = egui::Stroke::new(1.0f32, FG);
-    w.active.bg_fill = alpha(ACCENT, 60);
-    w.active.weak_bg_fill = alpha(ACCENT, 60);
-    w.active.bg_stroke = egui::Stroke::new(1.0f32, ACCENT);
-    w.active.fg_stroke = egui::Stroke::new(1.0f32, FG);
-    w.open.bg_fill = RAISED;
-    w.open.weak_bg_fill = RAISED;
-    w.open.bg_stroke = egui::Stroke::new(1.0f32, alpha(ACCENT, 115));
+    if light {
+        w.noninteractive.weak_bg_fill = bg(); // what is disabled fades to this
+    }
+    w.noninteractive.bg_stroke = egui::Stroke::new(1.0f32, rule());
+    w.noninteractive.fg_stroke = egui::Stroke::new(1.0f32, fg2());
+    w.inactive.bg_fill = raised();
+    w.inactive.weak_bg_fill = alpha(raised(), 160);
+    w.inactive.bg_stroke = egui::Stroke::new(1.0f32, rule());
+    w.inactive.fg_stroke = egui::Stroke::new(1.0f32, fg());
+    w.hovered.bg_fill = raised_hover();
+    w.hovered.weak_bg_fill = raised_hover();
+    w.hovered.bg_stroke = egui::Stroke::new(1.0f32, alpha(orange(), 115));
+    w.hovered.fg_stroke = egui::Stroke::new(1.0f32, fg());
+    w.active.bg_fill = alpha(orange(), 60);
+    w.active.weak_bg_fill = alpha(orange(), 60);
+    w.active.bg_stroke = egui::Stroke::new(1.0f32, orange());
+    w.active.fg_stroke = egui::Stroke::new(1.0f32, fg());
+    w.open.bg_fill = raised();
+    w.open.weak_bg_fill = raised();
+    w.open.bg_stroke = egui::Stroke::new(1.0f32, alpha(orange(), 115));
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
         s.text_styles

@@ -19,18 +19,18 @@ enum Guide {
 fn tab_button(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), semibold(13.5), FG);
+        .layout_no_wrap(text.to_string(), semibold(13.5), fg());
     let size = Vec2::new(galley.size().x + 20.0, 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let col = if active {
-        FG
+        fg()
     } else if resp.hovered() {
-        FG2
+        fg2()
     } else {
-        FG3
+        fg3()
     };
     if resp.hovered() && !active {
-        ui.painter().rect_filled(rect, 6.0, alpha(RAISED, 90));
+        ui.painter().rect_filled(rect, 6.0, alpha(raised(), 90));
     }
     ui.painter().text(
         rect.center() - Vec2::new(0.0, 2.0),
@@ -46,7 +46,7 @@ fn tab_button(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
                 egui::pos2(rect.left() + 8.0, y),
                 egui::pos2(rect.right() - 8.0, y),
             ],
-            Stroke::new(2.0f32, ACCENT),
+            Stroke::new(2.0f32, orange()),
         );
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -56,19 +56,19 @@ fn tab_button(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
 fn chip(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), egui::FontId::monospace(12.5), FG);
+        .layout_no_wrap(text.to_string(), egui::FontId::monospace(12.5), fg());
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(galley.size().x + 22.0, 26.0), Sense::click());
     let (fill, stroke, fg) = if selected {
-        (alpha(ACCENT, 40), Stroke::new(1.0f32, ACCENT), FG)
+        (alpha(orange(), 40), Stroke::new(1.0f32, orange()), fg())
     } else if resp.hovered() {
         (
-            alpha(RAISED, 140),
-            Stroke::new(1.0f32, alpha(ACCENT, 110)),
-            FG,
+            alpha(raised(), 140),
+            Stroke::new(1.0f32, alpha(orange(), 110)),
+            fg(),
         )
     } else {
-        (alpha(PANEL, 120), Stroke::new(1.0f32, LINE), FG2)
+        (alpha(panel(), 120), Stroke::new(1.0f32, rule()), fg2())
     };
     ui.painter().rect_filled(rect, 13.0, fill);
     ui.painter()
@@ -198,7 +198,7 @@ impl BasaltApp {
                 if snap.phase.active() {
                     // painted on the title's line, so that it takes no room
                     let at = egui::pos2(ui.max_rect().right(), title + 9.0);
-                    ui.painter().text(at, egui::Align2::RIGHT_CENTER, t(lang, "next_start"), egui::FontId::proportional(11.5), FG3);
+                    ui.painter().text(at, egui::Align2::RIGHT_CENTER, t(lang, "next_start"), egui::FontId::proportional(11.5), fg3());
                 }
             },
             |app, ui| {
@@ -250,7 +250,7 @@ impl BasaltApp {
                     }
                 }
             });
-            ui.with_layout(Layout::top_down(Align::Min), |ui| ui.label(RichText::new(t(lang, "limit_note")).size(11.5).color(FG3)));
+            ui.with_layout(Layout::top_down(Align::Min), |ui| ui.label(RichText::new(t(lang, "limit_note")).size(11.5).color(fg3())));
             ui.add_space(4.0);
         }
         changed
@@ -267,7 +267,7 @@ impl BasaltApp {
             .map(|(title, list)| format!("{}: {}", t(lang, title), list.join(" ")))
             .collect();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(t(lang, "extra_args")).font(semibold(13.5)).color(FG));
+            ui.label(RichText::new(t(lang, "extra_args")).font(semibold(13.5)).color(fg()));
             help_button(ui, "extra_args", t(lang, "extra_args"), t(lang, "extra_args_note"), 290.0);
         });
         let font = egui::FontId::monospace(12.0);
@@ -275,7 +275,7 @@ impl BasaltApp {
         let rest = end - ui.cursor().top() - 8.0 - 22.0 * warnings.len() as f32;
         let text = self.extra_edit.get_or_insert_with(|| config::join_args(&self.cfg.extra_args));
         let edit = egui::TextEdit::multiline(text)
-            .hint_text(RichText::new(t(lang, "extra_args_hint")).font(egui::FontId::proportional(12.5)).color(FG3))
+            .hint_text(RichText::new(t(lang, "extra_args_hint")).font(egui::FontId::proportional(12.5)).color(fg3()))
             .font(font)
             .desired_rows((rest / line).clamp(1.0, 4.0) as usize)
             .desired_width(f32::INFINITY);
@@ -288,7 +288,7 @@ impl BasaltApp {
             }
         }
         for text in warnings {
-            ui.label(RichText::new(text).size(12.0).color(ACCENT));
+            ui.label(RichText::new(text).size(12.0).color(orange()));
         }
         changed
     }
@@ -299,7 +299,7 @@ impl BasaltApp {
         let lang = self.lang;
         let changed = std::cell::Cell::new(false);
         let check = |ui: &mut egui::Ui, value: &mut bool, key: &str| {
-            if ui.checkbox(value, RichText::new(t(lang, key)).size(13.0).color(FG)).changed() {
+            if ui.checkbox(value, RichText::new(t(lang, key)).size(13.0).color(fg())).changed() {
                 changed.set(true);
             }
         };
@@ -312,6 +312,24 @@ impl BasaltApp {
                 app.line_up(ui, 0);
                 app.close_action(ui);
                 ui.add_space(GAP);
+                app.line_up(ui, 1);
+                section(ui, t(lang, "sec_colors"));
+                app.theme_choice(ui);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    check(ui, &mut app.cfg.ui.color_blind, "set_color_blind");
+                    help_button(ui, "color_blind", t(lang, "set_color_blind"), t(lang, "set_color_blind_note"), 290.0);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (color, key) in [(error_color(), "color_error"), (good(), "color_good"), (mem_fixed(), "color_memory")] {
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        ui.painter().rect_filled(dot, 2.5, color);
+                        ui.label(RichText::new(t(lang, key)).size(12.0).color(fg2()));
+                        ui.add_space(6.0);
+                    }
+                });
+                ui.add_space(GAP);
             },
             |app, ui| {
                 section(ui, t(lang, "sec_window"));
@@ -320,23 +338,25 @@ impl BasaltApp {
                 ui.add_space(GAP);
                 app.marks.push(ui.cursor().top());
                 // a row, as tall as the title beside it, which has a "?"
-                ui.horizontal(|ui| ui.label(RichText::new(t(lang, "sec_start")).font(semibold(13.5)).color(FG)));
+                ui.horizontal(|ui| ui.label(RichText::new(t(lang, "sec_start")).font(semibold(13.5)).color(fg())));
                 check(ui, &mut app.cfg.ui.check_updates, "upd_at_start");
                 ui.add_space(GAP);
+                app.marks.push(ui.cursor().top());
+                section(ui, t(lang, "sec_config"));
+                ui.horizontal(|ui| {
+                    if small_button(ui, t(lang, "open"), true).clicked() {
+                        if !app.cfg_path.is_file() {
+                            app.save();
+                        }
+                        platform::open(&app.cfg_path.to_string_lossy());
+                    }
+                    let path = RichText::new(app.cfg_path.to_string_lossy()).monospace().size(11.0).color(fg3());
+                    ui.add(egui::Label::new(path).truncate());
+                });
             },
         );
-        section(ui, t(lang, "sec_config"));
-        ui.horizontal(|ui| {
-            if small_button(ui, t(lang, "open"), true).clicked() {
-                if !self.cfg_path.is_file() {
-                    self.save();
-                }
-                platform::open(&self.cfg_path.to_string_lossy());
-            }
-            let path = RichText::new(self.cfg_path.to_string_lossy()).monospace().size(11.0).color(FG3);
-            ui.add(egui::Label::new(path).truncate());
-        });
         if changed.get() {
+            COLOR_BLIND.store(self.cfg.ui.color_blind, std::sync::atomic::Ordering::Relaxed);
             self.save();
         }
     }
@@ -347,7 +367,7 @@ impl BasaltApp {
         let lang = self.lang;
         let title = crate::i18n::standard_label(KEY).map(|l| pick(lang, l)).unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&title).font(semibold(13.5)).color(FG));
+            ui.label(RichText::new(&title).font(semibold(13.5)).color(fg()));
             help_button(ui, KEY, &title, crate::i18n::option_help(lang, KEY), 290.0);
         });
         ui.horizontal_wrapped(|ui| {
@@ -357,6 +377,23 @@ impl BasaltApp {
                 if chip(ui, &label, chosen).clicked() && !chosen {
                     self.cfg.ui.close_action = value.into();
                     self.save();
+                }
+            }
+        });
+    }
+
+    /// Dark or light: applied at once (see `follow_theme`).
+    fn theme_choice(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let now = match self.cfg.ui.theme.as_str() {
+                x @ ("light" | "auto") => x.to_string(),
+                _ => "dark".into(),
+            };
+            for value in ["dark", "light", "auto"] {
+                if chip(ui, t(self.lang, &format!("theme_{value}")), now == value).clicked() && now != value {
+                    self.cfg.ui.theme = value.into();
+                    self.save();
+                    ui.ctx().request_repaint();
                 }
             }
         });
@@ -391,7 +428,7 @@ impl BasaltApp {
         self.halves(ui, Guide::Left, |app, ui| magma = app.product_magma(ui), |app, ui| basalt = app.product_basalt(ui, snap));
         ui.add_space(8.0);
         let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().rect_filled(line, 0.0, LINE);
+        ui.painter().rect_filled(line, 0.0, rule());
         ui.add_space(8.0);
         self.halves(ui, Guide::Left, |app, ui| models = app.install_paths(ui), |app, ui| app.install_state(ui, snap));
         let setup = self.install_buttons(ui, snap, end);
@@ -418,7 +455,7 @@ impl BasaltApp {
                 if let Some(icon) = icon {
                     ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(28.0)));
                 }
-                ui.label(RichText::new(name).font(semibold(16.0)).color(FG));
+                ui.label(RichText::new(name).font(semibold(16.0)).color(fg()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let clicked = !button.is_empty() && small_button(ui, button, true).clicked();
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -431,7 +468,7 @@ impl BasaltApp {
             .inner;
         // (the columns justify their text, which would be full of gaps)
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
-            ui.label(RichText::new(about).size(12.0).color(FG2));
+            ui.label(RichText::new(about).size(12.0).color(fg2()));
             ui.hyperlink_to(RichText::new(link.trim_start_matches("https://")).size(12.0), link);
         });
         clicked
@@ -441,14 +478,14 @@ impl BasaltApp {
         use updater::State;
         let lang = self.lang;
         let (state, button) = match self.upd.state() {
-            _ if !updater::SUPPORTED => ((String::new(), FG3), ""),
-            State::Idle => ((String::new(), FG3), "upd_check"),
-            State::Checking => ((t(lang, "checking").into(), FG3), ""),
-            State::UpToDate => ((t(lang, "upd_to_date").into(), FG3), "upd_check"),
-            State::CheckFailed(_) => ((t(lang, "upd_check_failed").into(), ERROR), "upd_check"),
-            State::Available(r, None) | State::Ready(r) => ((format!("{} {}", t(lang, "upd_new"), r.version), ACCENT), "upd_open"),
-            State::Available(_, Some(_)) => ((t(lang, "upd_failed").into(), ERROR), "upd_open"),
-            State::Downloading(_, f) => ((format!("{} {:.0} %", t(lang, "upd_downloading"), f * 100.0), FG2), "upd_open"),
+            _ if !updater::SUPPORTED => ((String::new(), fg3()), ""),
+            State::Idle => ((String::new(), fg3()), "upd_check"),
+            State::Checking => ((t(lang, "checking").into(), fg3()), ""),
+            State::UpToDate => ((t(lang, "upd_to_date").into(), fg3()), "upd_check"),
+            State::CheckFailed(_) => ((t(lang, "upd_check_failed").into(), error_color()), "upd_check"),
+            State::Available(r, None) | State::Ready(r) => ((format!("{} {}", t(lang, "upd_new"), r.version), orange()), "upd_open"),
+            State::Available(_, Some(_)) => ((t(lang, "upd_failed").into(), error_color()), "upd_open"),
+            State::Downloading(_, f) => ((format!("{} {:.0} %", t(lang, "upd_downloading"), f * 100.0), fg2()), "upd_open"),
         };
         let button = if button.is_empty() { "" } else { t(lang, button) };
         let name = format!("Magma {}", env!("CARGO_PKG_VERSION"));
@@ -459,10 +496,10 @@ impl BasaltApp {
         let lang = self.lang;
         let version = self.basalt_version(snap).map(versions::label).unwrap_or_default();
         let state = match (self.versions.active(), self.basalt_news(snap)) {
-            (Some(a), _) => (format!("{} {:.0} %", t(lang, "ver_installing_short"), a.fraction() * 100.0), FG2),
-            (_, Some((v, _))) => (format!("{} {}", t(lang, "upd_new"), versions::label(v)), ACCENT),
-            _ if version.is_empty() || self.versions.state().releases.is_empty() => (String::new(), FG3),
-            _ => (t(lang, "upd_to_date").into(), FG3),
+            (Some(a), _) => (format!("{} {:.0} %", t(lang, "ver_installing_short"), a.fraction() * 100.0), fg2()),
+            (_, Some((v, _))) => (format!("{} {}", t(lang, "upd_new"), versions::label(v)), orange()),
+            _ if version.is_empty() || self.versions.state().releases.is_empty() => (String::new(), fg3()),
+            _ => (t(lang, "upd_to_date").into(), fg3()),
         };
         let button = if versions::SUPPORTED { t(lang, "ver_open") } else { "" };
         let name = format!("Basalt {version}");
@@ -499,21 +536,21 @@ impl BasaltApp {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.set_min_height(26.0); // as tall as the heading beside it, which has a button
-            ui.label(RichText::new(t(lang, "sec_state")).size(12.5).color(FG2));
+            ui.label(RichText::new(t(lang, "sec_state")).size(12.5).color(fg2()));
         });
         // (the columns justify their text, and a long path left the words before it full of gaps)
         ui.with_layout(Layout::top_down(Align::Min), |ui| match (&snap.probe, snap.probing) {
             (_, true) => {
-                ui.label(RichText::new(t(lang, "checking")).size(12.5).color(FG2));
+                ui.label(RichText::new(t(lang, "checking")).size(12.5).color(fg2()));
             }
             (Some(p), false) => {
                 for pr in &snap.problems {
-                    ui.add(egui::Label::new(RichText::new(format!("• {pr}")).size(12.0).color(ERROR)).wrap());
+                    ui.add(egui::Label::new(RichText::new(format!("• {pr}")).size(12.0).color(error_color())).wrap());
                 }
                 if snap.problems.is_empty() {
-                    ui.label(RichText::new(t(lang, "all_ok")).size(12.5).color(ACCENT));
+                    ui.label(RichText::new(t(lang, "all_ok")).size(12.5).color(orange()));
                     let exe = p.executable.as_ref().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| t(lang, "not_found").into());
-                    ui.add(egui::Label::new(RichText::new(exe).monospace().size(11.0).color(FG3)).truncate());
+                    ui.add(egui::Label::new(RichText::new(exe).monospace().size(11.0).color(fg3())).truncate());
                 }
             }
             _ => {}
@@ -539,7 +576,7 @@ impl BasaltApp {
                     save = tall_button(ui, t(lang, "save"), true, dirty && !snap.phase.active(), H).clicked();
                 });
                 if snap.phase.active() {
-                    ui.label(RichText::new(t(lang, "install_locked")).size(11.5).color(FG3));
+                    ui.label(RichText::new(t(lang, "install_locked")).size(11.5).color(fg3()));
                 }
             });
         });
@@ -570,7 +607,7 @@ fn path_field(ui: &mut egui::Ui, lang: Lang, label: &str, value: &mut String, fo
     let clicked = ui
         .allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_height(26.0);
-            ui.label(RichText::new(t(lang, label)).size(12.5).color(FG2));
+            ui.label(RichText::new(t(lang, label)).size(12.5).color(fg2()));
             let Some(text) = button else { return false };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| small_button(ui, text, true).clicked()).inner
         })

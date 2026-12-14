@@ -443,7 +443,7 @@ pub fn borderless_chrome(hwnd: isize) {
 }
 
 /// The same rounded look for another window of this process, found by its title.
-pub fn round_own_window(title: &str) {
+pub fn round_own_window(title: &str, dark: bool) {
     let name = wide(title);
     let mut pid = 0u32;
     unsafe {
@@ -451,17 +451,17 @@ pub fn round_own_window(title: &str) {
         if !h.is_null() {
             GetWindowThreadProcessId(h, &mut pid);
             if pid == std::process::id() {
-                dark_title_bar(h as isize);
+                dark_title_bar(h as isize, dark);
                 borderless_chrome(h as isize);
             }
         }
     }
 }
 
-/// Dark title bar.
-pub fn dark_title_bar(hwnd: isize) {
+/// Whether Windows draws its part of the window (edge, shadow) for a dark one.
+pub fn dark_title_bar(hwnd: isize, dark: bool) {
     use windows_sys::Win32::Graphics::Dwm::*;
-    let on: i32 = 1;
+    let on = dark as i32;
     unsafe {
         DwmSetWindowAttribute(
             hwnd as HWND,
