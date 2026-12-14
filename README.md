@@ -22,12 +22,12 @@ Install it, get a model that fits your computer, find its fastest settings and c
 ## What it does
 
 - **Installs Basalt from scratch.** It checks whether your computer can run it, suggests a model and leaves Basalt running, all
-  in one folder. No administrator rights, and nothing installed in Windows. [More](#first-installation)
+  in one folder. No administrator rights, and nothing installed in Windows except the shortcuts you ask for. [More](#first-installation)
 - **Downloads models** from Hugging Face, and says which ones fit in your computer and why. [More](#downloading-models)
 - **Starts and stops Basalt** with one button, and shows what it is doing while it loads.
 - **Shows the memory before you start**: what goes on the GPU, in RAM and on the SSD with the settings you have chosen.
   [More](#how-the-memory-estimate-works)
-- **Finds good settings for you.** *Auto* works them out from your hardware; *Test* measures them. [More](#the-performance-test)
+- **Finds good settings for you.** *Automatic settings* works them out from your hardware; *Test* measures them. [More](#the-performance-test)
 - **Chats with the model**, also about your files or inside a folder of yours. [More](#the-chat)
 - **Updates Basalt and itself**, and lets you go back to an earlier version of Basalt. [More](#versions-of-basalt)
 - **Stays out of the way.** About 35 MB of RAM with the window open and 5 MB in the tray, so that the memory is left for the
@@ -48,7 +48,7 @@ with driver 580 or later, and a processor with AVX2. Linux is planned: the code 
 
 If you already have Basalt, open Settings (gear) → **Installation and versions** instead, set its folder and save.
 **Versions…** → **Install** prepares what that version lacks (Python, CUDA), and **Download models…** gets a model; if you have
-one, set its file. Then press **Auto** (or run **Test**) and **Start Basalt**. If you keep the CUDA DLLs in a folder of your own
+one, set its file. Then press **Automatic settings** (or run **Test**) and **Start Basalt**. If you keep the CUDA DLLs in a folder of your own
 that is not on your `PATH`, add it to `env_path_prepend` in `magma.json`.
 
 ### First installation
@@ -59,9 +59,13 @@ does not install yet.
 
 Then it proposes a model: Qwen4-35B-A3B NVFP4, the one Basalt's documentation starts with, if at most a fifth of its experts
 would be read from the SSD. If not, one of Basalt's author that fits whole, or the one that would read the least from the SSD.
-It depends on the memory free at that moment, and you can choose another. The total to download is shown before you accept.
+It depends on the memory free at that moment, and you can choose another.
 
-After that it goes on by itself: Basalt, Python and CUDA (about 580 MB), the model, its settings (those of **Auto**) and a first
+Two more pages ask how you want to use Magma, with the simple or the detailed window, and whether you want shortcuts on the
+desktop and in the start menu, or Magma in the tray when Windows starts. All of it can be changed later in the settings. The total
+to download is shown before you accept.
+
+After that it goes on by itself: Basalt, Python and CUDA (about 580 MB), the model, its settings (those of **Automatic settings**) and a first
 start. Basalt is tried before the model is downloaded. You can close the window, pause, or go on another day: what is done is
 not repeated. *Cancel…* deletes what it downloaded, and nothing else in the folder. Everything is left in one folder:
 
@@ -115,7 +119,7 @@ described here.
   Settings → Basalt. Anything else goes in *Extra arguments*, checked against the options your Basalt lists.
 - **Memory sliders** are sized to your computer, and you can type the exact value beside them ("700", "2 GB", "128K"). The dots
   are the default and recommended values. In grey, Basalt's own default: clear the value or double-click the bar to go back.
-- **Auto** applies the recommended settings: estimated from your hardware, or measured by the test. The memory options are
+- **Automatic settings** applies the recommended ones: estimated from your hardware, or measured by the test. The memory options are
   worked out from the memory free at that moment.
 - **Stopping** first unloads the model, so that Basalt saves its expert profile, and then closes it. Only processes whose
   executable is in the Basalt folder are ever closed.
@@ -156,7 +160,7 @@ the preferred one wins, that is, `int8` over `nvfp4` (more precise) and DFlash 2
 combination can vary by that much between two runs, so a smaller difference means nothing.
 
 **What you get.** A window with the speed of each combination, the reason for the recommendation and the settings that would
-change, to apply them or close it without changes. The recommendation is also kept for the **Auto** button;
+change, to apply them or close it without changes. The recommendation is also kept for the **Automatic settings** button;
 `Magma.exe --results` shows the last results again.
 
 **What it does not measure.** Answer quality, the speed of reading long prompts, long conversations or several requests at
@@ -196,9 +200,8 @@ start, and the app says how much is missing.
 - **Downloads** go on if the window is closed, continue after a cut or another day, and the file only gets its name once its
   SHA-256 matches the one Hugging Face publishes. The free space is checked first. One at a time.
 - **Changing the model** keeps the settings of the previous one (context, KV cache, drafter, vision, expert profile, alias
-  and the result of the test) for when you go back to it. In the new one, what that model does not accept goes back to its
-  default, and the lists, Auto and the test only offer what it takes. A new pack of a model you already used starts with
-  the settings of the other one.
+  and the result of the test) for when you go back to it. A model used for the first time starts with
+  the recommended ones, and the lists, the automatic settings and the test only offer what it takes.
 
 ## Versions of Basalt
 
@@ -236,7 +239,7 @@ The app hard-codes as little as possible about Basalt beyond its most stable sur
 - At run time the app reads `basalt --help` and `basalt serve --help`. A setting whose flag the installed Basalt does not
   list is skipped and marked "not supported". If the help cannot be read, nothing is filtered.
 - What each known model accepts (KV formats, longest context, drafters) is built in, from Basalt's documentation. It only
-  narrows the lists and what Auto proposes: a model the app does not know starts with Basalt's own defaults.
+  narrows the lists and what the automatic settings propose: a model the app does not know starts with Basalt's own defaults.
 - "Is it up?" uses `/health` and falls back to the OpenAI-standard `/v1/models`.
 - `/v1/status` is read as generic JSON through dotted paths that are also in the JSON; anything missing shows "—".
 - Stopping tries `/unload`, then `/v1/unload`, then closes the processes (with a warning that the profile may not have
@@ -278,7 +281,7 @@ Magma.exe start               starts Basalt and waits until the model is loaded
 Magma.exe stop                unloads the model and stops Basalt
 Magma.exe status              shows whether Basalt is up
 Magma.exe args                dry run: what is detected and the command line that would be used
-Magma.exe test                runs the performance test and saves Auto's recommendation
+Magma.exe test                runs the performance test and saves its recommendation for the automatic settings
 Magma.exe versions            lists the versions of Basalt: installed (* in use) and published
 Magma.exe install [X.Y.Z]     installs that version of Basalt, or the latest one, beside the others
 Magma.exe use X.Y.Z           changes to a version that is installed
@@ -339,7 +342,7 @@ src/
   launcher.rs     build the command line, start, stop safely, logs
   controller.rs   background thread: polling, start/stop/test commands, state snapshot
   memory.rs       VRAM/RAM estimate from the model file header, corrected with Basalt's own log
-  recommend.rs    hardware-based recommendation for Auto
+  recommend.rs    hardware-based recommendation, for the automatic settings
   autotest.rs     the performance test
   i18n.rs         English and Spanish texts
   ui/             egui window (app.rs), settings (settings.rs), models (models.rs), versions and updates (versions.rs), first installation (setup.rs), test results (results.rs), chat (chat.rs, markdown.rs, tree.rs, changes.rs), theme and fonts (mod.rs), tray (tray.rs)

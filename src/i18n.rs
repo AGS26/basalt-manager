@@ -591,8 +591,8 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "test_cancelled" => s!("Test cancelado", "Test cancelled"),
         "test_all_failed" => s!("Ninguna combinación funcionó", "No combination worked"),
         "test_hint" => s!(
-            "Arranca Basalt con varias combinaciones de drafter y caché KV, mide la velocidad de cada una y guarda la mejor como recomendación de Auto (la primera se repite, porque se mide con la caché del sistema aún fría). Si te sobra RAM, prueba también la tabla n-gram en ella. Las demás opciones de memoria no se miden: Auto las calcula. Tarda unos 4–5 min. Basalt tiene que estar detenido.",
-            "Starts Basalt with several drafter and KV cache combinations, measures each one's speed and saves the best as Auto's recommendation (the first is repeated, since it runs with a cold system cache). With RAM to spare, it also tries the n-gram table there. The other memory options are not measured: Auto calculates them. Takes about 4–5 min. Basalt must be stopped."
+            "Arranca Basalt con varias combinaciones de drafter y caché KV, mide la velocidad de cada una y guarda la mejor como recomendación para el ajuste automático (la primera se repite, porque se mide con la caché del sistema aún fría). Si te sobra RAM, prueba también la tabla n-gram en ella. Las demás opciones de memoria no se miden: las calcula el ajuste automático. Tarda unos 4–5 min. Basalt tiene que estar detenido.",
+            "Starts Basalt with several drafter and KV cache combinations, measures each one's speed and saves the best as the recommendation for the automatic settings (the first is repeated, since it runs with a cold system cache). With RAM to spare, it also tries the n-gram table there. The other memory options are not measured: the automatic settings calculate them. Takes about 4–5 min. Basalt must be stopped."
         ),
         // window with the results
         "results_title" => s!("Resultados del test", "Test results"),
@@ -761,8 +761,8 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         ),
         "mem_kv_needless" => s!("La conversación cabe entera en la VRAM", "The whole conversation fits in VRAM"),
         "mem_kv_needless_help" => s!(
-            "Ahora parte de ella va a la RAM y eso la hace más lenta: en las pruebas, entre un 20 y un 35 %. Pon «KV en VRAM» en «todo» (doble clic en la barra) o pulsa Auto.",
-            "Part of it now goes to RAM, which is slower: 20 to 35 % in our measurements. Set \"KV in VRAM\" to \"all\" (double-click the bar) or press Auto."
+            "Ahora parte de ella va a la RAM y eso la hace más lenta: en las pruebas, entre un 20 y un 35 %. Pon «KV en VRAM» en «todo» (doble clic en la barra) o pulsa «Ajuste automático».",
+            "Part of it now goes to RAM, which is slower: 20 to 35 % in our measurements. Set \"KV in VRAM\" to \"all\" (double-click the bar) or press \"Automatic settings\"."
         ),
         "mem_kv_unknown" => s!("Falta saber cuánto ocupa la conversación", "The size of the conversation is not known yet"),
         "mem_kv_unknown_help" => s!(
@@ -917,7 +917,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             • Basalt: la última versión, de su página de GitHub.\n\
             • Python y CUDA: los que Basalt necesita, solo para él. Las librerías de CUDA se descargan de NVIDIA en PyPI, con su licencia.\n\
             • Modelo: de Hugging Face. Se propone el que mejor va en este equipo; luego puedes descargar más.\n\
-            • Ajustes: los que pondría el botón Auto para ese modelo.\n\
+            • Ajustes: los que pondría «Ajuste automático» para ese modelo.\n\
             \n\
             Puedes pausarla o cerrar cuando quieras: al volver sigue donde se quedó. Cancelar borra lo que haya descargado.",
             "Gets Basalt running from scratch, without administrator rights and without installing anything in Windows: everything goes to the folder you choose.\n\
@@ -925,7 +925,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             • Basalt: the latest version, from its GitHub page.\n\
             • Python and CUDA: the ones Basalt needs, used only by it. The CUDA libraries are downloaded from NVIDIA on PyPI, with their license.\n\
             • Model: from Hugging Face. The one that best suits this computer is suggested; you can download more later.\n\
-            • Settings: the ones the Auto button would choose for that model.\n\
+            • Settings: the ones \"Automatic settings\" would choose for that model.\n\
             \n\
             You can pause or close it at any time: when you come back, it continues where it left off. Canceling deletes what it has downloaded."
         ),
