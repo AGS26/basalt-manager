@@ -20,8 +20,22 @@ pub fn open_resolved(path: &Path, write: bool) -> std::io::Result<std::fs::File>
     open_without_links(path, access | libc::O_NONBLOCK)
 }
 
-pub(super) fn open_parent(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn open_parent(path: &Path) -> std::io::Result<std::fs::File> {
     open_without_links(path, libc::O_PATH | libc::O_DIRECTORY)
+}
+
+pub fn list_resolved(path: &Path, limit: usize) -> std::io::Result<Vec<super::FolderEntry>> {
+    let dir = open_parent(path)?;
+    // Keep the descriptor alive while read_dir opens the directory it points to.
+    let entries = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+    entries.take(limit).map(|entry| {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        Ok(super::FolderEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            directory: (!kind.is_symlink()).then(|| kind.is_dir()),
+        })
+    }).collect()
 }
 
 fn open_without_links(path: &Path, flags: i32) -> std::io::Result<std::fs::File> {

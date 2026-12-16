@@ -12,6 +12,12 @@ pub mod wayland;
 #[cfg(target_os = "linux")]
 pub use self::linux::*;
 
+pub struct FolderEntry {
+    pub name: String,
+    /// Links need a separate check against the project root.
+    pub directory: Option<bool>,
+}
+
 /// Open the nearest existing parent without accepting redirects, then create
 /// one name at a time relative to that handle. Never recreate a project root.
 pub fn create_resolved(path: &std::path::Path, root: Option<&std::path::Path>) -> std::io::Result<std::fs::File> {

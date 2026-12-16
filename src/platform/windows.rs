@@ -22,15 +22,68 @@ pub fn open_resolved(path: &std::path::Path, write: bool) -> std::io::Result<std
     check_path(file, path)
 }
 
-pub(super) fn open_parent(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub fn open_parent(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    open_directory(path, windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE)
+}
+
+fn open_directory(path: &std::path::Path, access: u32) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::*;
-    let dir = std::fs::OpenOptions::new().access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
+    let dir = std::fs::OpenOptions::new().access_mode(access | FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
     if !dir.metadata()?.is_dir() {
         return Err(std::io::ErrorKind::NotADirectory.into());
     }
     check_path(dir, path)
+}
+
+pub fn list_resolved(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<super::FolderEntry>> {
+    use std::io::{Error, ErrorKind};
+    use std::mem::offset_of;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let dir = open_directory(path, FILE_LIST_DIRECTORY)?;
+    let mut entries = Vec::new();
+    // Each call continues from the previous batch on this same checked handle.
+    #[repr(align(8))]
+    struct Batch([u8; 16384]);
+    let mut batch = Batch([0; 16384]);
+    while entries.len() < limit {
+        let ok = unsafe {
+            GetFileInformationByHandleEx(dir.as_raw_handle(), FileIdBothDirectoryInfo,
+                batch.0.as_mut_ptr().cast(), batch.0.len() as u32)
+        };
+        if ok == 0 {
+            let e = Error::last_os_error();
+            if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                break;
+            }
+            return Err(e);
+        }
+        let mut record = &batch.0[..];
+        loop {
+            let header = record.first_chunk::<{ std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>() }>().ok_or(ErrorKind::InvalidData)?;
+            // The final field is a variable-length UTF-16 name, measured in bytes.
+            let info = unsafe { header.as_ptr().cast::<FILE_ID_BOTH_DIR_INFO>().read_unaligned() };
+            let start = offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+            let next = info.NextEntryOffset as usize;
+            let end = if next == 0 { record.len() } else { next };
+            let raw = record.get(start..end).and_then(|b| b.get(..info.FileNameLength as usize)).ok_or(ErrorKind::InvalidData)?;
+            if raw.is_empty() || raw.len() % 2 != 0 {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let name = String::from_utf16_lossy(&raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
+            if name != "." && name != ".." {
+                let directory = (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+                    .then(|| info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0);
+                entries.push(super::FolderEntry { name, directory });
+            }
+            if next == 0 || entries.len() == limit {
+                break;
+            }
+            record = &record[next..];
+        }
+    }
+    Ok(entries)
 }
 
 fn check_path(file: std::fs::File, path: &std::path::Path) -> std::io::Result<std::fs::File> {

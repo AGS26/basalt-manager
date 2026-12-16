@@ -653,18 +653,25 @@ impl Root {
     }
 
     fn items(&self, dir: &str, rules: &RootRules) -> Vec<Item> {
-        let Ok((full, dir)) = self.place(if dir.is_empty() { "." } else { dir }) else { return vec![] };
-        let entries = std::fs::read_dir(full).into_iter().flatten().flatten().take(2000);
-        let mut items: Vec<Item> = entries
+        let Ok((_, dir, full)) = self.locate(if dir.is_empty() { "." } else { dir }) else { return vec![] };
+        self.items_at(&full, &dir, rules).unwrap_or_default()
+    }
+
+    fn items_at(&self, full: &Path, dir: &str, rules: &RootRules) -> std::io::Result<Vec<Item>> {
+        let entries = crate::platform::list_resolved(full, 2000)?;
+        let mut items: Vec<Item> = entries.into_iter()
             .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                let is_dir = e.path().is_dir();
+                let name = e.name;
+                let is_dir = e.directory.unwrap_or_else(|| {
+                    destination(&full.join(&name), Some(&self.root))
+                        .is_some_and(|real| crate::platform::open_parent(&real).is_ok())
+                });
                 let path = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
                 (!name.eq_ignore_ascii_case(".git")).then(|| Item { ignored: rules.ignores(&path, is_dir), dir: is_dir, name })
             })
             .collect();
         items.sort_by_key(|i| (!i.dir, i.name.to_lowercase()));
-        items
+        Ok(items)
     }
 
     fn rules(&self) -> RootRules {
@@ -718,11 +725,8 @@ impl Root {
     }
 
     fn list(&self, path: &str) -> Result<String, String> {
-        let (full, name) = self.place(if path.trim().is_empty() { "." } else { path })?;
-        if !full.is_dir() {
-            return Err(format!("error: there is no folder {path}"));
-        }
-        let items = self.items(&name, &self.rules());
+        let (_, name, full) = self.locate(if path.trim().is_empty() { "." } else { path })?;
+        let items = self.items_at(&full, &name, &self.rules()).map_err(|_| format!("error: there is no folder {path}"))?;
         let hidden = items.iter().filter(|i| i.ignored).count();
         let mut lines: Vec<String> = items.iter().filter(|i| !i.ignored).take(500).map(|i| format!("{}{}", i.name, if i.dir { "/" } else { "" })).collect();
         if hidden > 0 {
@@ -748,7 +752,8 @@ impl Root {
             let Ok((_, name, full)) = self.locate(if path.is_empty() { "." } else { &path }) else { continue };
             if full.is_dir() {
                 // (the last one is the first to come out)
-                for i in self.items(&name, &rules).into_iter().rev().filter(|i| !i.ignored) {
+                let Ok(items) = self.items_at(&full, &name, &rules) else { continue };
+                for i in items.into_iter().rev().filter(|i| !i.ignored) {
                     pending.push(if name.is_empty() { i.name } else { format!("{name}/{}", i.name) });
                 }
                 continue;
@@ -1124,6 +1129,37 @@ mod tests {
         #[cfg(windows)]
         assert!(std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"])
             .arg(src).arg(outside).output().unwrap().status.success());
+    }
+
+    #[test]
+    fn listing_keeps_internal_links_and_limits_large_directories() {
+        let p = Place::new("list-batches");
+        for i in 0..96 {
+            p.put(&format!("project/src/{i:02}-{}🌋.txt", "á".repeat(48)), "text");
+        }
+        let project = p.0.join("project");
+        link_directory(&project.join("code"), &project.join("src"));
+        let f = p.open(false);
+        assert!(f.items("", &f.rules()).iter().any(|i| i.name == "code" && i.dir));
+        let (_, listed) = run(&f, "list_files", json!({"path": "code"}));
+        assert_eq!(listed.lines().count(), 97);
+        assert!(listed.contains(&format!("95-{}🌋.txt", "á".repeat(48))));
+        assert_eq!(crate::platform::list_resolved(&project.join("src").canonicalize().unwrap(), 7).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn listing_rejects_a_swapped_parent() {
+        let p = Place::new("swapped-list");
+        p.put("project/src/docs/notes.txt", "inside");
+        p.put("outside/docs/private.txt", "outside");
+        let f = p.open(false);
+        let root = &f.roots[0];
+        let rules = root.rules();
+        let (_, dir, real) = root.locate("src/docs").unwrap();
+        let src = p.0.join("project").join("src");
+        std::fs::rename(&src, p.0.join("original")).unwrap();
+        link_directory(&src, &p.0.join("outside"));
+        assert!(root.items_at(&real, &dir, &rules).is_err());
     }
 
     #[test]
