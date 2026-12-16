@@ -704,16 +704,14 @@ impl Root {
 
     fn save_file(&self, path: &str, text: &str, shape: Shape, known: Option<u64>) -> Result<u64, NotSaved> {
         let (_, _, full) = self.place_to_change(path).map_err(NotSaved::Failed)?;
-        use std::io::Write;
         let bytes = shape.bytes(&text.replace("\r\n", "\n"));
         let failed = |e: std::io::Error| NotSaved::Failed(e.to_string());
         if let Some(known) = known {
-            let mut file = Self::checked_writer(&full, |now| print_of(now) == known).map_err(|e| match e.kind() {
+            Self::replace_existing(&full, &bytes, |now| print_of(now) == known).map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => NotSaved::Gone,
                 std::io::ErrorKind::InvalidData => NotSaved::Changed,
                 _ => failed(e),
             })?;
-            file.set_len(0).and_then(|_| file.write_all(&bytes)).map_err(failed)?;
         } else {
             self.write_bytes(&full, &bytes, !full.exists()).map_err(failed)?;
         }
@@ -918,33 +916,37 @@ impl Root {
         self.change(&full, &name, Some(before), after).map(|c| (c, if times > 1 { format!("replaced {times} times") } else { "replaced".into() }))
     }
 
-    /// Creating a file must fail if there is already an entry, even a dangling link.
-    fn open_to_write(full: &Path, new: bool, root: Option<&Path>) -> std::io::Result<std::fs::File> {
-        if new {
-            return crate::platform::create_resolved(full, root);
-        }
-        let file = Self::checked_writer(full, |_| true)?;
-        file.set_len(0)?;
-        Ok(file)
-    }
-
-    /// Check the bytes on the handle we will actually truncate, even after making a backup.
-    fn checked_writer(full: &Path, accept: impl FnOnce(&[u8]) -> bool) -> std::io::Result<std::fs::File> {
+    /// An extra link can appear even after the last check. Never truncate this file.
+    fn replace_existing(full: &Path, bytes: &[u8], accept: impl FnOnce(&[u8]) -> bool) -> std::io::Result<()> {
         use std::io::Seek;
-        let mut file = crate::platform::open_resolved(full, true)?;
-        if !file.metadata()?.is_file() || !accept(&Self::read_open(&file)?) {
+        let file = crate::platform::open_resolved(full, true)?;
+        if !file.metadata()?.is_file() {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
-        file.rewind()?;
-        if !crate::platform::single_link(&file)? {
-            return Err(std::io::Error::other("multiple hard links"));
+        let original = Self::read_open(&file)?;
+        if !accept(&original) {
+            return Err(std::io::ErrorKind::InvalidData.into());
         }
-        Ok(file)
+        let verify = || {
+            (&file).rewind()?;
+            if Self::read_open(&file)? != original {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            if !crate::platform::single_link(&file)? {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "multiple hard links"));
+            }
+            Ok(())
+        };
+        crate::platform::replace_checked(full, &file, bytes, verify)
     }
 
     fn write_bytes(&self, full: &Path, bytes: &[u8], new: bool) -> std::io::Result<()> {
         use std::io::Write;
-        Self::open_to_write(full, new, Some(&self.root))?.write_all(bytes)
+        if new {
+            crate::platform::create_resolved(full, Some(&self.root))?.write_all(bytes)
+        } else {
+            Self::replace_existing(full, bytes, |_| true)
+        }
     }
 
     /// Writes it, with a copy of how it was the first time.
@@ -964,15 +966,17 @@ impl Root {
             }
             let copy = self.state().copies.join(name);
             let permissions = source.metadata().map_err(failed)?.permissions();
-            let mut backup = Self::open_to_write(&copy, !copy.exists(), None).map_err(failed)?;
-            backup.set_permissions(permissions).map_err(failed)?;
-            backup.write_all(original.as_bytes()).map_err(failed)?;
+            if copy.exists() {
+                Self::replace_existing(&copy, original.as_bytes(), |_| true).map_err(failed)?;
+            } else {
+                let mut backup = crate::platform::create_resolved(&copy, None).map_err(failed)?;
+                backup.set_permissions(permissions).map_err(failed)?;
+                backup.write_all(original.as_bytes()).map_err(failed)?;
+            }
             self.state().copied.push(name.to_string());
         }
         if let Some(expected) = &before {
-            use std::io::Write;
-            let mut file = Self::checked_writer(full, |now| now == expected.as_bytes()).map_err(failed)?;
-            file.set_len(0).and_then(|_| file.write_all(after.as_bytes())).map_err(failed)?;
+            Self::replace_existing(full, after.as_bytes(), |now| now == expected.as_bytes()).map_err(failed)?;
         } else {
             self.write_bytes(full, after.as_bytes(), true).map_err(failed)?;
         }
@@ -981,7 +985,6 @@ impl Root {
     }
 
     fn undo(&self, path: &str, change: &Change) -> Undo {
-        use std::io::Write;
         let Ok((original, name, full)) = self.place_to_change(path) else { return Undo::Refused };
         if name != path {
             return Undo::Refused;
@@ -989,14 +992,11 @@ impl Root {
         let Some(before) = &change.before else {
             return if Self::remove_created(&original, &full, change.after.as_bytes()) { Undo::Removed } else { Undo::Refused };
         };
-        let Ok(mut file) = Self::checked_writer(&full, |bytes| bytes == change.after.as_bytes()) else { return Undo::Refused };
-        if file.set_len(0).is_err() {
-            return Undo::Refused;
+        match Self::replace_existing(&full, before.as_bytes(), |now| now == change.after.as_bytes()) {
+            Ok(()) => Undo::Restored,
+            Err(e) if e.kind() == std::io::ErrorKind::Other => Undo::Review(full.display().to_string()),
+            Err(_) => Undo::Refused,
         }
-        if file.write_all(before.as_bytes()).is_err() {
-            return Undo::Review(full.display().to_string());
-        }
-        Undo::Restored
     }
 
     fn remove_created(original: &Path, full: &Path, expected: &[u8]) -> bool {
@@ -1576,11 +1576,57 @@ mod tests {
     }
 
     #[test]
+    fn link_after_verification_cannot_change_another_name() {
+        let p = Place::new("link-after-check");
+        let file = p.0.join("project/README.md").canonicalize().unwrap();
+        let other = p.0.join("outside.md");
+        let writer = crate::platform::open_resolved(&file, true).unwrap();
+        crate::platform::replace_checked(&file, &writer, b"changed", || {
+            assert!(crate::platform::single_link(&writer)?);
+            std::fs::hard_link(&file, &other)
+        }).unwrap();
+        drop(writer);
+        assert_eq!(p.get("outside.md"), "# Title\nText\n");
+        assert_eq!(p.get("project/README.md"), "changed");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn replacement_preserves_mode_and_returns_a_substituted_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Place::new("replace-mode");
+        let file = p.0.join("project/README.md");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750)).unwrap();
+        Root::replace_existing(&file, b"saved", |_| true).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o750);
+        let old = crate::platform::open_resolved(&file, true).unwrap();
+        let other = p.0.join("other");
+        assert!(crate::platform::replace_checked(&file, &old, b"bad", || {
+            std::fs::rename(&file, &other)?;
+            std::fs::write(&file, b"someone else")
+        }).is_err());
+        assert_eq!(p.get("other"), "saved");
+        assert_eq!(p.get("project/README.md"), "someone else");
+        assert_eq!(std::fs::read_dir(p.0.join("project")).unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacement_does_not_discard_an_alternate_stream() {
+        let p = Place::new("replace-stream");
+        let path = p.0.join("project/README.md").canonicalize().unwrap();
+        p.put("project/README.md:extra", "metadata");
+        assert!(Root::replace_existing(&path, b"bad", |_| true).is_err());
+        assert_eq!(p.get("project/README.md:extra"), "metadata");
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+    }
+
+    #[test]
     fn a_second_link_during_verification_blocks_truncation() {
         let p = Place::new("late-link");
         let file = p.0.join("project/README.md").canonicalize().unwrap();
         let other = p.0.join("outside.md");
-        let opened = Root::checked_writer(&file, |_| {
+        let opened = Root::replace_existing(&file, b"bad", |_| {
             std::fs::hard_link(&file, &other).is_ok()
         });
         assert!(opened.is_err());

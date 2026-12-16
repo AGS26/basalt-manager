@@ -16,12 +16,16 @@ use windows_sys::Win32::System::Threading::*;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Compare the open handle with the validated canonical path before reading or truncating.
+mod replace;
+pub use replace::replace_checked;
+
+/// Compare the open handle with the validated canonical path before reading or replacing.
 pub fn open_resolved(path: &std::path::Path, write: bool) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     let mut options = std::fs::OpenOptions::new();
     if write {
-        options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+        use windows_sys::Win32::Storage::FileSystem::*;
+        options.share_mode(FILE_SHARE_READ).access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE);
     }
     let file = options.read(true).write(write).open(path)?;
     check_path(file, path)
@@ -119,6 +123,10 @@ fn check_path(file: std::fs::File, path: &std::path::Path) -> std::io::Result<st
 
 /// FILE_CREATE returns a handle to the new entry and fails if the name is taken.
 pub(super) fn create_child(parent: &std::fs::File, name: &std::ffi::OsStr, directory: bool) -> std::io::Result<std::fs::File> {
+    create_entry(parent, name, directory, false)
+}
+
+fn create_entry(parent: &std::fs::File, name: &std::ffi::OsStr, directory: bool, staging: bool) -> std::io::Result<std::fs::File> {
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT};
     use windows_sys::Win32::Storage::FileSystem::*;
@@ -136,6 +144,8 @@ pub(super) fn create_child(parent: &std::fs::File, name: &std::ffi::OsStr, direc
     };
     let (access, kind) = if directory {
         (FILE_TRAVERSE | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)
+    } else if staging {
+        (FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE, FILE_NON_DIRECTORY_FILE)
     } else {
         (FILE_GENERIC_WRITE, FILE_NON_DIRECTORY_FILE)
     };
@@ -144,7 +154,7 @@ pub(super) fn create_child(parent: &std::fs::File, name: &std::ffi::OsStr, direc
     // The parent and single component stay alive through this synchronous call.
     let status = unsafe {
         NtCreateFile(&mut handle, access | SYNCHRONIZE, &attrs, io.as_mut_ptr(), std::ptr::null(),
-            FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_CREATE,
+            FILE_ATTRIBUTE_NORMAL, if staging { 0 } else { FILE_SHARE_READ | FILE_SHARE_WRITE }, FILE_CREATE,
             kind | FILE_SYNCHRONOUS_IO_NONALERT, std::ptr::null(), 0)
     };
     if status < 0 {
@@ -183,6 +193,11 @@ pub fn remove_resolved(path: &std::path::Path, matches: impl FnOnce(&std::fs::Fi
     if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !matches(&file) {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
+    discard(&file)
+}
+
+fn discard(file: &std::fs::File) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::*;
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     let ok = unsafe {
         SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfo,

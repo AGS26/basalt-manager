@@ -12,6 +12,13 @@ pub mod wayland;
 #[cfg(target_os = "linux")]
 pub use self::linux::*;
 
+/// The name is never reused. Each backend also requires exclusive creation.
+fn staging_name() -> String {
+    use std::hash::BuildHasher;
+    let random = std::collections::hash_map::RandomState::new();
+    format!(".magma-{:016x}.tmp", random.hash_one(()))
+}
+
 pub struct FolderEntry {
     pub name: String,
     /// Links need a separate check against the project root.

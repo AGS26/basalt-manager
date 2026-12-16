@@ -1,0 +1,100 @@
+//! Write an unnamed file, then exchange it with the checked project entry.
+//! Never truncate the original or unlink a project filename.
+use std::ffi::{CStr, CString};
+use std::fs::{File, Metadata};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+fn check(ok: bool) -> io::Result<()> {
+    ok.then_some(()).ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+}
+
+fn syscall(status: i32) -> io::Result<()> {
+    if status < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+fn open_at(dir: &File, name: &CStr, flags: i32) -> io::Result<File> {
+    let fd = unsafe {
+        libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::mode_t)
+    };
+    syscall(fd)?;
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn same(dir: &File, name: &CStr, expected: &Metadata) -> io::Result<bool> {
+    let m = open_at(dir, name, libc::O_PATH)?.metadata()?;
+    Ok(m.dev() == expected.dev() && m.ino() == expected.ino())
+}
+
+fn exchange(dir: &File, name: &CStr, stage: &File) -> io::Result<()> {
+    syscall(unsafe {
+        libc::renameat2(dir.as_raw_fd(), name.as_ptr(), stage.as_raw_fd(), c"entry".as_ptr(), libc::RENAME_EXCHANGE)
+    })
+}
+
+pub fn replace_checked(path: &Path, old: &File, bytes: &[u8], verify: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = super::open_without_links(parent, libc::O_DIRECTORY | libc::O_RDONLY)?;
+    let name = CString::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?.as_bytes())?;
+    let original = old.metadata()?;
+    let mut new = open_at(&dir, c".", libc::O_RDWR | libc::O_TMPFILE)?;
+    let fresh = new.metadata()?;
+    // Do not discard ACLs, extended attributes, ownership or special permissions.
+    check(original.uid() == fresh.uid() && original.gid() == fresh.gid() && original.mode() & 0o7000 == 0)?;
+    for file in [old, &new] {
+        check(unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) } == 0)?;
+    }
+    new.write_all(bytes)?;
+    new.set_permissions(original.permissions())?;
+    new.sync_all()?;
+    let temp = CString::new(super::super::staging_name())?;
+    syscall(unsafe { libc::mkdirat(dir.as_raw_fd(), temp.as_ptr(), 0o700) })?;
+    let stage = open_at(&dir, &temp, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let private = stage.metadata()?;
+    check(private.uid() == unsafe { libc::geteuid() } && private.mode() & 0o777 == 0o700)?;
+    let publish = || {
+        let from = CString::new(format!("/proc/self/fd/{}", new.as_raw_fd()))?;
+        syscall(unsafe {
+            libc::linkat(libc::AT_FDCWD, from.as_ptr(), stage.as_raw_fd(), c"entry".as_ptr(), libc::AT_SYMLINK_FOLLOW)
+        })?;
+        let ready = || {
+            check(same(&dir, &name, &original)? && same(&stage, c"entry", &fresh)?)?;
+            verify()?;
+            exchange(&dir, &name, &stage)
+        };
+        if let Err(e) = ready() {
+            if same(&stage, c"entry", &fresh).unwrap_or(false) {
+                unsafe { libc::unlinkat(stage.as_raw_fd(), c"entry".as_ptr(), 0); }
+            }
+            return Err(e);
+        }
+        // The source may have been substituted just before the exchange. Restore
+        // it if our new file is still in place. Otherwise retain both for review.
+        let finish = || {
+            check(same(&dir, &name, &fresh)?)?;
+            let displaced = open_at(&stage, c"entry", libc::O_PATH)?.metadata()?;
+            let expected = displaced.dev() == original.dev() && displaced.ino() == original.ino()
+                && displaced.mtime() == original.mtime() && displaced.mtime_nsec() == original.mtime_nsec()
+                && displaced.len() == original.len();
+            if !expected {
+                exchange(&dir, &name, &stage)?;
+            }
+            dir.sync_all()?;
+            check(same(&stage, c"entry", if expected { &original } else { &fresh })?)?;
+            syscall(unsafe { libc::unlinkat(stage.as_raw_fd(), c"entry".as_ptr(), 0) })?;
+            Ok::<_, io::Error>(expected)
+        };
+        if !finish().map_err(io::Error::other)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    };
+    let result = publish();
+    if same(&dir, &temp, &private).unwrap_or(false) {
+        unsafe { libc::unlinkat(dir.as_raw_fd(), temp.as_ptr(), libc::AT_REMOVEDIR); }
+    }
+    result
+}
