@@ -178,6 +178,28 @@ fn checked(path: &Path) -> Result<PathBuf, Refusal> {
     Ok(root)
 }
 
+/// Resolve the part that exists, then put back the names that would be created.
+/// A dangling link is an existing entry: if it cannot be resolved, stop there.
+fn destination(path: &Path, root: Option<&Path>) -> Option<PathBuf> {
+    let mut existing = path;
+    loop {
+        match existing.symlink_metadata() {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => existing = existing.parent()?,
+            Err(_) => return None,
+        }
+    }
+    let mut real = existing.canonicalize().ok()?;
+    // The part on disk must already be inside. Never recreate a missing root.
+    if root.is_some_and(|r| !real.starts_with(r)) {
+        return None;
+    }
+    if existing != path {
+        real.push(path.strip_prefix(existing).ok()?);
+    }
+    Some(real)
+}
+
 /// Can `path` go with `others`? Not if one is inside another: a file would have two names.
 pub fn fits_with(path: &Path, others: &[String]) -> Result<(), Refusal> {
     let root = checked(path)?;
@@ -198,7 +220,7 @@ impl Folder {
 
     /// The ones that can be opened, if there is any, and why the others cannot.
     pub fn open_all(name: &str, paths: &[PathBuf], write: bool, copies: PathBuf, closed: &[PathBuf]) -> (Option<Self>, Vec<(PathBuf, Refusal)>) {
-        let closed: Arc<Vec<PathBuf>> = Arc::new(closed.iter().filter_map(|p| p.canonicalize().ok()).collect());
+        let closed: Arc<Vec<PathBuf>> = Arc::new(closed.iter().filter_map(|p| destination(p, None)).collect());
         let write = Arc::new(AtomicBool::new(write));
         let mut roots: Vec<PathBuf> = vec![];
         let mut refused = vec![];
@@ -458,9 +480,13 @@ impl Root {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The real place of a path given by the model, and its name inside the folder. Only if it is inside, whatever it has
-    /// in the middle: "..", links to other places, names with a meaning for Windows…
+    /// The path as given and its name inside the folder.
     fn place(&self, path: &str) -> Result<(PathBuf, String), String> {
+        self.locate(path).map(|(full, name, _)| (full, name))
+    }
+
+    /// Check where it really leads, keeping the original path for operations such as undo.
+    fn locate(&self, path: &str) -> Result<(PathBuf, String, PathBuf), String> {
         let outside = || Err(format!("error: {path} is outside the folder"));
         let given = path.trim().replace('\\', "/");
         let mut parts: Vec<String> = vec![];
@@ -483,7 +509,8 @@ impl Root {
         }
         // (models often begin with the name of the folder itself; not when it is something new with that name)
         let join = |parts: &[String]| parts.iter().fold(self.root.clone(), |p, n| p.join(n));
-        if parts.first().is_some_and(|p| p.eq_ignore_ascii_case(&self.name()) && !self.root.join(p).exists()) && join(&parts[1..]).exists() {
+        let missing = |p: &str| self.root.join(p).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if parts.first().is_some_and(|p| p.eq_ignore_ascii_case(&self.name()) && missing(p)) && join(&parts[1..]).exists() {
             parts.remove(0);
         }
         let odd = |p: &String| {
@@ -495,16 +522,8 @@ impl Root {
             return Err(format!("error: {path} is not a valid name"));
         }
         let full = join(&parts);
-        // the links are followed: what exists of the path has to be really inside
-        let mut real = full.as_path();
-        while !real.exists() {
-            real = match real.parent() {
-                Some(p) => p,
-                None => return outside(),
-            };
-        }
-        match real.canonicalize() {
-            Ok(r) if r.starts_with(&self.root) => Ok((full, parts.join("/"))),
+        match destination(&full, Some(&self.root)) {
+            Some(real) => Ok((full, parts.join("/"), real)),
             _ => outside(),
         }
     }
@@ -519,15 +538,18 @@ impl Root {
 
     /// Whoever changes it: the user can do it when the model cannot.
     fn place_to_change(&self, path: &str) -> Result<(PathBuf, String), String> {
-        let (full, name) = self.place(path)?;
+        let (full, name, real) = self.locate(path)?;
         if name.is_empty() || full.is_dir() {
             return Err(format!("error: {path} is a folder"));
         }
-        if name.split('/').any(|p| p.eq_ignore_ascii_case(".git")) {
+        if full.iter().chain(&real).any(|p| p.eq_ignore_ascii_case(".git")) {
             return Err("error: the .git folder cannot be changed".into());
         }
-        let real = full.canonicalize().unwrap_or_else(|_| full.clone());
-        if self.closed.iter().any(|c| real.starts_with(c)) {
+        // On Windows a name that does not exist yet has no canonical spelling.
+        let protected = |p: &Path| self.closed.iter().any(|c| {
+            p.starts_with(c) || cfg!(windows) && p.ancestors().any(|a| a.as_os_str().eq_ignore_ascii_case(c.as_os_str()))
+        });
+        if protected(&full) || protected(&real) {
             return Err(format!("error: {path} belongs to the program you run in, and cannot be changed"));
         }
         Ok((full, name))
@@ -582,8 +604,7 @@ impl Root {
         }
         // (what is pasted may have its own line ends)
         let bytes = shape.bytes(&text.replace("\r\n", "\n"));
-        let folder = full.parent().map_or(Ok(()), std::fs::create_dir_all);
-        folder.and_then(|_| std::fs::write(&full, &bytes)).map_err(|e| NotSaved::Failed(e.to_string()))?;
+        Self::write_bytes(&full, &bytes, known.is_none() && !full.exists()).map_err(|e| NotSaved::Failed(e.to_string()))?;
         // (what the model saw is not what there is now: it will have to read it again)
         Ok(print_of(&bytes))
     }
@@ -765,6 +786,17 @@ impl Root {
         self.change(&full, &name, Some(before), after).map(|c| (c, if times > 1 { format!("replaced {times} times") } else { "replaced".into() }))
     }
 
+    /// Creating a file must fail if there is already an entry, even a dangling link.
+    fn write_bytes(full: &Path, bytes: &[u8], new: bool) -> std::io::Result<()> {
+        use std::io::Write;
+        if new {
+            if let Some(dir) = full.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+        }
+        std::fs::OpenOptions::new().write(true).create_new(new).truncate(!new).open(full)?.write_all(bytes)
+    }
+
     /// Writes it, with a copy of how it was the first time.
     fn change(&self, full: &Path, name: &str, before: Option<String>, after: String) -> Result<Change, String> {
         let failed = |e: std::io::Error| format!("error: {name}: {e}");
@@ -779,18 +811,18 @@ impl Root {
             copy.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::copy(full, &copy)).map_err(failed)?;
             self.state().copied.push(name.to_string());
         }
-        full.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(full, &after)).map_err(failed)?;
+        Self::write_bytes(full, after.as_bytes(), before.is_none()).map_err(failed)?;
         self.state().seen.insert(name.to_string(), hash(&after));
         Ok(Change { before, after })
     }
 
     fn undo(&self, path: &str, change: &Change) -> bool {
-        let Ok((full, _)) = self.place(path) else { return false };
+        let Ok((full, _)) = self.place_to_change(path) else { return false };
         if std::fs::read(&full).ok().as_deref() != Some(change.after.as_bytes()) {
             return false;
         }
         match &change.before {
-            Some(before) => std::fs::write(&full, before).is_ok(),
+            Some(before) => Self::write_bytes(&full, before.as_bytes(), false).is_ok(),
             None => std::fs::remove_file(&full).is_ok(), // it made it itself
         }
         // (what the model saw is not what there is now: it will have to read it again)
@@ -989,6 +1021,74 @@ mod tests {
                 std::fs::remove_dir(p.0.join("project/link")).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_dangling_link_is_not_a_new_file() {
+        let p = Place::new("dangling");
+        let f = p.open(true);
+        let link = p.0.join("project/note.txt");
+        let target = p.0.join("outside.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(&target, &link) {
+            if e.raw_os_error() == Some(1314) {
+                eprintln!("Skipping the file link check: Windows denied permission to create symbolic links");
+                return;
+            }
+            panic!("{e}");
+        }
+        assert!(run(&f, "write_file", json!({"path": "note.txt", "content": "x"})).0.failed);
+        assert!(f.save_file("note.txt", "x", Shape::default(), None).is_err());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn links_keep_the_rules_of_their_destination() {
+        let p = Place::new("aliases");
+        p.put("project/.git/config", "original");
+        p.put("project/own/magma.json", "{}");
+        let f = p.open(true);
+        for (alias, target) in [("repo", ".git"), ("settings", "own"), ("code", "src"), ("project", "missing")] {
+            let link = p.0.join("project").join(alias);
+            let to = p.0.join("project").join(target);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(to, link).unwrap();
+            #[cfg(windows)]
+            {
+                let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(link).arg(to).output().unwrap();
+                assert!(made.status.success(), "{alias}: {made:?}");
+            }
+        }
+        for path in ["repo/new.txt", "settings/nested/new.txt", "project/new.txt"] {
+            assert!(run(&f, "write_file", json!({"path": path, "content": "x"})).0.failed, "{path}");
+            assert!(f.save_file(path, "x", Shape::default(), None).is_err(), "{path}");
+        }
+        assert!(f.full_path("project/new.txt").is_none());
+        // The dangling link has the same name as the root. Do not drop it and use the real README.
+        assert!(f.full_path("project/README.md").is_none());
+        assert_eq!(f.open_file("repo/config").unwrap().locked, Some(Locked::Own));
+        assert!(run(&f, "replace", json!({"path": "repo/config", "old": "original", "new": "other"})).0.failed);
+        assert!(!f.undo("repo/config", &Change { before: None, after: "original".into() }));
+        assert_eq!(p.get("project/.git/config"), "original");
+        assert!(!p.0.join("project/own/nested").exists());
+        // A link to an ordinary folder in the project still works.
+        assert!(!run(&f, "write_file", json!({"path": "code/docs/note.txt", "content": "ok"})).0.failed);
+        assert_eq!(p.get("project/src/docs/note.txt"), "ok");
+    }
+
+    #[test]
+    fn missing_folders_keep_their_limits() {
+        let p = Place::new("missing");
+        let f = p.open(true);
+        assert!(run(&f, "write_file", json!({"path": "own/new.txt", "content": "x"})).0.failed);
+        #[cfg(windows)]
+        assert!(run(&f, "write_file", json!({"path": "OWN/new.txt", "content": "x"})).0.failed);
+        assert!(!p.0.join("project/own").exists());
+        std::fs::rename(p.0.join("project"), p.0.join("moved")).unwrap();
+        assert!(run(&f, "write_file", json!({"path": "new.txt", "content": "x"})).0.failed);
+        assert!(!p.0.join("project").exists());
     }
 
     #[test]
