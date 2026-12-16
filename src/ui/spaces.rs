@@ -250,6 +250,14 @@ impl ChatView {
             self.refused = Some(self.why_not(path, *why));
         }
         let Some(folder) = folder else { return false };
+        #[cfg(target_os = "linux")]
+        let folder = {
+            let mut folder = folder;
+            if let Some(store) = &self.recovery {
+                folder.allow_recovery(&self.dir, store);
+            }
+            folder
+        };
         (self.folder, self.space, self.repo_at, self.repo) = (Some(folder), Some(space), 0, None);
         self.tree = Default::default();
         true

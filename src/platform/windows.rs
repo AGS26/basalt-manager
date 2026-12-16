@@ -18,7 +18,12 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Compare the open handle with the validated canonical path before reading or truncating.
 pub fn open_resolved(path: &std::path::Path, write: bool) -> std::io::Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new().read(!write).write(write).open(path)?;
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    if write {
+        options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    let file = options.read(true).write(write).open(path)?;
     check_path(file, path)
 }
 

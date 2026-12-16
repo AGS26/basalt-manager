@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Largest file that is read or changed.
-const MAX_FILE: u64 = 2 << 20;
+pub(crate) const MAX_FILE: u64 = 2 << 20;
 /// The largest one that the user can change here: the whole text is laid out again with each letter, which takes 18 ms with this.
 const MAX_EDIT: usize = 256 << 10;
 /// Folders with what programs make or download, when there is no .gitignore to say it.
@@ -26,6 +26,7 @@ pub struct Folder {
     roots: Vec<Root>,
     write: Arc<AtomicBool>,
     copies: PathBuf,
+    pub recovery: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -67,6 +68,23 @@ impl Change {
     }
 }
 
+/// A failed write can leave partial contents. Never report that as an untouched refusal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Undo {
+    Restored,
+    Removed,
+    Retained(String),
+    Refused,
+    RolledBack,
+    Review(String),
+}
+
+impl Undo {
+    pub fn done(&self) -> bool {
+        matches!(self, Self::Restored | Self::Removed | Self::Retained(_))
+    }
+}
+
 /// Something the model did.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
@@ -84,6 +102,8 @@ pub struct Step {
     pub origin: String,
     pub failed: bool,
     pub undone: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Undo>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -277,7 +297,7 @@ impl Folder {
         };
         let roots: Vec<Root> = roots.into_iter().zip(labels).map(of).collect();
         let name = if name.trim().is_empty() { roots.first().map(|r| r.label.clone()).unwrap_or_default() } else { name.trim().to_string() };
-        ((!roots.is_empty()).then_some(Folder { name, roots, write, copies }), refused)
+        ((!roots.is_empty()).then_some(Folder { name, roots, write, copies, recovery: None }), refused)
     }
 
     /// The one it is shown with.
@@ -315,7 +335,7 @@ impl Folder {
             let state = State { copies, seen: HashMap::new(), copied: vec![], doubted: String::new() };
             Root { write: write.clone(), state: Arc::new(Mutex::new(state)), ..r.clone() }
         };
-        Folder { name: self.name.clone(), roots: self.roots.iter().map(of).collect(), write: write.clone(), copies: copies.clone() }
+        Folder { name: self.name.clone(), roots: self.roots.iter().map(of).collect(), write: write.clone(), copies, recovery: self.recovery.clone() }
     }
 
     /// The copies of a conversation that leaves nothing behind.
@@ -382,10 +402,37 @@ impl Folder {
     }
 
     /// Leaves the file as it was before this step, only in the folder where it changed.
-    pub fn undo(&self, step: &Step) -> bool {
-        let Some(change) = step.change.as_deref().filter(|c| !step.undone && c.supports_undo()) else { return false };
-        let Some((root, inside)) = self.original(step) else { return false };
+    pub fn undo(&self, step: &Step) -> Undo {
+        let Some(change) = step.change.as_deref().filter(|_| !step.undone && !matches!(step.outcome, Some(Undo::Review(_)))) else { return Undo::Refused };
+        let Some((root, inside)) = self.original(step) else { return Undo::Refused };
+        if !change.supports_undo() {
+            #[cfg(target_os = "linux")]
+            if let Some(store) = &self.recovery {
+                let Ok((original, name, full)) = root.place_to_change(inside) else { return Undo::Refused };
+                if name == inside && original == full && self.safe_store(store) {
+                    return crate::platform::recovery::retain(&root.root, &full, change.after.as_bytes(), store);
+                }
+            }
+            return Undo::Refused;
+        }
         root.undo(inside, change)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn safe_store(&self, store: &Path) -> bool {
+        let overlaps = |p: &Path| p.starts_with(store) || store.starts_with(p);
+        let temp = crate::attach::pasted_dir();
+        !self.roots.iter().any(|r| overlaps(&r.root) || r.closed.iter().any(|p| overlaps(p)))
+            && [&temp, &self.copies].into_iter().all(|p| !overlaps(p) && destination(p, None).is_some_and(|d| !overlaps(&d)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn allow_recovery(&mut self, chats: &Path, path: &Path) {
+        self.recovery = Some(path.to_path_buf()).filter(|store| {
+            let Some(chats) = destination(chats, None) else { return false };
+            !chats.starts_with(store) && !store.starts_with(chats) && self.safe_store(store)
+                && self.roots.iter().all(|r| crate::platform::recovery::available(&r.root, store))
+        });
     }
 
     /// A file for the user, who can look at any and change those that stay as they were when they are saved.
@@ -616,14 +663,15 @@ impl Root {
     }
 
     fn read_text(full: &Path, name: &str) -> Result<(String, Vec<u8>), String> {
-        let size = std::fs::metadata(full).map_err(|_| format!("error: there is no file {name}"))?;
+        let file = crate::platform::open_resolved(full, false).map_err(|_| format!("error: there is no file {name}"))?;
+        let size = file.metadata().map_err(|e| format!("error: {name}: {e}"))?;
         if size.is_dir() {
             return Err(format!("error: {name} is a folder: use list_files"));
         }
         if size.len() > MAX_FILE {
             return Err(format!("error: {name} is too large ({} KB)", size.len() / 1024));
         }
-        let bytes = Self::read_bytes(full).map_err(|e| format!("error: {name}: {e}"))?;
+        let bytes = Self::read_open(&file).map_err(|e| format!("error: {name}: {e}"))?;
         let text = crate::attach::text(&bytes).ok_or(format!("error: {name} is not a text file"))?;
         Ok((text, bytes))
     }
@@ -634,22 +682,19 @@ impl Root {
         String::from_utf8(bytes).map_err(|_| format!("error: {name} is not UTF-8, so it cannot be changed"))
     }
 
-    fn single_link(path: &Path) -> bool {
-        crate::platform::open_resolved(path, false).and_then(|f| crate::platform::single_link(&f)).unwrap_or(false)
-    }
-
     fn open_file(&self, path: &str) -> Result<Opened, Unreadable> {
         let (_, _, full) = self.locate(path).map_err(|_| Unreadable::Missing)?;
-        let about = std::fs::metadata(&full).ok().filter(|m| m.is_file()).ok_or(Unreadable::Missing)?;
+        let file = crate::platform::open_resolved(&full, false).map_err(|_| Unreadable::Missing)?;
+        let about = file.metadata().ok().filter(|m| m.is_file()).ok_or(Unreadable::Missing)?;
         if about.len() > MAX_FILE {
             return Err(Unreadable::TooLarge);
         }
-        let bytes = Self::read_bytes(&full).map_err(|_| Unreadable::Missing)?;
+        let bytes = Self::read_open(&file).map_err(|_| Unreadable::Missing)?;
         let text = crate::attach::text(&bytes).ok_or(Unreadable::NotText)?.replace("\r\n", "\n");
         let shape = Shape::of(&bytes);
         let locked = match () {
             _ if self.place_to_change(path).is_err() => Some(Locked::Own),
-            _ if !Self::single_link(&full) => Some(Locked::Linked),
+            _ if !crate::platform::single_link(&file).unwrap_or(false) => Some(Locked::Linked),
             _ if shape.bytes(&text) != bytes => Some(Locked::Shape),
             _ if bytes.len() > MAX_EDIT => Some(Locked::Size),
             _ => None,
@@ -659,17 +704,19 @@ impl Root {
 
     fn save_file(&self, path: &str, text: &str, shape: Shape, known: Option<u64>) -> Result<u64, NotSaved> {
         let (_, _, full) = self.place_to_change(path).map_err(NotSaved::Failed)?;
-        if let Some(known) = known {
-            match Self::read_bytes(&full) {
-                Ok(now) if print_of(&now) == known => {}
-                Ok(_) => return Err(NotSaved::Changed),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NotSaved::Gone),
-                Err(e) => return Err(NotSaved::Failed(e.to_string())),
-            }
-        }
-        // (what is pasted may have its own line ends)
+        use std::io::Write;
         let bytes = shape.bytes(&text.replace("\r\n", "\n"));
-        self.write_bytes(&full, &bytes, known.is_none() && !full.exists()).map_err(|e| NotSaved::Failed(e.to_string()))?;
+        let failed = |e: std::io::Error| NotSaved::Failed(e.to_string());
+        if let Some(known) = known {
+            let mut file = Self::checked_writer(&full, |now| print_of(now) == known).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => NotSaved::Gone,
+                std::io::ErrorKind::InvalidData => NotSaved::Changed,
+                _ => failed(e),
+            })?;
+            file.set_len(0).and_then(|_| file.write_all(&bytes)).map_err(failed)?;
+        } else {
+            self.write_bytes(&full, &bytes, !full.exists()).map_err(failed)?;
+        }
         // (what the model saw is not what there is now: it will have to read it again)
         Ok(print_of(&bytes))
     }
@@ -876,13 +923,22 @@ impl Root {
         if new {
             return crate::platform::create_resolved(full, root);
         }
-        // A canonical path cannot reveal another name outside the project.
-        // Check the open file before truncating it, even on a forced save.
-        let file = crate::platform::open_resolved(full, true)?;
+        let file = Self::checked_writer(full, |_| true)?;
+        file.set_len(0)?;
+        Ok(file)
+    }
+
+    /// Check the bytes on the handle we will actually truncate, even after making a backup.
+    fn checked_writer(full: &Path, accept: impl FnOnce(&[u8]) -> bool) -> std::io::Result<std::fs::File> {
+        use std::io::Seek;
+        let mut file = crate::platform::open_resolved(full, true)?;
+        if !file.metadata()?.is_file() || !accept(&Self::read_open(&file)?) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        file.rewind()?;
         if !crate::platform::single_link(&file)? {
             return Err(std::io::Error::other("multiple hard links"));
         }
-        file.set_len(0)?;
         Ok(file)
     }
 
@@ -902,32 +958,45 @@ impl Root {
         }
         if let Some(original) = before.as_ref().filter(|_| !self.state().copied.iter().any(|c| c == name)) {
             use std::io::Write;
-            if !Self::single_link(full) {
+            let source = crate::platform::open_resolved(full, false).map_err(failed)?;
+            if !crate::platform::single_link(&source).map_err(failed)? {
                 return Err(format!("error: {name}: multiple hard links"));
             }
             let copy = self.state().copies.join(name);
-            let permissions = full.metadata().map_err(failed)?.permissions();
+            let permissions = source.metadata().map_err(failed)?.permissions();
             let mut backup = Self::open_to_write(&copy, !copy.exists(), None).map_err(failed)?;
             backup.set_permissions(permissions).map_err(failed)?;
             backup.write_all(original.as_bytes()).map_err(failed)?;
             self.state().copied.push(name.to_string());
         }
-        self.write_bytes(full, after.as_bytes(), before.is_none()).map_err(failed)?;
+        if let Some(expected) = &before {
+            use std::io::Write;
+            let mut file = Self::checked_writer(full, |now| now == expected.as_bytes()).map_err(failed)?;
+            file.set_len(0).and_then(|_| file.write_all(after.as_bytes())).map_err(failed)?;
+        } else {
+            self.write_bytes(full, after.as_bytes(), true).map_err(failed)?;
+        }
         self.state().seen.insert(name.to_string(), hash(&after));
         Ok(Change { before, after })
     }
 
-    fn undo(&self, path: &str, change: &Change) -> bool {
-        let Ok((original, name, full)) = self.place_to_change(path) else { return false };
+    fn undo(&self, path: &str, change: &Change) -> Undo {
+        use std::io::Write;
+        let Ok((original, name, full)) = self.place_to_change(path) else { return Undo::Refused };
         if name != path {
-            return false;
+            return Undo::Refused;
         }
-        match &change.before {
-            Some(before) => Self::read_bytes(&full).ok().as_deref() == Some(change.after.as_bytes())
-                && self.write_bytes(&full, before.as_bytes(), false).is_ok(),
-            None => Self::remove_created(&original, &full, change.after.as_bytes()),
+        let Some(before) = &change.before else {
+            return if Self::remove_created(&original, &full, change.after.as_bytes()) { Undo::Removed } else { Undo::Refused };
+        };
+        let Ok(mut file) = Self::checked_writer(&full, |bytes| bytes == change.after.as_bytes()) else { return Undo::Refused };
+        if file.set_len(0).is_err() {
+            return Undo::Refused;
         }
-        // (what the model saw is not what there is now: it will have to read it again)
+        if file.write_all(before.as_bytes()).is_err() {
+            return Undo::Review(full.display().to_string());
+        }
+        Undo::Restored
     }
 
     fn remove_created(original: &Path, full: &Path, expected: &[u8]) -> bool {
@@ -1299,7 +1368,7 @@ mod tests {
         assert_eq!(f.open_file("repo/config").unwrap().locked, Some(Locked::Own));
         assert!(run(&f, "replace", json!({"path": "repo/config", "old": "original", "new": "other"})).0.failed);
         let change = Change { before: None, after: "original".into() };
-        assert!(!f.undo(&Step { path: "repo/config".into(), origin: f.demo_origin(), change: Some(Arc::new(change)), ..Default::default() }));
+        assert!(!f.undo(&Step { path: "repo/config".into(), origin: f.demo_origin(), change: Some(Arc::new(change)), ..Default::default() }).done());
         assert_eq!(p.get("project/.git/config"), "original");
         assert!(!p.0.join("project/own/nested").exists());
         // A link to an ordinary folder in the project still works.
@@ -1367,7 +1436,7 @@ mod tests {
         // each change where it belongs, with its copy, and back
         let (step, _) = run(&f, "replace", json!({"path": "api/src/main.rs", "old": "one", "new": "two"}));
         assert!(p.get("api/src/main.rs").contains("two") && p.get("copies/api/src/main.rs").contains("one"));
-        assert!(f.undo(&step) && p.get("api/src/main.rs").contains("one"));
+        assert!(f.undo(&step).done() && p.get("api/src/main.rs").contains("one"));
         // neither from one to another nor out of them
         let absolute = p.0.join("secret.txt").to_string_lossy().to_string();
         for path in ["api/../secret.txt", "../secret.txt", "api/../../secret.txt", "project/../api/only.txt", "secret.txt", &absolute] {
@@ -1398,11 +1467,11 @@ mod tests {
         let (step, _) = run(&f, "write_file", json!({"path": "project/new.txt", "content": "same"}));
         assert!(!step.failed);
         // The same path could now name the other root, or a subfolder in the original root.
-        assert!(!open(["other/project", "project"]).undo(&step));
-        assert!(!p.open(true).undo(&step));
+        assert!(!open(["other/project", "project"]).undo(&step).done());
+        assert!(!p.open(true).undo(&step).done());
         let old = Step { origin: String::new(), ..step.clone() };
-        assert!(!f.undo(&old));
-        assert_eq!(open(["project", "other/project"]).undo(&step), crate::platform::CAN_UNDO_CREATION);
+        assert!(!f.undo(&old).done());
+        assert_eq!(open(["project", "other/project"]).undo(&step).done(), crate::platform::CAN_UNDO_CREATION);
         assert_eq!(p.0.join("project/new.txt").exists(), !crate::platform::CAN_UNDO_CREATION);
         assert_eq!(p.get("other/project/new.txt"), "same");
         assert_eq!(p.get("project/project/new.txt"), "same");
@@ -1427,10 +1496,10 @@ mod tests {
         for known in [Some(opened.print), None] {
             assert!(f.save_file(path, "bad", opened.shape, known).is_err());
         }
-        assert!(!f.undo(&step));
+        assert!(!f.undo(&step).done());
         assert_eq!(p.get("outside.md"), opened.text);
         std::fs::remove_file(outside).unwrap();
-        assert!(f.undo(&step));
+        assert!(f.undo(&step).done());
     }
 
     #[test]
@@ -1440,8 +1509,8 @@ mod tests {
         let f = p.open(true);
         let (made, _) = run(&f, "write_file", json!({"path":"new.txt", "content":"first"}));
         let (edited, _) = run(&f, "replace", json!({"path":"new.txt", "old":"first", "new":"second"}));
-        assert!(f.undo(&edited));
-        assert!(!f.undo(&made));
+        assert!(f.undo(&edited).done());
+        assert!(!f.undo(&made).done());
         assert_eq!(p.get("project/new.txt"), "first");
     }
 
@@ -1484,7 +1553,7 @@ mod tests {
         assert_eq!(p.get("project/src/new.txt"), "new");
         std::fs::rename(&parent, project.join("other")).unwrap();
         std::fs::rename(project.join("saved"), &parent).unwrap();
-        assert_eq!(f.undo(&made), crate::platform::CAN_UNDO_CREATION);
+        assert_eq!(f.undo(&made).done(), crate::platform::CAN_UNDO_CREATION);
         assert_eq!(project.join("src/new.txt").exists(), !crate::platform::CAN_UNDO_CREATION);
     }
 
@@ -1501,9 +1570,33 @@ mod tests {
 
         let (made, _) = run(&f, "write_file", json!({"path": "new.txt", "content": "new"}));
         std::fs::hard_link(p.0.join("project/new.txt"), p.0.join("outside.txt")).unwrap();
-        assert!(!f.undo(&made));
+        assert!(!f.undo(&made).done());
         assert_eq!(p.get("project/new.txt"), "new");
         assert_eq!(p.get("outside.txt"), "new");
+    }
+
+    #[test]
+    fn a_second_link_during_verification_blocks_truncation() {
+        let p = Place::new("late-link");
+        let file = p.0.join("project/README.md").canonicalize().unwrap();
+        let other = p.0.join("outside.md");
+        let opened = Root::checked_writer(&file, |_| {
+            std::fs::hard_link(&file, &other).is_ok()
+        });
+        assert!(opened.is_err());
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+    }
+
+    #[test]
+    fn replacement_after_read_is_not_overwritten() {
+        let p = Place::new("late-replacement");
+        let f = p.open(true);
+        let root = &f.roots[0];
+        let (full, name) = root.place_to_write("README.md").unwrap();
+        let before = Root::read_to_change(&full, &name).unwrap();
+        std::fs::write(&full, "someone else").unwrap();
+        assert!(root.change(&full, &name, Some(before), "mine".into()).is_err());
+        assert_eq!(std::fs::read_to_string(full).unwrap(), "someone else");
     }
 
     #[test]
@@ -1517,16 +1610,16 @@ mod tests {
         let (second, _) = run(&f, "replace", json!({"path": "src/a.rs", "old": "two()", "new": "three()"}));
         assert!(p.get("copies/src/a.rs").contains("one()"), "the copy is the first one");
         // in order: the last one first
-        assert!(!f.undo(&step));
-        assert!(f.undo(&second) && f.undo(&step));
+        assert!(!f.undo(&step).done());
+        assert!(f.undo(&second).done() && f.undo(&step).done());
         assert_eq!(p.get("project/src/a.rs"), "fn a() {\n    one();\n}\n");
         // Only remove a file it made if the platform supports it and its contents still match.
         let (made, answer) = run(&f, "write_file", json!({"path": "docs/new.md", "content": "hi\n"}));
         assert_eq!(answer, "created");
         p.put("project/docs/new.md", "mine");
-        assert!(!f.undo(&made));
+        assert!(!f.undo(&made).done());
         p.put("project/docs/new.md", "hi\n");
-        assert_eq!(f.undo(&made), crate::platform::CAN_UNDO_CREATION);
+        assert_eq!(f.undo(&made).done(), crate::platform::CAN_UNDO_CREATION);
         assert_eq!(p.0.join("project/docs/new.md").exists(), !crate::platform::CAN_UNDO_CREATION);
     }
 
@@ -1699,7 +1792,7 @@ mod tests {
         // Undo must not shorten the saved path if the nested folder has since moved.
         std::fs::rename(p.0.join("project/project"), p.0.join("project/moved")).unwrap();
         p.put("project/b.txt", "x");
-        assert!(!f.undo(&made) && p.get("project/b.txt") == "x");
+        assert!(!f.undo(&made).done() && p.get("project/b.txt") == "x");
         assert!(f.run("read_file", "{broken", &|| false).0.failed);
     }
 

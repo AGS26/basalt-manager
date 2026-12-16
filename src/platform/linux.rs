@@ -16,7 +16,7 @@ pub const WINDOW_TITLE: &str = "Magma";
 
 /// The caller has already resolved allowed links. Reject new ones in any component.
 pub fn open_resolved(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
-    let access = if write { libc::O_WRONLY } else { libc::O_RDONLY };
+    let access = if write { libc::O_RDWR } else { libc::O_RDONLY };
     open_without_links(path, access | libc::O_NONBLOCK)
 }
 
@@ -80,6 +80,8 @@ pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {
 
 // unlinkat cannot require the inode we checked. Keep new files until undo can recover a swapped entry.
 pub const CAN_UNDO_CREATION: bool = false;
+
+pub mod recovery;
 
 /// Independent of the selected project, portable settings and chat lifetime.
 pub fn recovery_path() -> Option<PathBuf> {

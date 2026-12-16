@@ -17,7 +17,7 @@ use crate::api::{self, Abilities};
 use crate::attach::{self, Attached, Refusal};
 use crate::chat::{self, Ask, Problem, Request, Said};
 use crate::export;
-use crate::folder::{self, Folder, Step};
+use crate::folder::{self, Folder, Step, Undo};
 use crate::history::{self, Entry, Saved};
 use crate::markdown::Doc;
 use crate::workspace::{self, Workspace};
@@ -495,6 +495,7 @@ struct Conversation {
 struct Panel {
     chats: Vec<Entry>,
     recovery: Option<PathBuf>,
+    review: bool,
     /// The one that is going to be deleted, waiting for a yes.
     asking: Option<String>,
 }
@@ -502,7 +503,11 @@ struct Panel {
 impl Panel {
     fn load(chats: &std::path::Path, recovery: Option<PathBuf>) -> Self {
         let recovery = recovery.filter(|p| platform::recovery_folder(p));
-        Self { chats: history::list(chats), recovery, asking: None }
+        #[cfg(target_os = "linux")]
+        let review = recovery.as_deref().is_some_and(platform::recovery::needs_review);
+        #[cfg(windows)]
+        let review = false;
+        Self { chats: history::list(chats), recovery, review, asking: None }
     }
 }
 
@@ -555,6 +560,7 @@ enum Choice {
 pub(super) struct ChatView {
     /// Where the chats are kept, and the name of this one once it is there.
     dir: PathBuf,
+    recovery: Option<PathBuf>,
     id: Option<String>,
     /// In an incognito chat, the one there was before it.
     behind: Option<Conversation>,
@@ -731,6 +737,7 @@ impl ChatView {
     pub fn new(ctrl: Controller, server: Server, dir: PathBuf) -> Self {
         ChatView {
             spaces: Self::spaces_list(&dir),
+            recovery: platform::recovery_path(),
             dir,
             id: None,
             behind: None,
@@ -992,37 +999,60 @@ impl ChatView {
         self.open_space(known.unwrap_or_else(|| Workspace::of(path, write)), write);
     }
 
-    /// Puts back a file as it was before a change. Returns whether it could.
-    fn undo(&mut self, message: usize, step: usize) -> bool {
-        let Some(folder) = self.folder.clone().filter(|_| !self.busy()) else { return false };
-        let Some(s) = self.messages.get_mut(message).and_then(|m| m.steps.get_mut(step)) else { return false };
-        if s.change.as_ref().is_none_or(|c| !c.supports_undo()) || s.undone || !folder.belongs(s) {
-            return false;
+    fn can_retain(&self) -> bool {
+        self.folder.as_ref().is_some_and(|f| f.recovery.is_some()) && self.behind.is_none() && self.ctrl.config().ui.chat_history
+    }
+
+    fn undo(&mut self, message: usize, step: usize) -> Undo {
+        let result = self.undo_with(message, step, Folder::undo);
+        if result != Undo::Refused {
+            self.store();
         }
-        let path = s.path.clone();
-        let done = folder.undo(s);
-        if done {
-            s.undone = true;
-            self.undone.insert(path);
-        } else {
-            let file = path.rsplit('/').next().unwrap_or(&path);
-            self.refused = Some(self.t("folder_not_undone").replace("{file}", file));
+        result
+    }
+
+    fn undo_with(&mut self, message: usize, step: usize, run: impl FnOnce(&Folder, &Step) -> Undo) -> Undo {
+        let retain = self.can_retain();
+        let Some(folder) = self.folder.as_ref().filter(|_| !self.busy()) else { return Undo::Refused };
+        let Some(s) = self.messages.get_mut(message).and_then(|m| m.steps.get_mut(step)) else { return Undo::Refused };
+        if s.change.as_ref().is_none_or(|c| !c.supports_undo() && !retain) || s.undone || matches!(s.outcome, Some(Undo::Review(_))) || !folder.belongs(s) {
+            return Undo::Refused;
+        }
+        let result = run(folder, s);
+        if result != Undo::Refused {
+            s.outcome = Some(result.clone());
+        }
+        let lang = self.server.lang;
+        match &result {
+            Undo::Restored | Undo::Removed | Undo::Retained(_) => {
+                s.undone = true;
+                self.undone.insert(s.path.clone());
+            }
+            Undo::Refused | Undo::RolledBack => {
+                let key = if result == Undo::Refused { "folder_not_undone" } else { "folder_rollback" };
+                self.refused = Some(t(lang, key).replace("{file}", &s.path));
+            }
+            Undo::Review(place) => {
+                self.refused = Some(t(lang, "folder_review").replace("{place}", place));
+            }
         }
         self.tree.stale();
         self.repo_stale = true;
-        done
+        result
     }
 
     /// The last change of each file that still stands: undoing has to go backwards.
     fn can_undo(&self) -> Vec<(usize, usize)> {
         let mut seen = BTreeSet::new();
         let mut last = vec![];
+        let retain = self.can_retain();
         let Some(folder) = self.folder.as_ref().filter(|_| !self.busy()) else { return last };
         for (m, message) in self.messages.iter().enumerate().rev() {
             for (i, s) in message.steps.iter().enumerate().rev() {
                 let Some(change) = &s.change else { continue };
                 // A retained creation still blocks earlier edits to the same name.
-                if !s.undone && folder.belongs(s) && seen.insert(s.path.clone()) && change.supports_undo() {
+                if !s.undone && folder.belongs(s) && seen.insert(s.path.clone()) && !matches!(s.outcome, Some(Undo::Review(_)))
+                    && (change.supports_undo() || retain) {
                     last.push((m, i));
                 }
             }
@@ -1031,12 +1061,20 @@ impl ChatView {
     }
 
     fn undo_all(&mut self) {
+        self.undo_all_with(Folder::undo);
+    }
+
+    fn undo_all_with(&mut self, run: impl Fn(&Folder, &Step) -> Undo) {
         let mut kept = BTreeSet::new(); // what has changed since then
         loop {
             let next = self.can_undo().into_iter().find(|(m, i)| !kept.contains(&self.messages[*m].steps[*i].path));
             let Some((m, i)) = next else { break };
-            if !self.undo(m, i) {
-                kept.insert(self.messages[m].steps[i].path.clone());
+            match self.undo_with(m, i, &run) {
+                Undo::Review(_) => break,
+                Undo::Refused | Undo::RolledBack => {
+                    kept.insert(self.messages[m].steps[i].path.clone());
+                }
+                _ => {}
             }
         }
         self.store();
@@ -1146,9 +1184,7 @@ impl ChatView {
                 return width;
             }
             Some(changes::Clicked::Undo) => {
-                if self.undo(m, s) {
-                    self.store();
-                }
+                self.undo(m, s);
             }
             Some(changes::Clicked::Edit(line)) => {
                 let path = step.path.clone();
@@ -1532,7 +1568,7 @@ impl ChatView {
     }
 
     fn saved_chats(&self) -> Panel {
-        Panel::load(&self.dir, platform::recovery_path())
+        Panel::load(&self.dir, self.recovery.clone())
     }
 
     /// From now on nothing is saved; the chat there was waits behind.
@@ -1659,7 +1695,7 @@ impl ChatView {
             let marks = folder::marks(self.messages.iter().flat_map(|m| &m.steps).filter(|s| s.change.is_none() || folder.belongs(s)));
             let undoable = !self.can_undo().is_empty();
             let open = self.editor.as_ref().map(|e| e.path.clone());
-            match self.tree.show(ui, side, &folder, &marks, open.as_deref(), undoable, self.server.lang) {
+            match self.tree.show(ui, side, &folder, &marks, open.as_deref(), undoable, self.can_retain(), self.server.lang) {
                 Some(tree::Clicked::Close) => self.leave_space(),
                 Some(tree::Clicked::Write(on)) => self.let_write(on),
                 Some(tree::Clicked::File(path)) => self.open_file(&path, None, all.width() - side.width()),
@@ -1935,9 +1971,7 @@ impl ChatView {
         if let Some((m, used)) = undo {
             match used {
                 tree::Used::Undo(step) => {
-                    if self.undo(m, step) {
-                        self.store();
-                    }
+                    self.undo(m, step);
                 }
                 tree::Used::See(step) => self.see(m, step, chat_width),
             }
@@ -1997,7 +2031,7 @@ impl ChatView {
             }
             if history.recovery.is_some() {
                 let at = Pos2::new(rect.right() - 14.0, rect.top() + HEAD + notice);
-                let open = spaces::panel_button(ui, at, rect.width() - 28.0, "chat-recovery", t(lang, "recovery_open"), false, true);
+                let open = spaces::panel_button(ui, at, rect.width() - 28.0, "chat-recovery", t(lang, if history.review { "recovery_review" } else { "recovery_open" }), false, true);
                 if open.on_hover_text(t(lang, "recovery_hint")).clicked() {
                     choice = Some(Choice::Recovery);
                 }
@@ -2578,7 +2612,7 @@ impl ChatView {
             let titles = [question, "Resume el presupuesto en tres puntos", "Correo para pedir cita en el taller", "Diferencia entre NVFP4 e int8", "Plan de entrenamiento de 5 km en ocho semanas, con tres días a la semana"];
             let at = [today.as_str(), "2026-12-12 10:00:00", "2026-12-11 10:00:00", "2026-12-09 10:00:00", "2025-11-30 10:00:00"];
             let chats = titles.iter().zip(at).enumerate().map(|(i, (t, at))| Entry { id: i.to_string(), title: t.to_string(), updated: at.into(), used: [3_310, 18_700, 940, 140_300, 7_900][i], ..Default::default() });
-            self.panel = Some(Panel { chats: chats.collect(), recovery: None, asking: Some("2".into()) });
+            self.panel = Some(Panel { chats: chats.collect(), recovery: None, review: false, asking: Some("2".into()) });
         }
         let thoughts = if es {
             "Pregunta de física básica. Dos partes: el azul y el rojo.\n\n- Azul: dispersión de **Rayleigh**, proporcional a 1/λ⁴.\n- Rojo: más atmósfera por atravesar.\n\nCorto y sin fórmulas."
@@ -2696,6 +2730,7 @@ mod tests {
             static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let dir = std::env::temp_dir().join(format!("magma-test-chats-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::SeqCst))).join("chats");
             let mut w = Window { ctx: egui::Context::default(), view: ChatView::new(ctrl, server, dir), time: 0.0, size: SIZE };
+            w.view.recovery = None;
             load_fonts(&w.ctx, 0);
             w.frame(vec![], Modifiers::NONE);
             w
@@ -2997,6 +3032,35 @@ mod tests {
     }
 
     #[test]
+    fn undo_stops_on_uncertain_results_and_remembers_the_location() {
+        let mut w = Window::new(Phase::Running);
+        let dir = w.view.dir.with_file_name("project");
+        std::fs::create_dir_all(&dir).unwrap();
+        w.view.attach(&dir);
+        let folder = w.view.folder.as_ref().unwrap();
+        let steps = ["a", "b", "c"].map(|path| {
+            std::fs::write(dir.join(path), "before").unwrap();
+            let args = serde_json::json!({"path": path, "old": "before", "new": "after"});
+            folder.run("replace", &args.to_string(), &|| false).0
+        });
+        w.view.messages = vec![Message::new(true, "q".into()), Message { steps: steps.into(), ..Default::default() }];
+        w.view.undo_all_with(|folder, step| match step.path.as_str() {
+            "c" => Undo::RolledBack,
+            "b" => Undo::Review("recovery/123".into()),
+            _ => folder.undo(step),
+        });
+        assert!(w.view.repo_stale && w.view.undone.is_empty());
+        assert!(w.view.refused.as_deref().unwrap().contains("recovery/123"));
+        assert_eq!(std::fs::read_to_string(dir.join("a")).unwrap(), "after");
+        let id = w.view.id.clone().unwrap();
+        w.view.new_chat();
+        w.view.open_saved(&w.ctx, &id);
+        assert!(w.view.messages[1].steps.iter().all(|s| !s.undone));
+        assert_eq!(w.view.messages[1].steps[1].outcome, Some(Undo::Review("recovery/123".into())));
+        assert_eq!(w.view.can_undo(), [(1, 2), (1, 0)]);
+    }
+
+    #[test]
     fn undo_stays_in_the_original_folder() {
         let mut w = Window::new(Phase::Running);
         let a = w.view.dir.with_file_name("a").join("project");
@@ -3020,7 +3084,7 @@ mod tests {
         let changed = replace(w.view.folder.as_ref().unwrap());
         w.view.messages[1].steps.push(changed);
         assert_eq!(w.view.can_undo(), [(1, 2)]);
-        assert!(!w.view.undo(1, 0) && !w.view.undo(1, 1));
+        assert!(!w.view.undo(1, 0).done() && !w.view.undo(1, 1).done());
         w.view.undo_all();
         assert_eq!(std::fs::read_to_string(b.join("file.txt")).unwrap(), "before");
         assert_eq!(std::fs::read_to_string(b.join("new.txt")).unwrap(), "same");
@@ -3035,7 +3099,7 @@ mod tests {
         w.view.new_chat();
         w.view.open_saved(&w.ctx, &id);
         assert_eq!(w.view.all_changes().len(), 4);
-        assert!(w.view.can_undo().is_empty() && !w.view.undo(1, 3));
+        assert!(w.view.can_undo().is_empty() && !w.view.undo(1, 3).done());
         w.view.attach(&a);
         assert_eq!(w.view.can_undo(), available);
         w.view.undo_all();
@@ -3094,7 +3158,7 @@ mod tests {
         w.frame(vec![], Modifiers::NONE);
         assert!(w.view.changes.is_none());
         w.view.messages = before;
-        assert!(w.view.undo(1, 1) && w.view.messages[1].steps[1].undone);
+        assert!(w.view.undo(1, 1).done() && w.view.messages[1].steps[1].undone);
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
         // it all comes back from the history, the folder and what can be undone too
         w.view.store();
@@ -3112,7 +3176,7 @@ mod tests {
         assert!(!dir.join("new.txt").exists());
         #[cfg(target_os = "linux")]
         {
-            assert!(!w.view.undo(1, 2));
+            assert!(!w.view.undo(1, 2).done());
             assert!(!w.view.messages[1].steps[2].undone);
             assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "x");
         }
@@ -3624,6 +3688,61 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn recovery_respects_chat_privacy_and_survives_bulk_undo() {
+        let mut w = Window::new(Phase::Running);
+        let base = w.view.dir.parent().unwrap().to_path_buf();
+        let project = base.join("project");
+        let store = base.join("data/magma/recovery");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir(base.join("data")).unwrap();
+        w.view.recovery = Some(store.clone());
+        w.view.attach(&project);
+        let create = |view: &mut ChatView| {
+            let f = view.folder.as_ref().unwrap();
+            let step = f.run("write_file", r#"{"path":"new","content":"one"}"#, &|| false).0;
+            assert!(step.change.is_some());
+            view.messages = vec![Message::new(true, "q".into()), Message { steps: vec![step], ..Default::default() }];
+        };
+        create(&mut w.view);
+        let supported = platform::recovery::available(&project, &store);
+        assert_eq!(w.view.can_retain(), supported);
+        if std::env::var_os("MAGMA_TEST_RETENTION").is_some() {
+            assert!(supported, "this run requires an ext filesystem");
+        }
+        w.view.enter_incognito();
+        w.view.open_folder(&project, true);
+        assert!(!w.view.can_retain());
+        w.view.leave_incognito();
+        let mut cfg = w.view.ctrl.config();
+        cfg.ui.chat_history = false;
+        let private = Controller::new(cfg, Lang::En, Arc::new(|| {}));
+        let original = std::mem::replace(&mut w.view.ctrl, private);
+        assert!(!w.view.can_retain());
+        assert_eq!(w.view.undo(1, 0), Undo::Refused);
+        w.view.ctrl = original;
+        assert!(!store.exists());
+        let f = w.view.folder.as_ref().unwrap();
+        let edit = f.run("replace", r#"{"path":"new","old":"one","new":"two"}"#, &|| false).0;
+        w.view.messages[1].steps.push(edit);
+        w.view.undo_all();
+        assert!(w.view.messages[1].steps[1].undone);
+        if !supported {
+            assert_eq!(std::fs::read(project.join("new")).unwrap(), b"one");
+            assert!(!store.exists());
+            return;
+        }
+        let Some(Undo::Retained(place)) = &w.view.messages[1].steps[0].outcome else { panic!("failed to retain") };
+        let payload = PathBuf::from(place).join("payload");
+        assert!(!project.join("new").exists() && w.view.undone.contains("new"));
+        let id = w.view.id.clone().unwrap();
+        w.view.delete_saved(&id);
+        let panel = w.view.saved_chats();
+        assert!(panel.recovery.is_some() && !panel.review);
+        assert_eq!(std::fs::read(payload).unwrap(), b"one");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn recovery_survives_deleting_the_last_chat() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let mut w = Window::new(Phase::Running);

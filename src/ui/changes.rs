@@ -10,6 +10,11 @@ pub(super) const LEAST: f32 = 240.0;
 pub(super) const ROW: f32 = 19.0;
 const AROUND: usize = 6;
 
+pub(super) fn undo_button(ui: &mut Ui, change: &Change, lang: Lang) -> bool {
+    let button = text_button(ui, t(lang, "folder_undo"), fg2());
+    if change.supports_undo() { button.clicked() } else { button.on_hover_text(t(lang, "folder_retain_hint")).clicked() }
+}
+
 pub(super) fn kept(ui: &mut Ui, lang: Lang) {
     ui.add(egui::Label::new(RichText::new(t(lang, "folder_keep_new")).size(12.5).color(fg3())).selectable(false))
         .on_hover_text(t(lang, "folder_keep_new_hint"));
@@ -237,7 +242,7 @@ impl Shown {
         let mut clicked = closed.then_some(Clicked::Close);
         match undo {
             Some(true) => {
-                if text_button(&mut right, t(lang, "folder_undo"), fg2()).clicked() {
+                if undo_button(&mut right, &self.change, lang) {
                     clicked = Some(Clicked::Undo);
                 }
             }

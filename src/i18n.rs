@@ -339,7 +339,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "folder_read" => s!("Solo leer", "Read only"),
         "folder_read_hint" => s!("El modelo puede ver los archivos, pero no cambiarlos", "The model can see the files, but not change them"),
         "folder_write" => s!("Leer y escribir", "Read and write"),
-        "folder_write_hint" => s!("El modelo puede crear y cambiar archivos dentro de esta carpeta sin preguntar. Nunca borra ni ejecuta nada. Cada cambio se puede deshacer y se guarda una copia del original.", "The model can create and change files in this folder without asking. It never deletes or runs anything. Every change can be undone, and a copy of the original is kept."),
+        "folder_write_hint" => s!("El modelo puede crear y cambiar archivos dentro de esta carpeta sin preguntar. Nunca borra ni ejecuta nada. Antes de editar un archivo se guarda una copia del original.", "The model can create and change files in this folder without asking. It never deletes or runs anything. A copy of the original is saved before editing a file."),
         "folder_mention" => s!("Añadirlo al mensaje", "Add it to the message"),
         "folder_open_file" => s!("Clic para abrirlo", "Click to open it"),
         "folder_file_missing" => s!("No se puede abrir {file}: ya no está ahí, o el sistema no deja leerlo.", "{file} cannot be opened: it is no longer there, or the system does not let it be read."),
@@ -374,13 +374,20 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "folder_undo_all" => s!("Deshacer todo", "Undo all"),
         "folder_undo_edits" => s!("Deshacer ediciones", "Undo edits"),
         "folder_keep_new" => s!("Se conserva", "Kept"),
+        "folder_retain_hint" => s!(
+            "Los archivos nuevos se mueven a la carpeta de recuperación. Puedes abrirla desde el historial incluso después de borrar el chat.",
+            "New files move to the recovery folder. You can open it from history even after deleting the chat."
+        ),
         "folder_keep_new_hint" => s!(
-            "En Linux, Magma deshace las ediciones y conserva los archivos nuevos para evitar borrar otro archivo con el mismo nombre.",
-            "On Linux, Magma undoes edits and keeps new files to avoid deleting a different file with the same name."
+            "En este chat puedes deshacer las ediciones. Los archivos nuevos se conservan en el proyecto.",
+            "In this chat you can undo edits. New files stay in the project."
         ),
         "folder_undo" => s!("Deshacer", "Undo"),
         "folder_undone" => s!("Deshecho", "Undone"),
-        "folder_not_undone" => s!("{file} ha cambiado después, así que no se ha tocado.", "{file} has changed since then, so it was left alone."),
+        "folder_not_undone" => s!("No se ha podido deshacer el cambio en {file}.", "Could not undo the change to {file}."),
+        "folder_rollback" => s!("No se pudo verificar {file}. Se ha devuelto a su ubicación original.", "Could not verify {file}. It was moved back to its original location."),
+        "folder_review" => s!("Deshacer se ha interrumpido. Revisa el archivo en {place}.", "Undo was interrupted. Check the file at {place}."),
+        "folder_check" => s!("Revisar", "Review"),
         "folder_reading" => s!("Leyendo {file} …", "Reading {file} …"),
         "folder_writing" => s!("Escribiendo {file} …", "Writing {file} …"),
         "folder_looking" => s!("Mirando la carpeta…", "Looking through the folder…"),
@@ -453,6 +460,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "chat_history_off" => s!("El historial está desactivado en los ajustes", "History is turned off in the settings"),
         "chat_no_history" => s!("Todavía no hay chats guardados", "No saved chats yet"),
         "recovery_open" => s!("Abrir carpeta de recuperación", "Open recovery folder"),
+        "recovery_review" => s!("Revisar carpeta de recuperación", "Review recovery folder"),
         "recovery_hint" => s!(
             "Puedes recuperar los archivos guardados aquí aunque hayas borrado el chat.",
             "You can recover files saved here even after deleting the chat."
