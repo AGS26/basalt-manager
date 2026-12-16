@@ -1130,8 +1130,14 @@ impl Config {
                 skipped.push(opt.key.clone());
             }
         }
-        let unknown_extra = self.extra_args.iter().filter(|a| !ok(a)).cloned().collect();
+        let extra_start = args.len();
         args.extend(self.extra_args.iter().cloned());
+        // Mask before filtering so a key beginning with "--" cannot become a warning.
+        let unknown_extra = (extra_start..args.len())
+            .map(|i| diagnostic_arg(&args, i))
+            .filter(|a| !ok(a))
+            .map(String::from)
+            .collect();
         (args, skipped, unknown_extra)
     }
 
@@ -1159,6 +1165,21 @@ impl Config {
                 .all(|a| set.contains(flag_name(a))),
         )
     }
+}
+
+fn diagnostic_arg(args: &[String], i: usize) -> &str {
+    if i > 0 && args[i - 1] == "--api-key" {
+        "***"
+    } else if args[i].starts_with("--api-key=") {
+        "--api-key=***"
+    } else {
+        &args[i]
+    }
+}
+
+/// For logs and CLI output only. Pass the original arguments to Basalt.
+pub fn diagnostic_command(args: &[String]) -> String {
+    (0..args.len()).map(|i| diagnostic_arg(args, i)).collect::<Vec<_>>().join(" ")
 }
 
 /// Name of a file without its folder ("" for an empty path).
@@ -1247,6 +1268,26 @@ mod tests {
         c.model = "m.basalt".into();
         c.extra_args = vec!["--alias".into(), "qwen4".into()];
         c
+    }
+
+    #[test]
+    fn launch_diagnostics_hide_api_keys() {
+        let mut c = cfg();
+        c.extra_args = split_args(
+            r#"--api-key "dummy secret" --api-key=dummy=inline --api-key-file keys.txt --alias=demo"#,
+        );
+        let (args, _, unknown) = c.build_args(Some(&HashSet::new()));
+        assert!(diagnostic_command(&args).ends_with(
+            "--api-key *** --api-key=*** --api-key-file keys.txt --alias=demo"
+        ));
+        assert_eq!(unknown, ["--api-key", "--api-key=***", "--api-key-file", "--alias=demo"]);
+        assert!(args.ends_with(&c.extra_args));
+
+        c.extra_args = split_args("--api-key --dummy-secret --other");
+        let supported = HashSet::from(["--api-key".to_string()]);
+        let (args, _, unknown) = c.build_args(Some(&supported));
+        assert_eq!(unknown, ["--other"]);
+        assert!(diagnostic_command(&args).ends_with("--api-key *** --other"));
     }
 
     #[test]

@@ -56,7 +56,7 @@ pub fn start(cfg: &Config, probe: &ProbeResult, lang: Lang) -> Result<Started, S
         f,
         "[magma] {iso}  {} {}",
         exe.display(),
-        args.join(" ")
+        crate::config::diagnostic_command(&args)
     );
     if !skipped.is_empty() {
         let _ = writeln!(
