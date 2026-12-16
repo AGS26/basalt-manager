@@ -631,7 +631,8 @@ impl Root {
     /// Runs a tool. Returns what to show to the user, and what the model gets.
     fn run(&self, tool: &str, arguments: &str, stop: &dyn Fn() -> bool) -> (Step, String) {
         let a: Value = serde_json::from_str(arguments).unwrap_or_default();
-        let text = |key: &str| a.get(key).and_then(Value::as_str).unwrap_or_default();
+        let string = |key: &str| a.get(key).and_then(Value::as_str);
+        let text = |key: &str| string(key).unwrap_or_default();
         let number = |key: &str, or: u64| a.get(key).and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())).unwrap_or(or) as usize;
         let mut step = Step { tool: tool.to_string(), path: text("path").replace('\\', "/"), ..Default::default() };
         let result = match tool {
@@ -648,8 +649,13 @@ impl Root {
                 })
             }
             "write_file" | "replace" => {
-                let all = a.get("all").and_then(Value::as_bool).unwrap_or(false);
-                let done = if tool == "replace" { self.replace(text("path"), text("old"), text("new"), all) } else { self.write(text("path"), text("content")) };
+                let required = |key: &str| string(key).ok_or_else(|| format!("error: {key} is required and must be a string"));
+                let done = if tool == "replace" {
+                    let all = a.get("all").and_then(Value::as_bool).unwrap_or(false);
+                    required("new").and_then(|new| self.replace(text("path"), text("old"), new, all))
+                } else {
+                    required("content").and_then(|content| self.write(text("path"), content))
+                };
                 done.map(|(change, answer)| {
                     step.change = Some(Arc::new(change));
                     answer
@@ -1173,6 +1179,33 @@ mod tests {
         assert!(!f.undo("docs/new.md", made.change.as_ref().unwrap()));
         p.put("project/docs/new.md", "hi\n");
         assert!(f.undo("docs/new.md", made.change.as_ref().unwrap()) && !p.0.join("project/docs/new.md").exists());
+    }
+
+    #[test]
+    fn missing_text_is_not_empty_text() {
+        let p = Place::new("missing-text");
+        let f = p.open(true);
+        let before = p.get("project/README.md");
+        assert!(!run(&f, "read_file", json!({"path": "README.md"})).0.failed);
+        for (tool, args) in [
+            ("write_file", json!({"path": "README.md"})),
+            ("write_file", json!({"path": "README.md", "content": null})),
+            ("write_file", json!({"path": "README.md", "content": 0})),
+            ("replace", json!({"path": "README.md", "old": "Title"})),
+            ("replace", json!({"path": "README.md", "old": "Title", "new": null})),
+            ("replace", json!({"path": "README.md", "old": "Title", "new": false})),
+            ("write_file", json!({"path": "docs/new.md"})),
+        ] {
+            let (step, answer) = run(&f, tool, args);
+            assert!(step.failed && step.change.is_none() && answer.starts_with("error:"), "{tool}: {answer}");
+            assert_eq!(p.get("project/README.md"), before);
+        }
+        assert!(!p.0.join("copies").exists() && !p.0.join("project/docs").exists());
+        // An explicit empty string can still remove a word or clear the file.
+        assert!(!run(&f, "replace", json!({"path": "README.md", "old": "Title", "new": ""})).0.failed);
+        assert_eq!(p.get("project/README.md"), "# \nText\n");
+        assert!(!run(&f, "write_file", json!({"path": "README.md", "content": ""})).0.failed);
+        assert_eq!(p.get("project/README.md"), "");
     }
 
     #[test]
