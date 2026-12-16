@@ -511,6 +511,7 @@ pub fn waits_for_screen() -> bool {
 pub fn copy_text(text: &str) -> bool {
     use windows_sys::Win32::System::DataExchange::*;
     use windows_sys::Win32::System::Memory::*;
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
     let data: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
@@ -519,19 +520,35 @@ pub fn copy_text(text: &str) -> bool {
         EmptyClipboard();
         let bytes = data.len() * 2;
         let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        let mut ok = false;
-        if !mem.is_null() {
-            let p = GlobalLock(mem) as *mut u16;
-            if !p.is_null() {
+        let ok = !mem.is_null() && transfer_clipboard(
+            || {
+                let p = GlobalLock(mem) as *mut u16;
+                if p.is_null() {
+                    return false;
+                }
                 std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
                 GlobalUnlock(mem);
-                ok = !SetClipboardData(windows_sys::Win32::System::Ole::CF_UNICODETEXT as u32, mem)
-                    .is_null();
-            }
-        }
+                true
+            },
+            || !SetClipboardData(CF_UNICODETEXT as u32, mem).is_null(),
+            || { GlobalFree(mem); },
+        );
         CloseClipboard();
         ok
     }
+}
+
+fn transfer_clipboard(
+    fill: impl FnOnce() -> bool,
+    publish: impl FnOnce() -> bool,
+    free: impl FnOnce(),
+) -> bool {
+    // Windows takes ownership only when SetClipboardData succeeds.
+    let transferred = fill() && publish();
+    if !transferred {
+        free();
+    }
+    transferred
 }
 
 /// Runs `read` with the data of the clipboard in that format.
@@ -1011,6 +1028,25 @@ fn link(file: &std::path::Path, to: &std::path::Path, arguments: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_frees_only_untransferred_memory() {
+        for (locked, accepted) in [(false, false), (true, false), (true, true)] {
+            let mut published = false;
+            let mut freed = false;
+            let ok = transfer_clipboard(
+                || locked,
+                || {
+                    published = true;
+                    accepted
+                },
+                || freed = true,
+            );
+            assert_eq!(published, locked);
+            assert_eq!(ok, accepted);
+            assert_eq!(freed, !accepted, "locked={locked}, accepted={accepted}");
+        }
+    }
 
     #[test]
     fn only_the_server_command_matches() {
