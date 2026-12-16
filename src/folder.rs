@@ -91,6 +91,8 @@ pub enum Refusal {
     Missing,
     /// A whole disk, the folder of the user or the one of Windows.
     TooWide,
+    /// Contains the private recovery folder or is inside it.
+    Recovery,
     /// It is one of the others, or inside one, or has one inside.
     Repeated,
 }
@@ -182,11 +184,22 @@ pub fn shown(path: &Path) -> String {
 
 /// Is it one the model can be given? Its real place.
 fn checked(path: &Path) -> Result<PathBuf, Refusal> {
+    checked_for(path, crate::platform::recovery_path().as_deref())
+}
+
+fn checked_for(path: &Path, recovery: Option<&Path>) -> Result<PathBuf, Refusal> {
     let root = path.canonicalize().ok().filter(|p| p.is_dir()).ok_or(Refusal::Missing)?;
     let is = |other: Option<PathBuf>| other.and_then(|o| o.canonicalize().ok()).is_some_and(|o| o == root || o.starts_with(&root));
     let windows = std::env::var_os("WINDIR").map(PathBuf::from).and_then(|w| w.canonicalize().ok());
     if root.parent().is_none() || is(dirs::home_dir()) || windows.is_some_and(|w| root.starts_with(w)) {
         return Err(Refusal::TooWide);
+    }
+    // Reserve the location even before the first retained file exists.
+    if let Some(store) = recovery {
+        let overlaps = |p: &Path| root.starts_with(p) || p.starts_with(&root);
+        if overlaps(store) || destination(store, None).as_deref().is_some_and(overlaps) {
+            return Err(Refusal::Recovery);
+        }
     }
     Ok(root)
 }
@@ -1150,6 +1163,27 @@ mod tests {
         #[cfg(windows)]
         assert!(std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"])
             .arg(src).arg(outside).output().unwrap().status.success());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn recovery_is_private_even_through_workspace_aliases() {
+        let p = Place::new("recovery-boundary");
+        let recovery = p.0.join("data/magma/recovery");
+        std::fs::create_dir(p.0.join("data")).unwrap();
+        assert_eq!(checked_for(&p.0.join("data"), Some(&recovery)), Err(Refusal::Recovery));
+        assert!(!recovery.exists());
+        p.put("data/magma/recovery/one/payload", "private");
+        let alias = p.0.join("alias");
+        std::os::unix::fs::symlink(&recovery, &alias).unwrap();
+        for path in [&recovery, &recovery.join("one"), &p.0.join("data"), &alias] {
+            assert_eq!(checked_for(path, Some(&recovery)), Err(Refusal::Recovery), "{path:?}");
+        }
+        assert!(checked_for(&p.0.join("project"), Some(&recovery)).is_ok());
+        std::os::unix::fs::symlink(&recovery, p.0.join("project/link")).unwrap();
+        let f = p.open(true);
+        assert!(run(&f, "list_files", json!({"path":"link"})).0.failed);
+        assert!(run(&f, "read_file", json!({"path":"link/one/payload"})).0.failed);
     }
 
     #[test]

@@ -494,8 +494,16 @@ struct Conversation {
 /// The list of saved chats, over the conversation.
 struct Panel {
     chats: Vec<Entry>,
+    recovery: Option<PathBuf>,
     /// The one that is going to be deleted, waiting for a yes.
     asking: Option<String>,
+}
+
+impl Panel {
+    fn load(chats: &std::path::Path, recovery: Option<PathBuf>) -> Self {
+        let recovery = recovery.filter(|p| platform::recovery_folder(p));
+        Self { chats: history::list(chats), recovery, asking: None }
+    }
 }
 
 /// The model is writing the message that will start another chat with what matters of this one.
@@ -538,6 +546,7 @@ pub(super) enum Want {
 enum Choice {
     New,
     Import,
+    Recovery,
     Open(String),
     Ask(Option<String>),
     Delete(String),
@@ -1523,7 +1532,7 @@ impl ChatView {
     }
 
     fn saved_chats(&self) -> Panel {
-        Panel { chats: history::list(&self.dir), asking: None }
+        Panel::load(&self.dir, platform::recovery_path())
     }
 
     /// From now on nothing is saved; the chat there was waits behind.
@@ -1960,7 +1969,8 @@ impl ChatView {
             ui.allocate_rect(area, Sense::click()).clicked()
         });
         let saving = self.ctrl.config().ui.chat_history;
-        let extra = if saving { 0.0 } else { 24.0 };
+        let notice = if saving { 0.0 } else { 24.0 };
+        let extra = notice + if history.recovery.is_some() { ROW } else { 0.0 };
         let wanted = HEAD + extra + ROW * history.chats.len().max(1) as f32 + 8.0;
         let size = Vec2::new(area.width() - 2.0 * MARGIN, wanted.min(area.height() - 16.0));
         let at = Pos2::new(area.left() + MARGIN, area.bottom() - size.y);
@@ -1985,6 +1995,13 @@ impl ChatView {
                 let at = Pos2::new(rect.left() + 18.0, rect.top() + HEAD + 8.0);
                 ui.painter().text(at, Align2::LEFT_CENTER, t(lang, "chat_history_off"), FontId::proportional(12.0), accent());
             }
+            if history.recovery.is_some() {
+                let at = Pos2::new(rect.right() - 14.0, rect.top() + HEAD + notice);
+                let open = spaces::panel_button(ui, at, rect.width() - 28.0, "chat-recovery", t(lang, "recovery_open"), false, true);
+                if open.on_hover_text(t(lang, "recovery_hint")).clicked() {
+                    choice = Some(Choice::Recovery);
+                }
+            }
             if history.chats.is_empty() {
                 ui.painter().text(middle, Align2::CENTER_CENTER, t(lang, "chat_no_history"), FontId::proportional(13.0), fg3());
             }
@@ -2005,6 +2022,15 @@ impl ChatView {
         match choice {
             Some(Choice::New) => self.new_chat(),
             Some(Choice::Import) => self.choose_imports(ctx),
+            Some(Choice::Recovery) => {
+                let opened = history.recovery.as_deref().is_some_and(|p| {
+                    platform::recovery_folder(p) && p.to_str().is_some_and(|s| platform::open(&format!("{s}/")))
+                });
+                self.panel = None;
+                if !opened {
+                    self.refused = Some(self.t("recovery_unavailable").into());
+                }
+            }
             Some(Choice::Open(id)) => self.open_saved(ctx, &id),
             Some(Choice::Delete(id)) => self.delete_saved(&id),
             Some(Choice::Ask(id)) => {
@@ -2552,7 +2578,7 @@ impl ChatView {
             let titles = [question, "Resume el presupuesto en tres puntos", "Correo para pedir cita en el taller", "Diferencia entre NVFP4 e int8", "Plan de entrenamiento de 5 km en ocho semanas, con tres días a la semana"];
             let at = [today.as_str(), "2026-12-12 10:00:00", "2026-12-11 10:00:00", "2026-12-09 10:00:00", "2025-11-30 10:00:00"];
             let chats = titles.iter().zip(at).enumerate().map(|(i, (t, at))| Entry { id: i.to_string(), title: t.to_string(), updated: at.into(), used: [3_310, 18_700, 940, 140_300, 7_900][i], ..Default::default() });
-            self.panel = Some(Panel { chats: chats.collect(), asking: Some("2".into()) });
+            self.panel = Some(Panel { chats: chats.collect(), recovery: None, asking: Some("2".into()) });
         }
         let thoughts = if es {
             "Pregunta de física básica. Dos partes: el azul y el rojo.\n\n- Azul: dispersión de **Rayleigh**, proporcional a 1/λ⁴.\n- Rojo: más atmósfera por atravesar.\n\nCorto y sin fórmulas."
@@ -3571,6 +3597,46 @@ mod tests {
         assert_eq!((texts(&w), w.view.behind.is_none()), (vec!["normal", "a"], true));
         let all = std::fs::read_dir(&w.view.dir).unwrap().flatten().map(|f| std::fs::read_to_string(f.path()).unwrap()).collect::<String>();
         assert!(!all.contains("secret"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn recovery_survives_deleting_the_last_chat() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let mut w = Window::new(Phase::Running);
+        talk(&mut w, "question", "answer");
+        let id = w.view.id.clone().unwrap();
+        let base = w.view.dir.parent().unwrap().to_path_buf();
+        let store = base.join("data/magma/recovery");
+        let load = |view: &ChatView| Panel::load(&view.dir, Some(store.clone()));
+        assert!(load(&w.view).recovery.is_none() && !store.exists());
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(load(&w.view).recovery.is_none());
+        let entry = store.join("one");
+        symlink(&w.view.dir, store.join("link")).unwrap();
+        assert!(load(&w.view).recovery.is_none());
+        std::fs::create_dir(&entry).unwrap();
+        std::fs::write(entry.join("payload"), "retained").unwrap();
+        let alias = base.join("alias");
+        symlink(&store, &alias).unwrap();
+        assert!(Panel::load(&w.view.dir, Some(alias)).recovery.is_none());
+        w.view.delete_saved(&id);
+        w.view.enter_incognito();
+        w.view.leave_incognito();
+        let panel = load(&w.view);
+        assert!(panel.chats.is_empty());
+        assert_eq!(panel.recovery.as_ref(), Some(&store));
+        w.view.panel = Some(panel);
+        w.frame(vec![], Modifiers::NONE);
+        w.frame(vec![], Modifiers::NONE);
+        let rect = w.ctx.memory(|m| m.area_rect(egui::Id::new("chat-history"))).unwrap();
+        // Lose private permissions while the panel is open. Do not launch the file manager.
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(load(&w.view).recovery.is_none());
+        click(&mut w, Pos2::new(rect.center().x, rect.top() + 76.0));
+        assert_eq!(w.view.refused.as_deref(), Some(t(Lang::En, "recovery_unavailable")));
+        assert_eq!(std::fs::read(entry.join("payload")).unwrap(), b"retained");
     }
 
     #[test]

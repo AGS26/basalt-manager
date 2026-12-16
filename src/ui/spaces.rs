@@ -258,6 +258,7 @@ impl ChatView {
         let key = match why {
             folder::Refusal::Missing => "folder_missing",
             folder::Refusal::TooWide => "folder_too_wide",
+            folder::Refusal::Recovery => "folder_recovery_private",
             folder::Refusal::Repeated => "folder_repeated",
         };
         self.t(key).replace("{file}", &name)

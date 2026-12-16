@@ -394,6 +394,10 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "folder_failed" => s!("no se pudo", "failed"),
         "folder_missing" => s!("No se encuentra la carpeta {file}.", "Folder {file} was not found."),
         "folder_too_wide" => s!("{file} es demasiado grande para el modelo. Elige la carpeta de un proyecto.", "{file} is too big for the model. Choose a project folder."),
+        "folder_recovery_private" => s!(
+            "Elige otra carpeta. El modelo no puede acceder a la carpeta de recuperación de Magma ni a las carpetas que la contienen.",
+            "Choose a different folder. The model cannot access Magma’s recovery folder or folders that contain it."
+        ),
         "folder_repeated" => s!("{file} ya está en el entorno, o dentro de otra de sus carpetas.", "{file} is already in the workspace, or inside another of its folders."),
         "space" => s!("Entorno", "Workspace"),
         "spaces" => s!("Entornos", "Workspaces"),
@@ -445,6 +449,12 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "chat_history" => s!("Historial", "History"),
         "chat_history_off" => s!("El historial está desactivado en los ajustes", "History is turned off in the settings"),
         "chat_no_history" => s!("Todavía no hay chats guardados", "No saved chats yet"),
+        "recovery_open" => s!("Abrir carpeta de recuperación", "Open recovery folder"),
+        "recovery_hint" => s!(
+            "Puedes recuperar los archivos guardados aquí aunque hayas borrado el chat.",
+            "You can recover files saved here even after deleting the chat."
+        ),
+        "recovery_unavailable" => s!("No se ha podido abrir la carpeta de recuperación.", "Could not open the recovery folder."),
         "chat_delete" => s!("¿Borrar?", "Delete?"),
         "yes" => s!("Sí", "Yes"),
         "no" => s!("No", "No"),

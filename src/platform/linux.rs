@@ -81,6 +81,23 @@ pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {
 // unlinkat cannot require the inode we checked. Keep new files until undo can recover a swapped entry.
 pub const CAN_UNDO_CREATION: bool = false;
 
+/// Independent of the selected project, portable settings and chat lifetime.
+pub fn recovery_path() -> Option<PathBuf> {
+    dirs::data_dir().filter(|p| p.is_absolute()).map(|p| p.join("magma/recovery"))
+}
+
+/// Inspect the store without creating it or opening any of its contents.
+pub fn recovery_folder(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dir) = open_parent(path) else { return false };
+    let Ok(info) = dir.metadata() else { return false };
+    if info.uid() != unsafe { libc::geteuid() } || info.mode() & 0o777 != 0o700 {
+        return false;
+    }
+    let Ok(mut entries) = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())) else { return false };
+    entries.any(|e| e.is_ok_and(|entry| entry.file_type().is_ok_and(|t| t.is_dir())))
+}
+
 pub fn remove_resolved(_: &Path, _: impl FnOnce(&std::fs::File) -> bool) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
