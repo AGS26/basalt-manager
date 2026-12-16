@@ -372,6 +372,12 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "folder_count_new" => s!("{n} nuevos", "{n} new"),
         "folder_count_new_1" => s!("1 nuevo", "1 new"),
         "folder_undo_all" => s!("Deshacer todo", "Undo all"),
+        "folder_undo_edits" => s!("Deshacer ediciones", "Undo edits"),
+        "folder_keep_new" => s!("Se conserva", "Kept"),
+        "folder_keep_new_hint" => s!(
+            "En Linux, Magma deshace las ediciones y conserva los archivos nuevos para evitar borrar otro archivo con el mismo nombre.",
+            "On Linux, Magma undoes edits and keeps new files to avoid deleting a different file with the same name."
+        ),
         "folder_undo" => s!("Deshacer", "Undo"),
         "folder_undone" => s!("Deshecho", "Undone"),
         "folder_not_undone" => s!("{file} ha cambiado después, así que no se ha tocado.", "{file} has changed since then, so it was left alone."),

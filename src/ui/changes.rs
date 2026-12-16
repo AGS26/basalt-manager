@@ -10,6 +10,11 @@ pub(super) const LEAST: f32 = 240.0;
 pub(super) const ROW: f32 = 19.0;
 const AROUND: usize = 6;
 
+pub(super) fn kept(ui: &mut Ui, lang: Lang) {
+    ui.add(egui::Label::new(RichText::new(t(lang, "folder_keep_new")).size(12.5).color(fg3())).selectable(false))
+        .on_hover_text(t(lang, "folder_keep_new_hint"));
+}
+
 pub(super) fn added() -> Color32 {
     incognito_color()
 }
@@ -236,6 +241,7 @@ impl Shown {
                     clicked = Some(Clicked::Undo);
                 }
             }
+            Some(false) if !self.change.supports_undo() => kept(&mut right, lang),
             Some(false) => {}
             None => {
                 right.add(egui::Label::new(RichText::new(t(lang, "folder_undone")).size(12.5).color(fg3())).selectable(false));

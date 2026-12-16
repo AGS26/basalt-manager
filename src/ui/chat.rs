@@ -987,7 +987,7 @@ impl ChatView {
     fn undo(&mut self, message: usize, step: usize) -> bool {
         let Some(folder) = self.folder.clone().filter(|_| !self.busy()) else { return false };
         let Some(s) = self.messages.get_mut(message).and_then(|m| m.steps.get_mut(step)) else { return false };
-        if s.change.is_none() || s.undone || !folder.belongs(s) {
+        if s.change.as_ref().is_none_or(|c| !c.supports_undo()) || s.undone || !folder.belongs(s) {
             return false;
         }
         let path = s.path.clone();
@@ -1011,7 +1011,9 @@ impl ChatView {
         let Some(folder) = self.folder.as_ref().filter(|_| !self.busy()) else { return last };
         for (m, message) in self.messages.iter().enumerate().rev() {
             for (i, s) in message.steps.iter().enumerate().rev() {
-                if s.change.is_some() && !s.undone && folder.belongs(s) && seen.insert(s.path.clone()) {
+                let Some(change) = &s.change else { continue };
+                // A retained creation still blocks earlier edits to the same name.
+                if !s.undone && folder.belongs(s) && seen.insert(s.path.clone()) && change.supports_undo() {
                     last.push((m, i));
                 }
             }
@@ -1646,9 +1648,9 @@ impl ChatView {
         if let Some(folder) = self.folder.clone() {
             let side = Rect::from_min_size(all.min, Vec2::new(tree::WIDTH.min(all.width() / 2.0), all.height()));
             let marks = folder::marks(self.messages.iter().flat_map(|m| &m.steps).filter(|s| s.change.is_none() || folder.belongs(s)));
-            let busy = self.busy();
+            let undoable = !self.can_undo().is_empty();
             let open = self.editor.as_ref().map(|e| e.path.clone());
-            match self.tree.show(ui, side, &folder, &marks, open.as_deref(), busy, self.server.lang) {
+            match self.tree.show(ui, side, &folder, &marks, open.as_deref(), undoable, self.server.lang) {
                 Some(tree::Clicked::Close) => self.leave_space(),
                 Some(tree::Clicked::Write(on)) => self.let_write(on),
                 Some(tree::Clicked::File(path)) => self.open_file(&path, None, all.width() - side.width()),
@@ -2983,7 +2985,8 @@ mod tests {
         let made = folder.run("write_file", r#"{"path":"new.txt","content":"same"}"#, &|| false).0;
         let steps = vec![replace(folder), made];
         w.view.messages = vec![Message::new(true, "q".into()), Message { steps, ..Default::default() }];
-        assert_eq!(w.view.can_undo(), [(1, 1), (1, 0)]);
+        let available = if crate::platform::CAN_UNDO_CREATION { vec![(1, 1), (1, 0)] } else { vec![(1, 0)] };
+        assert_eq!(w.view.can_undo(), available);
 
         // Same folder name, relative paths and contents. Only the change made here belongs to B.
         w.view.attach(&b);
@@ -3008,10 +3011,11 @@ mod tests {
         assert_eq!(w.view.all_changes().len(), 4);
         assert!(w.view.can_undo().is_empty() && !w.view.undo(1, 3));
         w.view.attach(&a);
-        assert_eq!(w.view.can_undo(), [(1, 1), (1, 0)]);
+        assert_eq!(w.view.can_undo(), available);
         w.view.undo_all();
         assert_eq!(std::fs::read_to_string(a.join("file.txt")).unwrap(), "before");
-        assert!(!a.join("new.txt").exists() && b.join("new.txt").exists());
+        assert_eq!(a.join("new.txt").exists(), !crate::platform::CAN_UNDO_CREATION);
+        assert!(b.join("new.txt").exists());
     }
 
     #[test]
@@ -3047,7 +3051,8 @@ mod tests {
         w.key(Key::Escape, Modifiers::NONE);
         assert_eq!(w.view.messages.len(), 2);
         let id = w.view.id.clone().unwrap();
-        assert_eq!(w.view.can_undo(), [(1, 2), (1, 1)], "the last change of each file");
+        let available = if crate::platform::CAN_UNDO_CREATION { vec![(1, 2), (1, 1)] } else { vec![(1, 1)] };
+        assert_eq!(w.view.can_undo(), available, "the last supported changes");
         // the changes beside the chat: the same numbers close them, and they go away with the conversation
         w.view.see(1, 1, 200.0);
         w.frame(vec![], Modifiers::NONE);
@@ -3076,11 +3081,21 @@ mod tests {
         w.frame(vec![], Modifiers::NONE);
         w.view.undo_all();
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "zero\n");
-        assert!(!dir.join("new.txt").exists() && w.view.can_undo().is_empty());
+        assert!(w.view.can_undo().is_empty());
+        #[cfg(windows)]
+        assert!(!dir.join("new.txt").exists());
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!w.view.undo(1, 2));
+            assert!(!w.view.messages[1].steps[2].undone);
+            assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "x");
+        }
         // the model hears about it with the next question
         w.view.input = "go on".into();
         w.view.send(&ctx);
-        assert!(w.view.said()[2].text.contains("a.txt, new.txt") && w.view.messages[2].text == "go on");
+        let note = &w.view.said()[2].text;
+        assert!(note.contains("a.txt") && w.view.messages[2].text == "go on");
+        assert_eq!(note.contains("new.txt"), crate::platform::CAN_UNDO_CREATION);
         // an incognito chat starts without it
         w.view.finish();
         w.view.enter_incognito();

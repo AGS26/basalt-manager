@@ -157,6 +157,8 @@ pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {
     Ok(info.nNumberOfLinks == 1)
 }
 
+pub const CAN_UNDO_CREATION: bool = true;
+
 /// Check and mark the same file for deletion, excluding writers and renames.
 pub fn remove_resolved(path: &std::path::Path, matches: impl FnOnce(&std::fs::File) -> bool) -> std::io::Result<()> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};

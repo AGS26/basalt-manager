@@ -61,6 +61,12 @@ pub struct Change {
     pub after: String,
 }
 
+impl Change {
+    pub fn supports_undo(&self) -> bool {
+        self.before.is_some() || crate::platform::CAN_UNDO_CREATION
+    }
+}
+
 /// Something the model did.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
@@ -364,7 +370,7 @@ impl Folder {
 
     /// Leaves the file as it was before this step, only in the folder where it changed.
     pub fn undo(&self, step: &Step) -> bool {
-        let Some(change) = step.change.as_deref().filter(|_| !step.undone) else { return false };
+        let Some(change) = step.change.as_deref().filter(|c| !step.undone && c.supports_undo()) else { return false };
         let Some((root, inside)) = self.original(step) else { return false };
         root.undo(inside, change)
     }
@@ -1362,8 +1368,8 @@ mod tests {
         assert!(!p.open(true).undo(&step));
         let old = Step { origin: String::new(), ..step.clone() };
         assert!(!f.undo(&old));
-        assert!(open(["project", "other/project"]).undo(&step));
-        assert!(!p.0.join("project/new.txt").exists());
+        assert_eq!(open(["project", "other/project"]).undo(&step), crate::platform::CAN_UNDO_CREATION);
+        assert_eq!(p.0.join("project/new.txt").exists(), !crate::platform::CAN_UNDO_CREATION);
         assert_eq!(p.get("other/project/new.txt"), "same");
         assert_eq!(p.get("project/project/new.txt"), "same");
     }
@@ -1394,6 +1400,19 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn undo_keeps_new_files_until_removal_is_recoverable() {
+        let p = Place::new("keep-created");
+        let f = p.open(true);
+        let (made, _) = run(&f, "write_file", json!({"path":"new.txt", "content":"first"}));
+        let (edited, _) = run(&f, "replace", json!({"path":"new.txt", "old":"first", "new":"second"}));
+        assert!(f.undo(&edited));
+        assert!(!f.undo(&made));
+        assert_eq!(p.get("project/new.txt"), "first");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn undo_does_not_remove_a_replacement_entry() {
         let p = Place::new("undo-replaced");
         let path = p.0.join("project/README.md").canonicalize().unwrap();
@@ -1402,21 +1421,14 @@ mod tests {
         let result = crate::platform::remove_resolved(&path, |file| {
             assert_eq!(Root::read_open(file).unwrap(), b"# Title\nText\n");
             checked = true;
-            // Windows excludes renames. Linux must notice the different inode.
+            // Windows excludes renames while undo checks the file.
             if std::fs::rename(&path, &moved).is_ok() {
                 std::fs::write(&path, "replacement").unwrap();
             }
             true
         });
         assert!(checked);
-        #[cfg(windows)]
         assert!(result.is_ok() && !path.exists() && !moved.exists());
-        #[cfg(unix)]
-        {
-            assert!(result.is_err());
-            assert_eq!(p.get("project/README.md"), "replacement");
-            assert_eq!(p.get("saved.md"), "# Title\nText\n");
-        }
     }
 
     #[test]
@@ -1438,8 +1450,8 @@ mod tests {
         assert_eq!(p.get("project/src/new.txt"), "new");
         std::fs::rename(&parent, project.join("other")).unwrap();
         std::fs::rename(project.join("saved"), &parent).unwrap();
-        assert!(f.undo(&made));
-        assert!(!project.join("src/new.txt").exists());
+        assert_eq!(f.undo(&made), crate::platform::CAN_UNDO_CREATION);
+        assert_eq!(project.join("src/new.txt").exists(), !crate::platform::CAN_UNDO_CREATION);
     }
 
     #[test]
@@ -1474,13 +1486,14 @@ mod tests {
         assert!(!f.undo(&step));
         assert!(f.undo(&second) && f.undo(&step));
         assert_eq!(p.get("project/src/a.rs"), "fn a() {\n    one();\n}\n");
-        // a file it made goes away, unless somebody has written in it
+        // Only remove a file it made if the platform supports it and its contents still match.
         let (made, answer) = run(&f, "write_file", json!({"path": "docs/new.md", "content": "hi\n"}));
         assert_eq!(answer, "created");
         p.put("project/docs/new.md", "mine");
         assert!(!f.undo(&made));
         p.put("project/docs/new.md", "hi\n");
-        assert!(f.undo(&made) && !p.0.join("project/docs/new.md").exists());
+        assert_eq!(f.undo(&made), crate::platform::CAN_UNDO_CREATION);
+        assert_eq!(p.0.join("project/docs/new.md").exists(), !crate::platform::CAN_UNDO_CREATION);
     }
 
     #[test]

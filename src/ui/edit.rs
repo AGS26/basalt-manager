@@ -420,7 +420,7 @@ impl ChatView {
         let steps = || self.messages.iter().flat_map(|m| &m.steps).filter(|s| {
             here && !s.failed && s.path == editor.path && (s.change.is_none() || editor.folder.belongs(s))
         });
-        let (known, undoable) = (steps().next().is_some(), steps().any(|s| s.change.is_some() && !s.undone));
+        let (known, undoable) = (steps().next().is_some(), steps().any(|s| !s.undone && s.change.as_ref().is_some_and(|c| c.supports_undo())));
         let (saved, closed) = editor.show(ui, rect, undoable, self.server.lang);
         if saved {
             if known {
