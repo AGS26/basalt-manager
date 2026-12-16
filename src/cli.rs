@@ -292,7 +292,7 @@ pub fn run(args: &[String]) -> i32 {
                 }
             });
             match result {
-                Ok(dir) => {
+                Ok((dir, _)) => {
                     let version = match &target {
                         versions::Target::Release(r) => r.version,
                         versions::Target::Folder(v, _) => *v,

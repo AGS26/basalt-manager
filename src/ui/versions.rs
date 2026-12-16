@@ -726,7 +726,8 @@ impl BasaltApp {
     pub(super) fn use_installed(&mut self, snap: &Snapshot) {
         let Some(dir) = self.versions.take_done() else { return };
         let state = self.versions.state();
-        let whole = state.installed.iter().find(|i| i.dir == dir).is_some_and(|i| self.lost_with(i, snap).is_empty());
+        let whole = state.installed.iter().find(|i| i.dir == dir)
+            .is_some_and(|i| i.flags.is_some() && self.lost_with(i, snap).is_empty());
         if whole && !snap.phase.active() {
             self.change_install(&dir, snap);
         }

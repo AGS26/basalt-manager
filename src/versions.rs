@@ -332,7 +332,7 @@ fn folders(home: &Path, current: &Path) -> Vec<(Option<Version>, PathBuf)> {
     let named = |d: &Path| d.file_name().and_then(|n| parse_version(&n.to_string_lossy()));
     let mut found: Vec<PathBuf> =
         std::fs::read_dir(home).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| is_version_folder(d)).collect();
-    if has_exe(current) && !found.iter().any(|d| d == current) {
+    if !current.as_os_str().is_empty() && has_exe(current) && !found.iter().any(|d| d == current) {
         found.push(current.to_path_buf());
     }
     let mut out: Vec<_> = found.into_iter().map(|d| (named(&d), d)).collect();
@@ -352,7 +352,8 @@ pub struct Installed {
     pub size: u64,
 }
 
-/// What is installed, newest first. `before`: what this returned last time, to ask only the new ones for their flags.
+/// What is installed, newest first. Only the configured executable may answer probes.
+/// Other folders get their version from the name and their flags from earlier checks, if any.
 /// Without `whole`, only which ones there are: the flags and the size take a moment.
 pub fn installed(cfg: &Config, before: &[Installed], whole: bool) -> Vec<Installed> {
     let current = PathBuf::from(cfg.basalt_dir.trim());
@@ -360,20 +361,21 @@ pub fn installed(cfg: &Config, before: &[Installed], whole: bool) -> Vec<Install
     let mut out: Vec<Installed> = folders(&cfg.basalt_home(), &current)
         .into_iter()
         .filter_map(|(version, dir)| {
-            let runtime = env.runtime(cfg, &dir);
-            let mut ready = runtime.is_some() || dir == current;
-            let old = before.iter().find(|i| i.dir == dir && i.ready == ready && (!whole || i.size > 0 && (i.flags.is_some() || !ready)));
+            let selected = dir == current;
+            if !selected && version.is_none() {
+                return None;
+            }
+            let runtime_known = env.runtime(cfg, &dir).is_some();
+            let mut ready = runtime_known || selected;
+            let old = before.iter().find(|i| {
+                i.dir == dir && i.ready == ready && (!whole || i.size > 0 && (!selected || i.flags.is_some()))
+            });
             if let Some(i) = old {
                 return Some(i.clone());
             }
-            let runtime_known = runtime.is_some();
-            let mut c = cfg.clone();
-            if dir != current {
-                c.use_install(&dir, &runtime.unwrap_or_default());
-            }
-            let exe = dir.join("bin").join(EXE);
-            let version = version.or_else(|| parse_version(&probe::version(&c, &exe)?))?;
-            let flags = if whole && ready { probe::help_flags(&c, &exe) } else { None };
+            let exe = if selected { cfg.executable() } else { None };
+            let version = version.or_else(|| parse_version(&probe::version(cfg, exe.as_deref()?)?))?;
+            let flags = if whole { exe.as_deref().and_then(|p| probe::help_flags(cfg, p)) } else { None };
             // the one in use may run with a Python of the user's: it is ready if it answers
             ready = ready && (runtime_known || !whole || flags.is_some());
             let size = if whole { folder_size(&dir, &env.cuda()) } else { 0 };
@@ -867,7 +869,7 @@ impl Work<'_> {
         self.run(cmd, Duration::from_secs(600))
     }
 
-    fn install(&self, target: &Target) -> Result<PathBuf, Stop> {
+    fn install(&self, target: &Target) -> Result<(PathBuf, HashSet<String>), Stop> {
         let needs = needs(self.cfg, target);
         let tmp = self.env.tmp();
         clear(&tmp)?;
@@ -878,11 +880,10 @@ impl Work<'_> {
         if let Some(free) = disk_free(&tmp).filter(|f| *f < room) {
             return Err(Stop::Failed(Failure::NoSpace(room - free)));
         }
-        let dir = match target {
+        let checked = match target {
             Target::Folder(_, dir) => {
                 self.prepare(dir)?;
-                self.check(dir, target.version())?;
-                dir.clone()
+                (dir.clone(), self.check(dir, target.version())?)
             }
             Target::Release(r) => {
                 let place = self.cfg.basalt_home().join(&r.folder);
@@ -894,15 +895,15 @@ impl Work<'_> {
                 self.unpack(&zip, &tmp)?;
                 let new = tmp.join(&r.folder);
                 self.prepare(&new)?;
-                self.check(&new, r.version)?;
+                let flags = self.check(&new, r.version)?;
                 // its place at the end: what is there always works
                 rename(&new, &place)?;
-                place
+                (place, flags)
             }
         };
         let _ = clear(&tmp);
         let _ = clear(&self.env.downloads());
-        Ok(dir)
+        Ok(checked)
     }
 
     /// Makes sure that the Python and the CUDA a version needs are there.
@@ -1001,7 +1002,7 @@ impl Work<'_> {
     }
 
     /// Does it run here? `serve --help` is answered by its server, so it tries Python and its packages too.
-    fn check(&self, dir: &Path, version: Version) -> Result<(), Stop> {
+    fn check(&self, dir: &Path, version: Version) -> Result<HashSet<String>, Stop> {
         (self.report)(Stage::Check, 0);
         let fail = |what: &str| Stop::Failed(Failure::DoesNotStart(what.into()));
         let runtime = self.env.runtime(self.cfg, dir).ok_or_else(|| fail("Python / CUDA"))?;
@@ -1012,7 +1013,7 @@ impl Work<'_> {
             return Err(fail("--version"));
         }
         // (it ends as soon as it answers: the limit only counts when it is slow)
-        probe::help_flags_within(&cfg, &exe, Duration::from_secs(180)).map(|_| ()).ok_or_else(|| fail("serve --help"))
+        probe::help_flags_within(&cfg, &exe, Duration::from_secs(180)).ok_or_else(|| fail("serve --help"))
     }
 }
 
@@ -1172,7 +1173,11 @@ impl Versions {
                 s.active = None;
                 s.installed = now;
                 match result {
-                    Ok(dir) => {
+                    Ok((dir, flags)) => {
+                        // Keep the compatibility check for automatic switching without running the new binary again.
+                        if let Some(i) = s.installed.iter_mut().find(|i| i.dir == dir) {
+                            i.flags = Some(flags);
+                        }
                         if let Ok(mut d) = done.lock() {
                             *d = Some(dir);
                         }
@@ -1208,7 +1213,7 @@ impl Versions {
 
 /// Installs a version beside the others and returns its folder. Err(None): cancelled. Whatever happens, what was
 /// installed before stays as it was.
-pub fn install(cfg: &Config, target: &Target, cancel: &AtomicBool, progress: &dyn Fn(Active)) -> Result<PathBuf, Option<Failure>> {
+pub fn install(cfg: &Config, target: &Target, cancel: &AtomicBool, progress: &dyn Fn(Active)) -> Result<(PathBuf, HashSet<String>), Option<Failure>> {
     let meter = Mutex::new(Meter::default());
     let report = |stage: Stage, size: u64| {
         let speed = match &stage {
@@ -1339,6 +1344,47 @@ pub mod tests {
         CUDA_FILES.iter().for_each(|f| touch(&dir.join(f), f));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn scans_only_probe_the_configured_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = home("scan");
+        let fake = |exe: &Path| {
+            touch(exe, "#!/bin/sh\necho \"$*\" >> calls\necho '0.7.3 --one --two --three --four --five'\n");
+            std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let unnamed = h.join("basalt-vother");
+        let sibling = version(&h, "0.8.0", "numpy==1");
+        let current = h.join("custom");
+        for dir in [&unnamed, &sibling, &current] {
+            fake(&dir.join("bin").join(EXE));
+        }
+        touch(&venv_python(&sibling.join(".venv")), "");
+        libraries(&cuda_in(&site_packages(&sibling.join(".venv"))));
+        let custom = current.join("chosen");
+        fake(&custom);
+        touch(&current.join("bin").join(EXE), "#!/bin/sh\ntouch wrong\n");
+        let cfg = Config {
+            basalt_dir: current.to_string_lossy().into(),
+            executable: custom.to_string_lossy().into(),
+            ..Config::default()
+        };
+        let quick = installed(&cfg, &[], false);
+        let full = installed(&cfg, &quick, true);
+        for dir in [&unnamed, &sibling] {
+            assert!(!dir.join("calls").exists(), "unexpected probe in {}", dir.display());
+        }
+        assert!(!current.join("wrong").exists());
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0].dir, sibling);
+        assert!(full[0].ready && full[0].flags.is_none());
+        assert_eq!(full[1].version, (0, 7, 3));
+        assert!(full[1].ready && full[1].flags.as_ref().unwrap().contains("--five"));
+        let calls = std::fs::read_to_string(current.join("calls")).unwrap();
+        assert!(calls.contains("--version") && calls.contains("serve --help"));
+        let _ = std::fs::remove_dir_all(h);
+    }
+
     #[test]
     fn only_releases_that_can_be_installed() {
         let mut no_hash = published("v0.9.0");
@@ -1420,8 +1466,14 @@ pub mod tests {
         assert!(args.windows(2).any(|w| w[0] == "--python" && w[1] == cfg.python));
 
         // the old one can go now: the libraries stay
+        touch(&h.join("basalt-vother/bin").join(EXE), "");
         let seen = installed(&cfg, &[], false);
         assert_eq!(seen.iter().map(|i| (i.version, i.ready)).collect::<Vec<_>>(), [((0, 8, 0), true), ((0, 7, 3), true)]);
+        let mut full = installed(&cfg, &seen, true);
+        assert_eq!(full.len(), 2);
+        assert!(full[1].ready && full[1].flags.is_none());
+        full[1].flags = Some(HashSet::from(["--known".into()]));
+        assert_eq!(installed(&cfg, &full, true)[1], full[1]);
         let back = env.runtime(&cfg, &old).unwrap();
         let mut again = cfg.clone();
         again.use_install(&old, &back);
@@ -1507,7 +1559,9 @@ pub mod tests {
             libraries(&Env::of(&cfg).cuda());
             touch(&Env::of(&cfg).downloads().join("partial"), "");
             let target = Target::Folder((0, 7, 3), dir.clone());
-            assert_eq!(install(&cfg, &target, &AtomicBool::new(false), &|_| {}), Ok(dir));
+            let (installed, flags) = install(&cfg, &target, &AtomicBool::new(false), &|_| {}).unwrap();
+            assert_eq!(installed, dir);
+            assert!(flags.contains("--five"));
             assert!(!Env::of(&cfg).downloads().exists());
             check();
         }
