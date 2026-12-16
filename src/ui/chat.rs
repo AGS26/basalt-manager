@@ -987,9 +987,11 @@ impl ChatView {
     fn undo(&mut self, message: usize, step: usize) -> bool {
         let Some(folder) = self.folder.clone().filter(|_| !self.busy()) else { return false };
         let Some(s) = self.messages.get_mut(message).and_then(|m| m.steps.get_mut(step)) else { return false };
-        let Some(change) = s.change.clone().filter(|_| !s.undone) else { return false };
+        if s.change.is_none() || s.undone || !folder.belongs(s) {
+            return false;
+        }
         let path = s.path.clone();
-        let done = folder.undo(&path, &change);
+        let done = folder.undo(s);
         if done {
             s.undone = true;
             self.undone.insert(path);
@@ -1006,12 +1008,10 @@ impl ChatView {
     fn can_undo(&self) -> Vec<(usize, usize)> {
         let mut seen = BTreeSet::new();
         let mut last = vec![];
-        if self.folder.is_none() || self.busy() {
-            return last;
-        }
+        let Some(folder) = self.folder.as_ref().filter(|_| !self.busy()) else { return last };
         for (m, message) in self.messages.iter().enumerate().rev() {
             for (i, s) in message.steps.iter().enumerate().rev() {
-                if s.change.is_some() && !s.undone && seen.insert(s.path.clone()) {
+                if s.change.is_some() && !s.undone && folder.belongs(s) && seen.insert(s.path.clone()) {
                     last.push((m, i));
                 }
             }
@@ -1128,7 +1128,8 @@ impl ChatView {
         let (m, s) = all[at];
         let step = &self.messages[m].steps[s];
         let undo = (!step.undone).then(|| self.can_undo().contains(&(m, s)));
-        match shown.show(ui, rect, &step.path, (at + 1, all.len()), undo, self.folder.is_some(), self.server.lang) {
+        let edit = self.folder.as_ref().is_some_and(|f| step.origin.is_empty() || f.belongs(step));
+        match shown.show(ui, rect, &step.path, (at + 1, all.len()), undo, edit, self.server.lang) {
             Some(changes::Clicked::Close) => {
                 ui.ctx().request_repaint();
                 return width;
@@ -1644,7 +1645,7 @@ impl ChatView {
         ui.painter().rect_filled(all, 0.0, background());
         if let Some(folder) = self.folder.clone() {
             let side = Rect::from_min_size(all.min, Vec2::new(tree::WIDTH.min(all.width() / 2.0), all.height()));
-            let marks = folder::marks(self.messages.iter().flat_map(|m| &m.steps));
+            let marks = folder::marks(self.messages.iter().flat_map(|m| &m.steps).filter(|s| s.change.is_none() || folder.belongs(s)));
             let busy = self.busy();
             let open = self.editor.as_ref().map(|e| e.path.clone());
             match self.tree.show(ui, side, &folder, &marks, open.as_deref(), busy, self.server.lang) {
@@ -2419,6 +2420,7 @@ impl ChatView {
             tool: tool.into(),
             path: path.into(),
             detail: detail.into(),
+            origin: self.folder.as_ref().map(Folder::demo_origin).unwrap_or_default(),
             change: change.map(|(b, a)| Arc::new(folder::Change { before: b.map(String::from), after: a.into() })),
             ..Default::default()
         };
@@ -2967,6 +2969,52 @@ mod tests {
     }
 
     #[test]
+    fn undo_stays_in_the_original_folder() {
+        let mut w = Window::new(Phase::Running);
+        let a = w.view.dir.with_file_name("a").join("project");
+        let b = w.view.dir.with_file_name("b").join("project");
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("file.txt"), "before").unwrap();
+        }
+        let replace = |f: &Folder| f.run("replace", r#"{"path":"file.txt","old":"before","new":"after"}"#, &|| false).0;
+        w.view.attach(&a);
+        let folder = w.view.folder.as_ref().unwrap();
+        let made = folder.run("write_file", r#"{"path":"new.txt","content":"same"}"#, &|| false).0;
+        let steps = vec![replace(folder), made];
+        w.view.messages = vec![Message::new(true, "q".into()), Message { steps, ..Default::default() }];
+        assert_eq!(w.view.can_undo(), [(1, 1), (1, 0)]);
+
+        // Same folder name, relative paths and contents. Only the change made here belongs to B.
+        w.view.attach(&b);
+        std::fs::write(b.join("new.txt"), "same").unwrap();
+        let changed = replace(w.view.folder.as_ref().unwrap());
+        w.view.messages[1].steps.push(changed);
+        assert_eq!(w.view.can_undo(), [(1, 2)]);
+        assert!(!w.view.undo(1, 0) && !w.view.undo(1, 1));
+        w.view.undo_all();
+        assert_eq!(std::fs::read_to_string(b.join("file.txt")).unwrap(), "before");
+        assert_eq!(std::fs::read_to_string(b.join("new.txt")).unwrap(), "same");
+        assert_eq!(std::fs::read_to_string(a.join("file.txt")).unwrap(), "after");
+        assert!(a.join("new.txt").exists() && w.view.can_undo().is_empty());
+
+        // An older change without its origin is still visible after reopening, but cannot be undone.
+        let old: Step = serde_json::from_str(r#"{"tool":"write_file","path":"new.txt","change":{"before":null,"after":"same"}}"#).unwrap();
+        w.view.messages[1].steps.push(old);
+        w.view.store();
+        let id = w.view.id.clone().unwrap();
+        w.view.new_chat();
+        w.view.open_saved(&w.ctx, &id);
+        assert_eq!(w.view.all_changes().len(), 4);
+        assert!(w.view.can_undo().is_empty() && !w.view.undo(1, 3));
+        w.view.attach(&a);
+        assert_eq!(w.view.can_undo(), [(1, 1), (1, 0)]);
+        w.view.undo_all();
+        assert_eq!(std::fs::read_to_string(a.join("file.txt")).unwrap(), "before");
+        assert!(!a.join("new.txt").exists() && b.join("new.txt").exists());
+    }
+
+    #[test]
     fn a_chat_with_a_folder() {
         let mut w = Window::new(Phase::Running);
         let dir = std::env::temp_dir().join(format!("magma-test-chat-folder-{}", std::process::id()));
@@ -2975,9 +3023,11 @@ mod tests {
         std::fs::write(dir.join("new.txt"), "x").unwrap();
         w.view.attach(&dir);
         assert!(w.view.folder.as_ref().is_some_and(Folder::can_write));
+        let origin = w.view.folder.as_ref().unwrap().demo_origin();
         let change = |path: &str, before: Option<&str>, after: &str| Step {
             tool: "replace".into(),
             path: path.into(),
+            origin: origin.clone(),
             change: Some(Arc::new(folder::Change { before: before.map(String::from), after: after.into() })),
             ..Default::default()
         };

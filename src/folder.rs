@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +36,8 @@ struct Root {
     label: String,
     /// What goes before its paths: "label/", or nothing if it is the only one.
     prefix: String,
+    /// Identifies the root and how its paths were written in the chat.
+    origin: String,
     write: Arc<AtomicBool>,
     /// Where the copies go, and what the model has seen of each file (a hash).
     state: Arc<Mutex<State>>,
@@ -70,6 +73,9 @@ pub struct Step {
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<Arc<Change>>,
+    /// Empty for changes saved before their folder was recorded.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub origin: String,
     pub failed: bool,
     pub undone: bool,
 }
@@ -244,7 +250,10 @@ impl Folder {
             let copies = if alone { copies.clone() } else { copies.join(&label) };
             let state = State { copies, seen: HashMap::new(), copied: vec![], doubted: String::new() };
             let prefix = if alone { String::new() } else { format!("{label}/") };
-            Root { root, label, prefix, write: write.clone(), state: Arc::new(Mutex::new(state)), closed: closed.clone() }
+            // A label can move to another root. Keep a stable fingerprint without copying absolute paths into each step.
+            let digest = Sha256::new().chain_update(root.as_os_str().as_encoded_bytes()).chain_update([0]).chain_update(&prefix);
+            let origin = format!("{:x}", digest.finalize());
+            Root { root, label, prefix, origin, write: write.clone(), state: Arc::new(Mutex::new(state)), closed: closed.clone() }
         };
         let roots: Vec<Root> = roots.into_iter().zip(labels).map(of).collect();
         let name = if name.trim().is_empty() { roots.first().map(|r| r.label.clone()).unwrap_or_default() } else { name.trim().to_string() };
@@ -337,9 +346,26 @@ impl Folder {
         Rules(self.roots.iter().map(Root::rules).collect())
     }
 
-    /// Leaves the file as it was before a change. False: it has changed since then, or it cannot be written.
-    pub fn undo(&self, path: &str, change: &Change) -> bool {
-        self.split(path).is_ok_and(|(root, inside)| root.undo(&inside, change))
+    /// Saved paths already have their exact prefix. Never guess a folder as we might for a model's input.
+    fn original<'a>(&self, step: &'a Step) -> Option<(&Root, &'a str)> {
+        let root = self.roots.iter().find(|r| r.origin == step.origin)?;
+        Some((root, step.path.strip_prefix(&root.prefix)?))
+    }
+
+    pub fn belongs(&self, step: &Step) -> bool {
+        self.original(step).is_some()
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn demo_origin(&self) -> String {
+        self.roots[0].origin.clone()
+    }
+
+    /// Leaves the file as it was before this step, only in the folder where it changed.
+    pub fn undo(&self, step: &Step) -> bool {
+        let Some(change) = step.change.as_deref().filter(|_| !step.undone) else { return false };
+        let Some((root, inside)) = self.original(step) else { return false };
+        root.undo(inside, change)
     }
 
     /// A file for the user, who can look at any and change those that stay as they were when they are saved.
@@ -658,6 +684,7 @@ impl Root {
                 };
                 done.map(|(change, answer)| {
                     step.change = Some(Arc::new(change));
+                    step.origin = self.origin.clone();
                     answer
                 })
             }
@@ -823,8 +850,8 @@ impl Root {
     }
 
     fn undo(&self, path: &str, change: &Change) -> bool {
-        let Ok((full, _)) = self.place_to_change(path) else { return false };
-        if std::fs::read(&full).ok().as_deref() != Some(change.after.as_bytes()) {
+        let Ok((full, name)) = self.place_to_change(path) else { return false };
+        if name != path || std::fs::read(&full).ok().as_deref() != Some(change.after.as_bytes()) {
             return false;
         }
         match &change.before {
@@ -1076,7 +1103,8 @@ mod tests {
         assert!(f.full_path("project/README.md").is_none());
         assert_eq!(f.open_file("repo/config").unwrap().locked, Some(Locked::Own));
         assert!(run(&f, "replace", json!({"path": "repo/config", "old": "original", "new": "other"})).0.failed);
-        assert!(!f.undo("repo/config", &Change { before: None, after: "original".into() }));
+        let change = Change { before: None, after: "original".into() };
+        assert!(!f.undo(&Step { path: "repo/config".into(), origin: f.demo_origin(), change: Some(Arc::new(change)), ..Default::default() }));
         assert_eq!(p.get("project/.git/config"), "original");
         assert!(!p.0.join("project/own/nested").exists());
         // A link to an ordinary folder in the project still works.
@@ -1140,7 +1168,7 @@ mod tests {
         // each change where it belongs, with its copy, and back
         let (step, _) = run(&f, "replace", json!({"path": "api/src/main.rs", "old": "one", "new": "two"}));
         assert!(p.get("api/src/main.rs").contains("two") && p.get("copies/api/src/main.rs").contains("one"));
-        assert!(f.undo(&step.path, step.change.as_ref().unwrap()) && p.get("api/src/main.rs").contains("one"));
+        assert!(f.undo(&step) && p.get("api/src/main.rs").contains("one"));
         // neither from one to another nor out of them
         let absolute = p.0.join("secret.txt").to_string_lossy().to_string();
         for path in ["api/../secret.txt", "../secret.txt", "api/../../secret.txt", "project/../api/only.txt", "secret.txt", &absolute] {
@@ -1159,6 +1187,29 @@ mod tests {
     }
 
     #[test]
+    fn undo_does_not_follow_a_reassigned_folder_name() {
+        let p = Place::new("reassigned");
+        p.put("other/project/new.txt", "same");
+        p.put("project/project/new.txt", "same");
+        let open = |paths: [&str; 2]| {
+            let dirs = paths.map(|path| p.0.join(path));
+            Folder::open_all("two", &dirs, true, p.0.join("copies"), &[]).0.unwrap()
+        };
+        let f = open(["project", "other/project"]);
+        let (step, _) = run(&f, "write_file", json!({"path": "project/new.txt", "content": "same"}));
+        assert!(!step.failed);
+        // The same path could now name the other root, or a subfolder in the original root.
+        assert!(!open(["other/project", "project"]).undo(&step));
+        assert!(!p.open(true).undo(&step));
+        let old = Step { origin: String::new(), ..step.clone() };
+        assert!(!f.undo(&old));
+        assert!(open(["project", "other/project"]).undo(&step));
+        assert!(!p.0.join("project/new.txt").exists());
+        assert_eq!(p.get("other/project/new.txt"), "same");
+        assert_eq!(p.get("project/project/new.txt"), "same");
+    }
+
+    #[test]
     fn changing_and_undoing() {
         let p = Place::new("change");
         let f = p.open(true);
@@ -1169,16 +1220,16 @@ mod tests {
         let (second, _) = run(&f, "replace", json!({"path": "src/a.rs", "old": "two()", "new": "three()"}));
         assert!(p.get("copies/src/a.rs").contains("one()"), "the copy is the first one");
         // in order: the last one first
-        assert!(!f.undo("src/a.rs", step.change.as_ref().unwrap()));
-        assert!(f.undo("src/a.rs", second.change.as_ref().unwrap()) && f.undo("src/a.rs", step.change.as_ref().unwrap()));
+        assert!(!f.undo(&step));
+        assert!(f.undo(&second) && f.undo(&step));
         assert_eq!(p.get("project/src/a.rs"), "fn a() {\n    one();\n}\n");
         // a file it made goes away, unless somebody has written in it
         let (made, answer) = run(&f, "write_file", json!({"path": "docs/new.md", "content": "hi\n"}));
         assert_eq!(answer, "created");
         p.put("project/docs/new.md", "mine");
-        assert!(!f.undo("docs/new.md", made.change.as_ref().unwrap()));
+        assert!(!f.undo(&made));
         p.put("project/docs/new.md", "hi\n");
-        assert!(f.undo("docs/new.md", made.change.as_ref().unwrap()) && !p.0.join("project/docs/new.md").exists());
+        assert!(f.undo(&made) && !p.0.join("project/docs/new.md").exists());
     }
 
     #[test]
@@ -1321,7 +1372,12 @@ mod tests {
         f.set_write(true);
         let new = json!({"path": "project/b.txt", "content": "x"});
         assert!(run(&f, "write_file", new.clone()).1.contains("use \"b.txt\"") && !p.0.join("project/project").exists());
-        assert!(!run(&f, "write_file", new).0.failed && p.get("project/project/b.txt") == "x", "said twice, it means it");
+        let (made, _) = run(&f, "write_file", new);
+        assert!(!made.failed && p.get("project/project/b.txt") == "x", "said twice, it means it");
+        // Undo must not shorten the saved path if the nested folder has since moved.
+        std::fs::rename(p.0.join("project/project"), p.0.join("project/moved")).unwrap();
+        p.put("project/b.txt", "x");
+        assert!(!f.undo(&made) && p.get("project/b.txt") == "x");
         assert!(f.run("read_file", "{broken", &|| false).0.failed);
     }
 

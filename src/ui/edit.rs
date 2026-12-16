@@ -416,7 +416,9 @@ impl ChatView {
         };
         let rect = Rect::from_min_size(room.min, Vec2::new(width, room.height()));
         let here = editor.is_of(self.folder.as_ref());
-        let steps = || self.messages.iter().flat_map(|m| &m.steps).filter(|s| here && !s.failed && s.path == editor.path);
+        let steps = || self.messages.iter().flat_map(|m| &m.steps).filter(|s| {
+            here && !s.failed && s.path == editor.path && (s.change.is_none() || editor.folder.belongs(s))
+        });
         let (known, undoable) = (steps().next().is_some(), steps().any(|s| s.change.is_some() && !s.undone));
         let (saved, closed) = editor.show(ui, rect, undoable, self.server.lang);
         if saved {
