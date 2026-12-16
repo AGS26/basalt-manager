@@ -16,11 +16,19 @@ pub const WINDOW_TITLE: &str = "Magma";
 
 /// The caller has already resolved allowed links. Reject new ones in any component.
 pub fn open_resolved(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    let access = if write { libc::O_WRONLY } else { libc::O_RDONLY };
+    open_without_links(path, access | libc::O_NONBLOCK)
+}
+
+pub(super) fn open_parent(path: &Path) -> std::io::Result<std::fs::File> {
+    open_without_links(path, libc::O_PATH | libc::O_DIRECTORY)
+}
+
+fn open_without_links(path: &Path, flags: i32) -> std::io::Result<std::fs::File> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    let access = if write { libc::O_WRONLY } else { libc::O_RDONLY };
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (access | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64;
+    how.flags = (flags | libc::O_CLOEXEC) as u64;
     how.resolve = libc::RESOLVE_NO_SYMLINKS;
     let fd = unsafe {
         libc::syscall(libc::SYS_openat2, libc::AT_FDCWD, path.as_ptr(), &how, std::mem::size_of_val(&how))
@@ -29,6 +37,26 @@ pub fn open_resolved(path: &Path, write: bool) -> std::io::Result<std::fs::File>
         return Err(std::io::Error::last_os_error());
     }
     Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) })
+}
+
+pub(super) fn create_child(parent: &std::fs::File, name: &std::ffi::OsStr, directory: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    let parent = parent.as_raw_fd();
+    let flags = if directory {
+        if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o777) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // A link may have replaced the directory since mkdirat.
+        libc::O_PATH | libc::O_DIRECTORY
+    } else {
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
+    };
+    let fd = unsafe { libc::openat(parent, name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o666 as libc::mode_t) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {

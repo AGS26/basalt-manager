@@ -12,6 +12,33 @@ pub mod wayland;
 #[cfg(target_os = "linux")]
 pub use self::linux::*;
 
+/// Open the nearest existing parent without accepting redirects, then create
+/// one name at a time relative to that handle. Never recreate a project root.
+pub fn create_resolved(path: &std::path::Path, root: Option<&std::path::Path>) -> std::io::Result<std::fs::File> {
+    use std::io::ErrorKind;
+    let path = std::path::absolute(path)?;
+    let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let mut parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let mut missing = Vec::new();
+    let mut dir = loop {
+        if root.is_some_and(|r| !parent.starts_with(r)) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        match open_parent(parent) {
+            Ok(dir) => break dir,
+            Err(e) if e.kind() == ErrorKind::NotFound && Some(parent) != root => {
+                missing.push(parent.file_name().ok_or(ErrorKind::InvalidInput)?);
+                parent = parent.parent().ok_or(ErrorKind::InvalidInput)?;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    for part in missing.into_iter().rev() {
+        dir = create_child(&dir, part, true)?;
+    }
+    create_child(&dir, name, false)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ProcInfo {
     pub pid: u32,

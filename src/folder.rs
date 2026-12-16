@@ -647,7 +647,7 @@ impl Root {
         }
         // (what is pasted may have its own line ends)
         let bytes = shape.bytes(&text.replace("\r\n", "\n"));
-        Self::write_bytes(&full, &bytes, known.is_none() && !full.exists()).map_err(|e| NotSaved::Failed(e.to_string()))?;
+        self.write_bytes(&full, &bytes, known.is_none() && !full.exists()).map_err(|e| NotSaved::Failed(e.to_string()))?;
         // (what the model saw is not what there is now: it will have to read it again)
         Ok(print_of(&bytes))
     }
@@ -845,12 +845,9 @@ impl Root {
     }
 
     /// Creating a file must fail if there is already an entry, even a dangling link.
-    fn open_to_write(full: &Path, new: bool) -> std::io::Result<std::fs::File> {
+    fn open_to_write(full: &Path, new: bool, root: Option<&Path>) -> std::io::Result<std::fs::File> {
         if new {
-            if let Some(dir) = full.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            return std::fs::OpenOptions::new().write(true).create_new(true).open(full);
+            return crate::platform::create_resolved(full, root);
         }
         // A canonical path cannot reveal another name outside the project.
         // Check the open file before truncating it, even on a forced save.
@@ -862,9 +859,9 @@ impl Root {
         Ok(file)
     }
 
-    fn write_bytes(full: &Path, bytes: &[u8], new: bool) -> std::io::Result<()> {
+    fn write_bytes(&self, full: &Path, bytes: &[u8], new: bool) -> std::io::Result<()> {
         use std::io::Write;
-        Self::open_to_write(full, new)?.write_all(bytes)
+        Self::open_to_write(full, new, Some(&self.root))?.write_all(bytes)
     }
 
     /// Writes it, with a copy of how it was the first time.
@@ -883,12 +880,12 @@ impl Root {
             }
             let copy = self.state().copies.join(name);
             let permissions = full.metadata().map_err(failed)?.permissions();
-            let mut backup = Self::open_to_write(&copy, !copy.exists()).map_err(failed)?;
+            let mut backup = Self::open_to_write(&copy, !copy.exists(), None).map_err(failed)?;
             backup.set_permissions(permissions).map_err(failed)?;
             backup.write_all(original.as_bytes()).map_err(failed)?;
             self.state().copied.push(name.to_string());
         }
-        Self::write_bytes(full, after.as_bytes(), before.is_none()).map_err(failed)?;
+        self.write_bytes(full, after.as_bytes(), before.is_none()).map_err(failed)?;
         self.state().seen.insert(name.to_string(), hash(&after));
         Ok(Change { before, after })
     }
@@ -899,7 +896,7 @@ impl Root {
             return false;
         }
         match &change.before {
-            Some(before) => Self::write_bytes(&full, before.as_bytes(), false).is_ok(),
+            Some(before) => self.write_bytes(&full, before.as_bytes(), false).is_ok(),
             None => Self::single_link(&full) && std::fs::remove_file(&original).is_ok(), // it made it itself
         }
         // (what the model saw is not what there is now: it will have to read it again)
@@ -1121,6 +1118,52 @@ mod tests {
         assert!(!target.exists());
     }
 
+    fn link_directory(src: &Path, outside: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside, src).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"])
+            .arg(src).arg(outside).output().unwrap().status.success());
+    }
+
+    #[test]
+    fn creation_keeps_the_root_and_requires_a_free_name() {
+        let p = Place::new("exclusive-creation");
+        let f = p.open(true);
+        let root = &f.roots[0];
+        let (file, _) = root.place_to_write("docs/notes/new.txt").unwrap();
+        root.write_bytes(&file, b"first", true).unwrap();
+        assert!(root.write_bytes(&file, b"second", true).is_err());
+        assert_eq!(p.get("project/docs/notes/new.txt"), "first");
+
+        let (pending, _) = root.place_to_write("missing/new.txt").unwrap();
+        std::fs::rename(p.0.join("project"), p.0.join("moved")).unwrap();
+        assert!(root.write_bytes(&pending, b"new", true).is_err());
+        assert!(!p.0.join("project").exists());
+    }
+
+    #[test]
+    fn new_files_and_backups_reject_a_swapped_parent() {
+        let p = Place::new("swapped-creation");
+        let f = p.open(true);
+        let root = &f.roots[0];
+        let (file, _) = root.place_to_write("src/new.txt").unwrap();
+        let (nested, _) = root.place_to_write("src/docs/nested/new.txt").unwrap();
+        let src = p.0.join("project").join("src");
+        let outside = p.0.join("outside");
+        std::fs::rename(&src, &outside).unwrap();
+        link_directory(&src, &outside);
+        link_directory(&p.0.join("copies"), &outside);
+        let direct = root.write_bytes(&file, b"new", true);
+        let deep = root.write_bytes(&nested, b"new", true);
+        let backup = run(&f, "replace", json!({"path":"README.md", "old":"Title", "new":"Other"}));
+        assert!(!outside.join("new.txt").exists());
+        assert!(!outside.join("docs").exists());
+        assert!(!outside.join("README.md").exists());
+        assert!(direct.is_err() && deep.is_err() && backup.0.failed);
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+    }
+
     #[test]
     fn existing_files_reject_a_swapped_parent() {
         let p = Place::new("swapped-parent");
@@ -1131,14 +1174,9 @@ mod tests {
         // Pause between validation and access without racing another thread.
         let src = p.0.join("project").join("src");
         std::fs::rename(&src, p.0.join("original")).unwrap();
-        let outside = p.0.join("outside");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(outside, src).unwrap();
-        #[cfg(windows)]
-        assert!(std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"])
-            .arg(src).arg(outside).output().unwrap().status.success());
+        link_directory(&src, &p.0.join("outside"));
         let read = Root::read_text(&file, &name);
-        let write = Root::write_bytes(&file, b"changed", false);
+        let write = root.write_bytes(&file, b"changed", false);
         assert_eq!(p.get("outside/a.rs"), "private");
         assert!(read.is_err() && write.is_err());
     }

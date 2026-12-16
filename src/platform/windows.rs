@@ -18,8 +18,23 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Compare the open handle with the validated canonical path before reading or truncating.
 pub fn open_resolved(path: &std::path::Path, write: bool) -> std::io::Result<std::fs::File> {
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     let file = std::fs::OpenOptions::new().read(!write).write(write).open(path)?;
+    check_path(file, path)
+}
+
+pub(super) fn open_parent(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let dir = std::fs::OpenOptions::new().access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    check_path(dir, path)
+}
+
+fn check_path(file: std::fs::File, path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     // Backup paths can use ordinary drive or UNC spelling. Normalize the spelling
     // without resolving links again. GetFinalPathNameByHandleW uses verbatim paths.
     let path = std::path::absolute(path)?;
@@ -42,6 +57,42 @@ pub fn open_resolved(path: &std::path::Path, write: bool) -> std::io::Result<std
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     Ok(file)
+}
+
+/// FILE_CREATE returns a handle to the new entry and fails if the name is taken.
+pub(super) fn create_child(parent: &std::fs::File, name: &std::ffi::OsStr, directory: bool) -> std::io::Result<std::fs::File> {
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
+    let mut wide: Vec<u16> = name.encode_wide().collect();
+    let len = u16::try_from(wide.len() * 2).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let name = UNICODE_STRING { Length: len, MaximumLength: len, Buffer: wide.as_mut_ptr() };
+    let attrs = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: (OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE) as u32,
+        SecurityDescriptor: std::ptr::null_mut(),
+        SecurityQualityOfService: std::ptr::null_mut(),
+    };
+    let (access, kind) = if directory {
+        (FILE_TRAVERSE | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)
+    } else {
+        (FILE_GENERIC_WRITE, FILE_NON_DIRECTORY_FILE)
+    };
+    let mut handle = std::ptr::null_mut();
+    let mut io = std::mem::MaybeUninit::uninit();
+    // The parent and single component stay alive through this synchronous call.
+    let status = unsafe {
+        NtCreateFile(&mut handle, access | SYNCHRONIZE, &attrs, io.as_mut_ptr(), std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_CREATE,
+            kind | FILE_SYNCHRONOUS_IO_NONALERT, std::ptr::null(), 0)
+    };
+    if status < 0 {
+        return Err(std::io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32));
+    }
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
 }
 
 pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {
