@@ -106,7 +106,11 @@ impl Reply {
             self.round = Some(Ok(()));
             return true;
         }
-        let Ok(v) = serde_json::from_str::<Value>(data) else { return false };
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            // Skipping a damaged delta could change the arguments of a tool.
+            self.round = Some(Err(Problem::Cut));
+            return true;
+        };
         if v.get("error").is_some_and(|e| !e.is_null()) {
             self.round = Some(Err(Problem::from_text(&api::error_text(data))));
             return true;
@@ -361,9 +365,6 @@ fn converse(cfg: &Config, mut body: Value, mut messages: Vec<Value>, folder: Opt
         body["messages"] = messages.clone().into();
         read(cfg, &body.to_string(), reply, stop, wake)?;
         let mut r = lock();
-        if let Some(Err(p)) = r.round.take() {
-            return Err(p);
-        }
         let calls: Vec<Call> = std::mem::take(&mut r.calls).into_iter().filter(|c| !c.name.is_empty()).collect();
         let Some(folder) = folder.filter(|_| !calls.is_empty() && !stopped() && round < MOST_ROUNDS) else { return Ok(()) };
         let of_round = |c: &Call| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}});
@@ -412,28 +413,56 @@ fn read(cfg: &Config, body: &str, reply: &Mutex<Reply>, stop: &AtomicBool, wake:
         ureq::Error::Transport(e) if e.kind() == ureq::ErrorKind::ConnectionFailed => Problem::Unreachable,
         ureq::Error::Transport(_) => Problem::Cut,
     })?;
-    let mut lines = BufReader::new(answer.into_reader());
+    read_stream(BufReader::new(answer.into_reader()), reply, stop, wake)
+}
+
+// Basalt sends one data line per event. Allow room for large tool arguments.
+const MAX_EVENT: usize = 4 << 20;
+
+fn read_stream(mut lines: impl BufRead, reply: &Mutex<Reply>, stop: &AtomicBool, wake: &dyn Fn()) -> Result<(), Problem> {
     let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = lines.read_until(b'\n', &mut line).map_err(|_| Problem::Cut)?;
+    let result = loop {
         if stop.load(Ordering::SeqCst) {
-            return Ok(());
+            break Ok(());
         }
-        if n == 0 {
-            return Err(Problem::Cut); // it always says when it has finished
+        let chunk = lines.fill_buf();
+        if stop.load(Ordering::SeqCst) {
+            break Ok(());
         }
+        let Ok(bytes) = chunk else { break Err(Problem::Cut) };
+        if bytes.is_empty() {
+            break Err(Problem::Cut); // it always says when it has finished
+        }
+        let left = MAX_EVENT - line.len();
+        let bytes = &bytes[..bytes.len().min(left + 1)];
+        let newline = bytes.iter().position(|&b| b == b'\n');
+        let n = newline.unwrap_or(bytes.len());
+        if n > left {
+            break Err(Problem::Cut);
+        }
+        line.extend_from_slice(&bytes[..n]);
+        lines.consume(n + usize::from(newline.is_some()));
+        if newline.is_none() {
+            continue;
+        }
+        let Ok(event) = std::str::from_utf8(&line) else { break Err(Problem::Cut) };
         let mut reply = reply.lock().unwrap_or_else(|e| e.into_inner());
-        let new = reply.line(&String::from_utf8_lossy(&line), Instant::now());
-        let end = reply.round.is_some();
-        drop(reply);
-        if end {
-            return Ok(()); // `round` already says how
+        let new = reply.line(event, Instant::now());
+        line.clear();
+        if let Some(end) = reply.round.take() {
+            break end;
         }
+        drop(reply);
         if new {
             wake();
         }
+    };
+    if result.is_err() || stop.load(Ordering::SeqCst) {
+        let mut reply = reply.lock().unwrap_or_else(|e| e.into_inner());
+        reply.calls.clear();
+        reply.doing = None;
     }
+    result
 }
 
 #[cfg(test)]
@@ -444,6 +473,52 @@ mod tests {
 
     fn piece(delta: &str) -> String {
         format!(r#"data: {{"id": "chatcmpl-1", "choices": [{{"index": 0, "delta": {delta}, "finish_reason": null}}]}}"#)
+    }
+
+    #[test]
+    fn streaming_event_limit() {
+        let text = piece(r#"{"content":"ñ"}"#);
+        let exact = format!("{text}{}\n", " ".repeat(MAX_EVENT - text.len()));
+        let input = format!(": keep-alive\r\n{exact}data: [DONE]\n");
+        let reply = Mutex::new(Reply::default());
+        let stop = AtomicBool::new(false);
+        let reader = BufReader::with_capacity(127, input.as_bytes());
+        assert_eq!(read_stream(reader, &reply, &stop, &|| {}), Ok(()));
+        assert_eq!(reply.lock().unwrap().text, "ñ");
+
+        let call = piece(r#"{"tool_calls":[{"function":{"name":"replace","arguments":"{"}}]}"#);
+        let prefix = format!("{text}\n{call}\n");
+        for tail in [format!(" {exact}data: [DONE]\n"), "x".repeat(MAX_EVENT * 2), "data: {broken\ndata: [DONE]\n".into()] {
+            let input = format!("{prefix}{tail}");
+            let mut reader = input.as_bytes();
+            let reply = Mutex::new(Reply::default());
+            assert_eq!(read_stream(&mut reader, &reply, &stop, &|| {}), Err(Problem::Cut));
+            assert!(input.len() - reader.len() <= prefix.len() + MAX_EVENT + 1);
+            let r = reply.lock().unwrap();
+            assert_eq!(r.text, "ñ");
+            assert!(r.calls.is_empty() && r.doing.is_none());
+        }
+    }
+
+    #[test]
+    fn cancellation_during_an_unfinished_line() {
+        struct Fragment<'a>(&'a AtomicBool);
+        impl Read for Fragment<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.0.swap(true, Ordering::SeqCst), "read again after cancellation");
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let reply = Mutex::new(Reply::default());
+        let call = piece(r#"{"content":"ok","tool_calls":[{"function":{"name":"replace"}}]}"#);
+        let input = format!("{call}\nunfinished");
+        let reader = BufReader::new(input.as_bytes().chain(Fragment(&stop)));
+        assert_eq!(read_stream(reader, &reply, &stop, &|| {}), Ok(()));
+        let r = reply.lock().unwrap();
+        assert_eq!(r.text, "ok");
+        assert!(stop.load(Ordering::SeqCst) && r.calls.is_empty() && r.doing.is_none());
     }
 
     #[test]
@@ -481,7 +556,7 @@ mod tests {
         let ram = r#"data: {"error": {"type": "server_error", "message": "RAM low (1997 MiB free < 2048 MiB guard): request stopped"}}"#;
         assert_eq!(end(ram), Some(Err(Problem::LowRam)));
         assert_eq!(end(r#"data: {"error": {"message": "odd"}}"#), Some(Err(Problem::Other("odd".into()))));
-        assert_eq!(end("data: {broken"), None);
+        assert_eq!(end("data: {broken"), Some(Err(Problem::Cut)));
         assert_eq!(end(r#"data: {"error": null, "choices": []}"#), None);
         let long = "request exceeds the context window: prompt (280024 tokens) leaves no room to answer in the context (131072)";
         assert_eq!(Problem::from_text(long), Problem::TooLong);
