@@ -16,6 +16,34 @@ use windows_sys::Win32::System::Threading::*;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Compare the open handle with the validated canonical path before reading or truncating.
+pub fn open_resolved(path: &std::path::Path, write: bool) -> std::io::Result<std::fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let file = std::fs::OpenOptions::new().read(!write).write(write).open(path)?;
+    // Backup paths can use ordinary drive or UNC spelling. Normalize the spelling
+    // without resolving links again. GetFinalPathNameByHandleW uses verbatim paths.
+    let path = std::path::absolute(path)?;
+    let mut expected = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        match prefix.kind() {
+            std::path::Prefix::UNC(..) => { expected.splice(..2, r"\\?\UNC\".encode_utf16()); }
+            std::path::Prefix::Disk(_) => { expected.splice(..0, r"\\?\".encode_utf16()); }
+            _ => {}
+        }
+    }
+    let mut buffer = vec![0u16; expected.len() + 1];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buffer.as_mut_ptr(), buffer.len() as u32, 0)
+    } as usize;
+    if len == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if len != expected.len() || buffer[..len] != expected {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
 pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };

@@ -14,6 +14,23 @@ use std::time::{Duration, Instant};
 
 pub const WINDOW_TITLE: &str = "Magma";
 
+/// The caller has already resolved allowed links. Reject new ones in any component.
+pub fn open_resolved(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let access = if write { libc::O_WRONLY } else { libc::O_RDONLY };
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (access | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    let fd = unsafe {
+        libc::syscall(libc::SYS_openat2, libc::AT_FDCWD, path.as_ptr(), &how, std::mem::size_of_val(&how))
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) })
+}
+
 pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     Ok(file.metadata()?.nlink() == 1)

@@ -560,11 +560,11 @@ impl Root {
         if !self.can_write() {
             return Err("error: the user only lets you read this folder".into());
         }
-        self.place_to_change(path)
+        self.place_to_change(path).map(|(_, name, real)| (real, name))
     }
 
     /// Whoever changes it: the user can do it when the model cannot.
-    fn place_to_change(&self, path: &str) -> Result<(PathBuf, String), String> {
+    fn place_to_change(&self, path: &str) -> Result<(PathBuf, String, PathBuf), String> {
         let (full, name, real) = self.locate(path)?;
         if name.is_empty() || full.is_dir() {
             return Err(format!("error: {path} is a folder"));
@@ -579,10 +579,21 @@ impl Root {
         if protected(&full) || protected(&real) {
             return Err(format!("error: {path} belongs to the program you run in, and cannot be changed"));
         }
-        Ok((full, name))
+        Ok((full, name, real))
     }
 
-    fn read_text(full: &Path, name: &str) -> Result<String, String> {
+    fn read_bytes(full: &Path) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let file = crate::platform::open_resolved(full, false)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(bytes)
+    }
+
+    fn read_text(full: &Path, name: &str) -> Result<(String, Vec<u8>), String> {
         let size = std::fs::metadata(full).map_err(|_| format!("error: there is no file {name}"))?;
         if size.is_dir() {
             return Err(format!("error: {name} is a folder: use list_files"));
@@ -590,28 +601,28 @@ impl Root {
         if size.len() > MAX_FILE {
             return Err(format!("error: {name} is too large ({} KB)", size.len() / 1024));
         }
-        let bytes = std::fs::read(full).map_err(|e| format!("error: {name}: {e}"))?;
-        crate::attach::text(&bytes).ok_or(format!("error: {name} is not a text file"))
+        let bytes = Self::read_bytes(full).map_err(|e| format!("error: {name}: {e}"))?;
+        let text = crate::attach::text(&bytes).ok_or(format!("error: {name} is not a text file"))?;
+        Ok((text, bytes))
     }
 
     /// Only UTF-8 is changed: writing any other would damage it.
     fn read_to_change(full: &Path, name: &str) -> Result<String, String> {
-        Self::read_text(full, name)?;
-        let bytes = std::fs::read(full).map_err(|e| format!("error: {name}: {e}"))?;
+        let (_, bytes) = Self::read_text(full, name)?;
         String::from_utf8(bytes).map_err(|_| format!("error: {name} is not UTF-8, so it cannot be changed"))
     }
 
     fn single_link(path: &Path) -> bool {
-        std::fs::File::open(path).and_then(|f| crate::platform::single_link(&f)).unwrap_or(false)
+        crate::platform::open_resolved(path, false).and_then(|f| crate::platform::single_link(&f)).unwrap_or(false)
     }
 
     fn open_file(&self, path: &str) -> Result<Opened, Unreadable> {
-        let (full, _) = self.place(path).map_err(|_| Unreadable::Missing)?;
+        let (_, _, full) = self.locate(path).map_err(|_| Unreadable::Missing)?;
         let about = std::fs::metadata(&full).ok().filter(|m| m.is_file()).ok_or(Unreadable::Missing)?;
         if about.len() > MAX_FILE {
             return Err(Unreadable::TooLarge);
         }
-        let bytes = std::fs::read(&full).map_err(|_| Unreadable::Missing)?;
+        let bytes = Self::read_bytes(&full).map_err(|_| Unreadable::Missing)?;
         let text = crate::attach::text(&bytes).ok_or(Unreadable::NotText)?.replace("\r\n", "\n");
         let shape = Shape::of(&bytes);
         let locked = match () {
@@ -625,9 +636,9 @@ impl Root {
     }
 
     fn save_file(&self, path: &str, text: &str, shape: Shape, known: Option<u64>) -> Result<u64, NotSaved> {
-        let (full, _) = self.place_to_change(path).map_err(NotSaved::Failed)?;
+        let (_, _, full) = self.place_to_change(path).map_err(NotSaved::Failed)?;
         if let Some(known) = known {
-            match std::fs::read(&full) {
+            match Self::read_bytes(&full) {
                 Ok(now) if print_of(&now) == known => {}
                 Ok(_) => return Err(NotSaved::Changed),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NotSaved::Gone),
@@ -657,7 +668,10 @@ impl Root {
     }
 
     fn rules(&self) -> RootRules {
-        RootRules::read(&std::fs::read_to_string(self.root.join(".gitignore")).unwrap_or_default())
+        let rules = self.locate(".gitignore").ok()
+            .and_then(|(_, _, real)| Self::read_bytes(&real).ok())
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        RootRules::read(rules.as_deref().unwrap_or_default())
     }
 
     /// Runs a tool. Returns what to show to the user, and what the model gets.
@@ -731,7 +745,7 @@ impl Root {
                 unfinished = true;
                 break;
             }
-            let Ok((full, name)) = self.place(if path.is_empty() { "." } else { &path }) else { continue };
+            let Ok((_, name, full)) = self.locate(if path.is_empty() { "." } else { &path }) else { continue };
             if full.is_dir() {
                 // (the last one is the first to come out)
                 for i in self.items(&name, &rules).into_iter().rev().filter(|i| !i.ignored) {
@@ -739,7 +753,7 @@ impl Root {
                 }
                 continue;
             }
-            let Ok(content) = Self::read_text(&full, &name) else { continue };
+            let Ok((content, _)) = Self::read_text(&full, &name) else { continue };
             for (i, line) in content.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&wanted)) {
                 total += 1;
                 if found.len() < MOST {
@@ -757,14 +771,12 @@ impl Root {
     }
 
     fn read(&self, path: &str, first: usize, lines: usize) -> Result<(String, String), String> {
-        let (full, name) = self.place(path)?;
-        let content = Self::read_text(&full, &name)?;
+        let (_, name, full) = self.locate(path)?;
+        let (content, raw) = Self::read_text(&full, &name)?;
         let all: Vec<&str> = content.lines().collect();
         let part: Vec<String> = all.iter().skip(first - 1).take(lines).map(|l| l.chars().take(2000).collect()).collect();
         let last = first - 1 + part.len();
-        if let Ok(raw) = std::fs::read(&full) {
-            self.state().seen.insert(name, hash(&String::from_utf8_lossy(&raw)));
-        }
+        self.state().seen.insert(name, hash(&String::from_utf8_lossy(&raw)));
         let shown = if part.len() == all.len() { String::new() } else { format!("{first}-{last}") };
         Ok((format!("(lines {first}-{last} of {})\n{}", all.len(), part.join("\n")), shown))
     }
@@ -838,16 +850,15 @@ impl Root {
             if let Some(dir) = full.parent() {
                 std::fs::create_dir_all(dir)?;
             }
+            return std::fs::OpenOptions::new().write(true).create_new(true).open(full);
         }
         // A canonical path cannot reveal another name outside the project.
         // Check the open file before truncating it, even on a forced save.
-        let file = std::fs::OpenOptions::new().write(true).create_new(new).open(full)?;
-        if !new {
-            if !crate::platform::single_link(&file)? {
-                return Err(std::io::Error::other("multiple hard links"));
-            }
-            file.set_len(0)?;
+        let file = crate::platform::open_resolved(full, true)?;
+        if !crate::platform::single_link(&file)? {
+            return Err(std::io::Error::other("multiple hard links"));
         }
+        file.set_len(0)?;
         Ok(file)
     }
 
@@ -883,13 +894,13 @@ impl Root {
     }
 
     fn undo(&self, path: &str, change: &Change) -> bool {
-        let Ok((full, name)) = self.place_to_change(path) else { return false };
-        if name != path || std::fs::read(&full).ok().as_deref() != Some(change.after.as_bytes()) {
+        let Ok((original, name, full)) = self.place_to_change(path) else { return false };
+        if name != path || Self::read_bytes(&full).ok().as_deref() != Some(change.after.as_bytes()) {
             return false;
         }
         match &change.before {
             Some(before) => Self::write_bytes(&full, before.as_bytes(), false).is_ok(),
-            None => Self::single_link(&full) && std::fs::remove_file(&full).is_ok(), // it made it itself
+            None => Self::single_link(&full) && std::fs::remove_file(&original).is_ok(), // it made it itself
         }
         // (what the model saw is not what there is now: it will have to read it again)
     }
@@ -1111,6 +1122,28 @@ mod tests {
     }
 
     #[test]
+    fn existing_files_reject_a_swapped_parent() {
+        let p = Place::new("swapped-parent");
+        p.put("outside/a.rs", "private");
+        let f = p.open(true);
+        let root = &f.roots[0];
+        let (_, name, file) = root.place_to_change("src/a.rs").unwrap();
+        // Pause between validation and access without racing another thread.
+        let src = p.0.join("project").join("src");
+        std::fs::rename(&src, p.0.join("original")).unwrap();
+        let outside = p.0.join("outside");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside, src).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"])
+            .arg(src).arg(outside).output().unwrap().status.success());
+        let read = Root::read_text(&file, &name);
+        let write = Root::write_bytes(&file, b"changed", false);
+        assert_eq!(p.get("outside/a.rs"), "private");
+        assert!(read.is_err() && write.is_err());
+    }
+
+    #[test]
     fn links_keep_the_rules_of_their_destination() {
         let p = Place::new("aliases");
         p.put("project/.git/config", "original");
@@ -1143,6 +1176,10 @@ mod tests {
         // A link to an ordinary folder in the project still works.
         assert!(!run(&f, "write_file", json!({"path": "code/docs/note.txt", "content": "ok"})).0.failed);
         assert_eq!(p.get("project/src/docs/note.txt"), "ok");
+        let opened = f.open_file("code/docs/note.txt").unwrap();
+        assert_eq!(opened.text, "ok");
+        f.save_file("code/docs/note.txt", "edited", opened.shape, Some(opened.print)).unwrap();
+        assert_eq!(p.get("project/src/docs/note.txt"), "edited");
     }
 
     #[test]
