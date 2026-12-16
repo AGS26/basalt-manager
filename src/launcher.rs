@@ -319,6 +319,8 @@ pub fn why_it_ended(line: Option<&str>, lang: Lang) -> String {
     const ENDS: &[(&str, &str)] = &[
         ("RAM ran out loading", "ran_out_of_ram"),
         ("not enough device memory", "end_vram"),
+        // 0.8.0 refuses a start whose context or slots do not fit, and says what to lower
+        (" lower --max-", "end_vram"),
         ("cannot allocate", "end_memory"),
     ];
     if let Some((_, key)) = ENDS.iter().find(|e| line.contains(e.0)) {
@@ -374,7 +376,7 @@ pub fn plain_log(line: &str) -> String {
     line.trim_start().trim_start_matches("[server]").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// What the lines Basalt writes while it loads mean, by how they start (seen in 0.7.3; they come from its server, so they
+/// What the lines Basalt writes while it loads mean, by how they start (seen in 0.7.3, the same in 0.8.0; they come from its server, so they
 /// are the same for every model): a text of i18n, or "" for what comes before the load and says nothing.
 const LOADING: &[(&str, &str)] = &[
     ("[magma]", ""),
@@ -466,6 +468,10 @@ mod tests {
         assert_eq!(why_it_ended(last_error(&f).as_deref(), Lang::En), t(Lang::En, "ran_out_of_ram"));
         let es = |line: &str| why_it_ended(Some(line), Lang::Es);
         assert_eq!(es("[server] error: engine reported prefill: cannot allocate the CPU experts' rows"), t(Lang::Es, "end_memory"));
+        // (0.8.0)
+        let refused = "[server] error: Qwen4-35B-A3B did not load: the KV of 1x1048576 needs 12198 MiB, 1827 MiB available; lower --max-context or use --kv fp8";
+        assert_eq!(es(refused), t(Lang::Es, "end_vram"));
+        assert_eq!(es("[server] error: m did not load: does not fit even without a KV floor; lower --max-running or --max-context"), t(Lang::Es, "end_vram"));
         assert_eq!(es("[server] error: something new"), "Basalt terminó durante la carga. Basalt dice: something new");
         assert_eq!(why_it_ended(None, Lang::Es), "Basalt terminó durante la carga");
         std::fs::write(&f, "a\nb\n").unwrap();

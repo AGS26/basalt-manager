@@ -937,7 +937,8 @@ impl Work<'_> {
         if probe::version(&cfg, &exe).as_deref().and_then(parse_version) != Some(version) {
             return Err(fail("--version"));
         }
-        probe::help_flags(&cfg, &exe).map(|_| ()).ok_or_else(|| fail("serve --help"))
+        // (it ends as soon as it answers: the limit only counts when it is slow)
+        probe::help_flags_within(&cfg, &exe, Duration::from_secs(180)).map(|_| ()).ok_or_else(|| fail("serve --help"))
     }
 }
 

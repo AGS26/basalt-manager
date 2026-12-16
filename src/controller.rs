@@ -415,7 +415,9 @@ impl Worker {
             }
         }
         let prev = self.phase();
-        if h.loading == Some(true) {
+        // (0.8.0 checks the model for some seconds before it loads it, and in between says for a moment that nothing is
+        // loading: counted from its start, that came after 15 s on its first start here)
+        if h.loading == Some(true) || h.starting {
             self.loading = Some(Instant::now());
         }
         let recent = just_now(self.started) || just_now(self.loading);

@@ -1,4 +1,4 @@
-//! What each model Basalt runs accepts, from its documentation (docs/models/index.md and docs/configuration, 0.7.3): the
+//! What each model Basalt runs accepts, from its documentation (docs/models/index.md and docs/configuration, 0.8.0): the
 //! engine refuses to start with a value of another model. A file is recognised by its name; nothing is limited for the
 //! ones that are not here.
 
@@ -53,7 +53,8 @@ const fn family(
     Family { prefix, params: Params { total, active }, kv, max_context, vision, drafter, table: false, streaming: false, profile: false, experts_outside: true }
 }
 
-const QWEN4_KV: &[&str] = &["fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5"];
+// (0.7.3 took "q4_0" too, another name of "nvfp4"; 0.8.0 refuses it)
+const QWEN4_KV: &[&str] = &["fp16", "int8", "nvfp4", "k8v4", "k8v5"];
 const FLASH_NEXT: Family = Family { streaming: true, profile: true, ..family("qwen3.8-fn", (125.0, 6.0), QWEN4_KV, K256, ANY_VISION, "MTP") };
 
 /// The first one that matches counts.
@@ -134,6 +135,7 @@ mod tests {
         let qwen4 = of("Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt").unwrap();
         assert!(qwen4.same(of("Qwen4-35B-A3B-NVFP4.basalt").unwrap()));
         assert!(qwen4.accepts("kv", "nvfp4") && qwen4.accepts("drafter", "mtp") && qwen4.accepts("context", "1048576"));
+        assert!(!qwen4.accepts("kv", "q4_0"), "refused since 0.8.0");
         let deepseek = of("DeepSeek-V4.1-Flash-1017-NVFP4.basalt").unwrap();
         assert!(!deepseek.accepts("kv", "int8") && !deepseek.accepts("drafter", "mtp") && deepseek.accepts("drafter", "off"));
         assert!(deepseek.accepts("ple_io", "ram") && deepseek.ignores("kv_resident") && !deepseek.ignores("ple_io"));

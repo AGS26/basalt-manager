@@ -92,10 +92,16 @@ pub fn version(cfg: &Config, exe: &Path) -> Option<String> {
 /// (`basalt serve --help`: --port, --vision, --alias…). If either fails or is almost empty, None:
 /// better to filter nothing than to drop a valid flag.
 pub fn help_flags(cfg: &Config, exe: &Path) -> Option<HashSet<String>> {
+    help_flags_within(cfg, exe, Duration::from_secs(30))
+}
+
+/// The same, waiting up to `limit` for each help. The first run of a version just installed can take longer than usual:
+/// its Python and packages have never run on that computer (0.8.0 failed its check once here, with the processor busy).
+pub fn help_flags_within(cfg: &Config, exe: &Path, limit: Duration) -> Option<HashSet<String>> {
     let read = |args: Vec<String>| -> Option<HashSet<String>> {
         let mut cmd = basalt_command(cfg, exe);
         cmd.args(args);
-        let flags = parse_flags(&run_capture(cmd, Duration::from_secs(30))?);
+        let flags = parse_flags(&run_capture(cmd, limit)?);
         (flags.len() >= 5).then_some(flags)
     };
     let mut engine = read(vec!["--help".into()])?;
