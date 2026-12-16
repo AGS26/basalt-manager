@@ -200,7 +200,7 @@ fn sibling(exe: &Path, tag: &str) -> PathBuf {
 fn fetch(r: &Release, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<(), download::Error> {
     let exe = platform::program_file().ok_or_else(|| download::Error::Failed(LOST.into()))?;
     let new = sibling(&exe, "new");
-    download::fetch(
+    let _guard = download::fetch(
         &Job { url: &r.file.url, dest: &new, size: r.file.size, sha256: &r.file.sha256 },
         cancel,
         &|step| {
@@ -222,13 +222,19 @@ fn fetch(r: &Release, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<(),
     Ok(())
 }
 
+/// A different release may have been downloaded while waiting for the user.
+fn verified_update(new: &Path, expected: &str) -> Result<download::Guard, String> {
+    let guard = download::lock(new)?;
+    if download::sha256_file(new)? != expected {
+        return Err("SHA-256 mismatch".into());
+    }
+    Ok(guard)
+}
+
 fn install(r: &Release) -> Result<(), String> {
     let exe = platform::program_file().ok_or(LOST)?;
     let (new, old) = (sibling(&exe, "new"), sibling(&exe, "old"));
-    if download::sha256_file(&new)? != r.file.sha256 {
-        let _ = std::fs::remove_file(&new);
-        return Err("SHA-256 mismatch".into());
-    }
+    let _guard = verified_update(&new, &r.file.sha256)?;
     swap(&exe, &new, &old)?;
     let mut cmd = Command::new(&exe);
     cmd.args([AFTER_UPDATE, &std::process::id().to_string()]);
@@ -363,7 +369,12 @@ mod tests {
         assert!(swap(&exe, &new, &old).is_err()); // nothing downloaded: the current one stays in place
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "1");
         std::fs::write(&new, "2").unwrap();
+        assert_eq!(verified_update(&new, "different").unwrap_err(), "SHA-256 mismatch");
+        let hash = download::sha256_file(&new).unwrap();
+        let guard = verified_update(&new, &hash).unwrap();
+        assert!(verified_update(&new, &hash).is_err());
         swap(&exe, &new, &old).unwrap();
+        drop(guard);
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "2");
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "1");
         let _ = std::fs::remove_dir_all(d);

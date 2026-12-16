@@ -312,8 +312,12 @@ impl Catalog {
         if self.active().is_some_and(|a| a.file == model.file) {
             return false;
         }
-        let what = if model.local(dir) == Local::Ready { dir.join(&model.file) } else { model.part(dir) };
-        let failed = std::fs::remove_file(what).err().map(|e| (model.file.clone(), Failure::Delete(e.to_string())));
+        let dest = dir.join(&model.file);
+        let result = download::lock(&dest).map_err(Failure::Other).and_then(|_guard| {
+            let what = if model.local(dir) == Local::Ready { dest } else { model.part(dir) };
+            std::fs::remove_file(what).map_err(|e| Failure::Delete(e.to_string()))
+        });
+        let failed = result.err().map(|e| (model.file.clone(), e));
         let done = failed.is_none();
         update(&self.state, &self.notify, |s| s.failed = failed);
         done
@@ -387,7 +391,7 @@ fn save(m: &Model, dir: &Path, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> 
         return Err(Some(Failure::NoSpace(n)));
     }
     let job = Job { url: &m.url(), dest: &dir.join(&m.file), size: m.size, sha256: &m.sha256 };
-    download::fetch(&job, cancel, progress).map_err(|e| match e {
+    download::fetch(&job, cancel, progress).map(drop).map_err(|e| match e {
         download::Error::Cancelled => None,
         download::Error::Failed(e) => other(e),
     })
@@ -565,6 +569,10 @@ pub mod tests {
         std::fs::write(m.part(&d), [0; 300]).unwrap();
         assert_eq!(m.local(&d), Local::Partial(300));
         let c = Catalog::new(Arc::new(|| {}));
+        let guard = download::lock(&d.join(&m.file)).unwrap();
+        assert!(!c.delete(&m, &d));
+        assert_eq!(m.local(&d), Local::Partial(300));
+        drop(guard);
         assert!(c.delete(&m, &d));
         assert_eq!(m.local(&d), Local::Different, "only the piece of the download is deleted");
         std::fs::write(d.join("m.basalt"), [0; 1000]).unwrap();

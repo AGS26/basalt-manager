@@ -1225,10 +1225,14 @@ pub fn install(cfg: &Config, target: &Target, cancel: &AtomicBool, progress: &dy
         };
         progress(Active { version: target.version(), stage, size, speed });
     };
-    let work = Work { cfg, env: Env::of(cfg), cancel, report: &report };
     if cancel.load(Ordering::SeqCst) {
         return Err(None);
     }
+    let home = cfg.basalt_home();
+    std::fs::create_dir_all(&home).map_err(|e| Some(Failure::Other(e.to_string())))?;
+    // Installations share the unpacking directory and clear all downloads on success.
+    let _guard = download::lock(&home.join(".magma-install")).map_err(|e| Some(Failure::Other(e)))?;
+    let work = Work { cfg, env: Env::of(cfg), cancel, report: &report };
     work.env.writable().map_err(Some)?;
     let result = work.install(target);
     if result.is_err() {
@@ -1261,6 +1265,10 @@ pub fn delete(cfg: &Config, dir: &Path) -> Result<(), Failure> {
 /// Takes away every version in the folder of `cfg` and what they share: for an installation that is cancelled. `cfg` is
 /// no longer using any of them.
 pub fn delete_all(cfg: &Config) -> Result<(), Failure> {
+    if !cfg.basalt_home().try_exists().map_err(|e| Failure::Other(e.to_string()))? {
+        return Ok(());
+    }
+    let _guard = download::lock(&cfg.basalt_home().join(".magma-install")).map_err(Failure::Other)?;
     for (_, dir) in folders(&cfg.basalt_home(), Path::new("")) {
         delete(cfg, &dir)?;
     }
@@ -1617,6 +1625,11 @@ pub mod tests {
         };
         let downloads = || std::fs::read_dir(h.join("env").join("downloads")).map_or(0, |d| d.count());
         let go = AtomicBool::new(false);
+        let guard = download::lock(&h.join(".magma-install")).unwrap();
+        assert!(matches!(install(&cfg, &Target::Release(r.clone()), &go, &|_| {}), Err(Some(Failure::Other(_)))));
+        assert!(delete_all(&cfg).is_err());
+        assert!(old.is_dir() && asked.try_recv().is_err());
+        drop(guard);
         // another hash
         let e = install(&cfg, &Target::Release(r.clone()), &go, &|_| {});
         assert_eq!(e, Err(Some(Failure::Other("SHA-256 mismatch".into()))));
