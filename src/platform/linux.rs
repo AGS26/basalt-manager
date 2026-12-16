@@ -78,6 +78,38 @@ pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {
     Ok(file.metadata()?.nlink() == 1)
 }
 
+/// Keep the parent pinned through verification and unlink. Linux has no
+/// conditional unlink by inode, so check the final name just before unlinkat.
+pub fn remove_resolved(path: &Path, matches: impl FnOnce(&std::fs::File) -> bool) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let dir = open_parent(path.parent().ok_or(ErrorKind::InvalidInput)?)?;
+    let name = std::ffi::CString::new(path.file_name().ok_or(ErrorKind::InvalidInput)?.as_bytes())?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let opened = file.metadata()?;
+    if !opened.is_file() || !matches(&file) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    let mut now = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), now.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    let now = unsafe { now.assume_init() };
+    if now.st_dev != opened.dev() || now.st_ino != opened.ino() || now.st_nlink != 1 {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Move within the update folder only if the destination is free.
 pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::ffi::CString;

@@ -583,8 +583,11 @@ impl Root {
     }
 
     fn read_bytes(full: &Path) -> std::io::Result<Vec<u8>> {
+        Self::read_open(&crate::platform::open_resolved(full, false)?)
+    }
+
+    fn read_open(file: &std::fs::File) -> std::io::Result<Vec<u8>> {
         use std::io::Read;
-        let file = crate::platform::open_resolved(full, false)?;
         let mut bytes = Vec::new();
         file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_FILE {
@@ -897,14 +900,26 @@ impl Root {
 
     fn undo(&self, path: &str, change: &Change) -> bool {
         let Ok((original, name, full)) = self.place_to_change(path) else { return false };
-        if name != path || Self::read_bytes(&full).ok().as_deref() != Some(change.after.as_bytes()) {
+        if name != path {
             return false;
         }
         match &change.before {
-            Some(before) => self.write_bytes(&full, before.as_bytes(), false).is_ok(),
-            None => Self::single_link(&full) && std::fs::remove_file(&original).is_ok(), // it made it itself
+            Some(before) => Self::read_bytes(&full).ok().as_deref() == Some(change.after.as_bytes())
+                && self.write_bytes(&full, before.as_bytes(), false).is_ok(),
+            None => Self::remove_created(&original, &full, change.after.as_bytes()),
         }
         // (what the model saw is not what there is now: it will have to read it again)
+    }
+
+    fn remove_created(original: &Path, full: &Path, expected: &[u8]) -> bool {
+        // An internal parent link is allowed. A link in place of the file itself
+        // must never turn undo into deletion of its target.
+        let Some(parent) = original.parent().and_then(|p| p.canonicalize().ok()) else { return false };
+        let Some(name) = original.file_name() else { return false };
+        parent.join(name) == full && crate::platform::remove_resolved(full, |file| {
+            Self::read_open(file).ok().as_deref() == Some(expected)
+                && crate::platform::single_link(file).unwrap_or(false)
+        }).is_ok()
     }
 }
 
@@ -1376,6 +1391,55 @@ mod tests {
         assert_eq!(p.get("outside.md"), opened.text);
         std::fs::remove_file(outside).unwrap();
         assert!(f.undo(&step));
+    }
+
+    #[test]
+    fn undo_does_not_remove_a_replacement_entry() {
+        let p = Place::new("undo-replaced");
+        let path = p.0.join("project/README.md").canonicalize().unwrap();
+        let moved = p.0.join("saved.md");
+        let mut checked = false;
+        let result = crate::platform::remove_resolved(&path, |file| {
+            assert_eq!(Root::read_open(file).unwrap(), b"# Title\nText\n");
+            checked = true;
+            // Windows excludes renames. Linux must notice the different inode.
+            if std::fs::rename(&path, &moved).is_ok() {
+                std::fs::write(&path, "replacement").unwrap();
+            }
+            true
+        });
+        assert!(checked);
+        #[cfg(windows)]
+        assert!(result.is_ok() && !path.exists() && !moved.exists());
+        #[cfg(unix)]
+        {
+            assert!(result.is_err());
+            assert_eq!(p.get("project/README.md"), "replacement");
+            assert_eq!(p.get("saved.md"), "# Title\nText\n");
+        }
+    }
+
+    #[test]
+    fn undo_does_not_remove_through_a_swapped_parent() {
+        let p = Place::new("swapped-undo");
+        let project = p.0.join("project");
+        let parent = project.join("docs");
+        link_directory(&parent, &project.join("src"));
+        let f = p.open(true);
+        let (made, _) = run(&f, "write_file", json!({"path":"docs/new.txt", "content":"new"}));
+        let change = made.change.as_ref().unwrap();
+        let (original, _, full) = f.roots[0].place_to_change(&made.path).unwrap();
+        assert_eq!(Root::read_bytes(&full).unwrap(), change.after.as_bytes());
+        p.put("outside/new.txt", "new");
+        std::fs::rename(&parent, project.join("saved")).unwrap();
+        link_directory(&parent, &p.0.join("outside"));
+        assert!(!Root::remove_created(&original, &full, change.after.as_bytes()));
+        assert_eq!(p.get("outside/new.txt"), "new");
+        assert_eq!(p.get("project/src/new.txt"), "new");
+        std::fs::rename(&parent, project.join("other")).unwrap();
+        std::fs::rename(project.join("saved"), &parent).unwrap();
+        assert!(f.undo(&made));
+        assert!(!project.join("src/new.txt").exists());
     }
 
     #[test]

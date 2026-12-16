@@ -157,6 +157,28 @@ pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {
     Ok(info.nNumberOfLinks == 1)
 }
 
+/// Check and mark the same file for deletion, excluding writers and renames.
+pub fn remove_resolved(path: &std::path::Path, matches: impl FnOnce(&std::fs::File) -> bool) -> std::io::Result<()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let file = std::fs::OpenOptions::new().access_mode(FILE_GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let file = check_path(file, path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !matches(&file) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfo,
+            std::ptr::from_ref(&disposition).cast(), std::mem::size_of_val(&disposition) as u32)
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Move within the update folder only if the destination is free.
 pub fn rename_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
