@@ -142,7 +142,7 @@ impl Editor {
             }
             Err(NotSaved::Changed) => self.others = Some(Others::Changed),
             Err(NotSaved::Gone) => self.others = Some(Others::Gone),
-            Err(NotSaved::Failed(e)) => self.problem = Some(e),
+            Err(NotSaved::Failed(e)) => (self.others, self.problem) = (None, Some(e)),
         }
         false
     }
@@ -171,7 +171,7 @@ impl Editor {
         let text = match (self.others, &self.problem) {
             (Some(Others::Changed), _) => t(lang, "file_changed").to_string(),
             (Some(Others::Gone), _) => t(lang, "file_gone").into(),
-            (_, Some(e)) => t(lang, "file_not_saved").replace("{error}", e),
+            (_, Some(e)) => t(lang, "file_not_saved").replace("{error}", &crate::i18n::reason(lang, e)),
             _ if self.next.is_some() => t(lang, "file_unsaved").into(),
             _ => return (0.0, false),
         };
@@ -235,6 +235,7 @@ impl Editor {
                 Locked::Shape => "file_locked_shape",
                 Locked::Size => "file_locked_size",
                 Locked::Own => "file_locked_own",
+                Locked::Linked => "file_locked_linked",
             };
             let label = egui::Label::new(RichText::new(t(lang, "file_read_only")).size(12.5).color(fg3())).selectable(false);
             right.add(label).on_hover_text(t(lang, hint));

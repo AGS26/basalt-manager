@@ -135,6 +135,7 @@ pub enum Locked {
     Size,
     /// Of git, or of this program.
     Own,
+    Linked,
 }
 
 #[derive(Debug, PartialEq)]
@@ -600,6 +601,10 @@ impl Root {
         String::from_utf8(bytes).map_err(|_| format!("error: {name} is not UTF-8, so it cannot be changed"))
     }
 
+    fn single_link(path: &Path) -> bool {
+        std::fs::File::open(path).and_then(|f| crate::platform::single_link(&f)).unwrap_or(false)
+    }
+
     fn open_file(&self, path: &str) -> Result<Opened, Unreadable> {
         let (full, _) = self.place(path).map_err(|_| Unreadable::Missing)?;
         let about = std::fs::metadata(&full).ok().filter(|m| m.is_file()).ok_or(Unreadable::Missing)?;
@@ -611,6 +616,7 @@ impl Root {
         let shape = Shape::of(&bytes);
         let locked = match () {
             _ if self.place_to_change(path).is_err() => Some(Locked::Own),
+            _ if !Self::single_link(&full) => Some(Locked::Linked),
             _ if shape.bytes(&text) != bytes => Some(Locked::Shape),
             _ if bytes.len() > MAX_EDIT => Some(Locked::Size),
             _ => None,
@@ -827,14 +833,27 @@ impl Root {
     }
 
     /// Creating a file must fail if there is already an entry, even a dangling link.
-    fn write_bytes(full: &Path, bytes: &[u8], new: bool) -> std::io::Result<()> {
-        use std::io::Write;
+    fn open_to_write(full: &Path, new: bool) -> std::io::Result<std::fs::File> {
         if new {
             if let Some(dir) = full.parent() {
                 std::fs::create_dir_all(dir)?;
             }
         }
-        std::fs::OpenOptions::new().write(true).create_new(new).truncate(!new).open(full)?.write_all(bytes)
+        // A canonical path cannot reveal another name outside the project.
+        // Check the open file before truncating it, even on a forced save.
+        let file = std::fs::OpenOptions::new().write(true).create_new(new).open(full)?;
+        if !new {
+            if !crate::platform::single_link(&file)? {
+                return Err(std::io::Error::other("multiple hard links"));
+            }
+            file.set_len(0)?;
+        }
+        Ok(file)
+    }
+
+    fn write_bytes(full: &Path, bytes: &[u8], new: bool) -> std::io::Result<()> {
+        use std::io::Write;
+        Self::open_to_write(full, new)?.write_all(bytes)
     }
 
     /// Writes it, with a copy of how it was the first time.
@@ -846,9 +865,16 @@ impl Root {
         if before.as_deref() == Some(&after) {
             return Err(format!("error: {name} would stay as it is"));
         }
-        if before.is_some() && !self.state().copied.iter().any(|c| c == name) {
+        if let Some(original) = before.as_ref().filter(|_| !self.state().copied.iter().any(|c| c == name)) {
+            use std::io::Write;
+            if !Self::single_link(full) {
+                return Err(format!("error: {name}: multiple hard links"));
+            }
             let copy = self.state().copies.join(name);
-            copy.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::copy(full, &copy)).map_err(failed)?;
+            let permissions = full.metadata().map_err(failed)?.permissions();
+            let mut backup = Self::open_to_write(&copy, !copy.exists()).map_err(failed)?;
+            backup.set_permissions(permissions).map_err(failed)?;
+            backup.write_all(original.as_bytes()).map_err(failed)?;
             self.state().copied.push(name.to_string());
         }
         Self::write_bytes(full, after.as_bytes(), before.is_none()).map_err(failed)?;
@@ -863,7 +889,7 @@ impl Root {
         }
         match &change.before {
             Some(before) => Self::write_bytes(&full, before.as_bytes(), false).is_ok(),
-            None => std::fs::remove_file(&full).is_ok(), // it made it itself
+            None => Self::single_link(&full) && std::fs::remove_file(&full).is_ok(), // it made it itself
         }
         // (what the model saw is not what there is now: it will have to read it again)
     }
@@ -1214,6 +1240,49 @@ mod tests {
         assert!(!p.0.join("project/new.txt").exists());
         assert_eq!(p.get("other/project/new.txt"), "same");
         assert_eq!(p.get("project/project/new.txt"), "same");
+    }
+
+    #[test]
+    fn hard_links_are_read_only() {
+        let p = Place::new("hard-links");
+        let f = p.open(true);
+        let path = "README.md";
+        let full = p.0.join("project/README.md");
+        let (step, _) = run(&f, "replace", json!({"path": path, "old": "Text", "new": "Edited"}));
+        let opened = f.open_file(path).unwrap();
+        assert_eq!(opened.locked, None);
+        let outside = p.0.join("outside.md");
+        std::fs::hard_link(&full, &outside).unwrap();
+        let (write, _) = run(&f, "write_file", json!({"path": path, "content": "overwrite"}));
+        assert_eq!(p.get("outside.md"), "# Title\nEdited\n");
+        assert!(write.change.is_none());
+        assert!(run(&f, "replace", json!({"path": path, "old": "Edited", "new": "bad"})).0.change.is_none());
+        assert_eq!(f.open_file(path).unwrap().locked, Some(Locked::Linked));
+        for known in [Some(opened.print), None] {
+            assert!(f.save_file(path, "bad", opened.shape, known).is_err());
+        }
+        assert!(!f.undo(&step));
+        assert_eq!(p.get("outside.md"), opened.text);
+        std::fs::remove_file(outside).unwrap();
+        assert!(f.undo(&step));
+    }
+
+    #[test]
+    fn hard_links_block_backups_and_undo_of_new_files() {
+        let p = Place::new("linked-backup");
+        let f = p.open(true);
+        std::fs::create_dir(p.0.join("copies")).unwrap();
+        std::fs::hard_link(p.0.join("secret.txt"), p.0.join("copies/README.md")).unwrap();
+        let (step, _) = run(&f, "replace", json!({"path": "README.md", "old": "Text", "new": "bad"}));
+        assert!(step.change.is_none());
+        assert_eq!(p.get("secret.txt"), "key");
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+
+        let (made, _) = run(&f, "write_file", json!({"path": "new.txt", "content": "new"}));
+        std::fs::hard_link(p.0.join("project/new.txt"), p.0.join("outside.txt")).unwrap();
+        assert!(!f.undo(&made));
+        assert_eq!(p.get("project/new.txt"), "new");
+        assert_eq!(p.get("outside.txt"), "new");
     }
 
     #[test]

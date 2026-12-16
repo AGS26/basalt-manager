@@ -245,6 +245,9 @@ pub fn standard_field_label(path: &str) -> Option<(&'static str, &'static str)> 
 /// Why something failed, when it is told in English by the app itself or by what it uses: the usual reasons, in words anybody
 /// would use. Anything else stays as it is (those of Windows already come in its language).
 pub fn reason(lang: Lang, text: &str) -> String {
+    if text == "multiple hard links" {
+        return t(lang, "file_locked_linked").into();
+    }
     const REASONS: &[(&str, &str, &str)] = &[
         ("unverified runtime folder", "Magma no puede verificar que la carpeta del entorno sea suya", "Magma cannot verify that it owns the runtime folder"),
         ("invalid download file", "el archivo de descarga no es válido", "invalid download file"),
@@ -359,6 +362,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "file_locked_shape" => s!("Guardarlo desde aquí cambiaría su codificación o sus saltos de línea.", "Saving it from here would change its encoding or its line breaks."),
         "file_locked_size" => s!("Es demasiado grande para editarlo aquí.", "It is too large to edit it here."),
         "file_locked_own" => s!("Es de git o de Magma: cambiarlo a mano podría estropearlo.", "It belongs to git or to Magma: changing it by hand could break it."),
+        "file_locked_linked" => s!("Este archivo puede tener otros nombres. Editarlo afectaría a todos ellos.", "This file may have other names. Editing it would affect all of them."),
         "folder_new_letter" => s!("N", "N"),
         "folder_changed_letter" => s!("C", "C"),
         "folder_count_read" => s!("{n} leídos", "{n} read"),

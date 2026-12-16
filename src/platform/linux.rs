@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 
 pub const WINDOW_TITLE: &str = "Magma";
 
+pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink() == 1)
+}
+
 /// Move within the update folder only if the destination is free.
 pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
