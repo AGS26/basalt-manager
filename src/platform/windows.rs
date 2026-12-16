@@ -16,6 +16,17 @@ use windows_sys::Win32::System::Threading::*;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Move within the update folder only if the destination is free.
+pub fn rename_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let path = |p: &std::path::Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    // Both paths come from the program path. Omit MOVEFILE_REPLACE_EXISTING.
+    if unsafe { MoveFileExW(path(from).as_ptr(), path(to).as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s)
         .encode_wide()

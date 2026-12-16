@@ -58,7 +58,7 @@ fn main() {
         None
     };
     if snapshot.is_none() {
-        updater::clean_up();
+        updater::clean_up(&args);
         attach::forget_pasted();
     }
     ui::run(snapshot);

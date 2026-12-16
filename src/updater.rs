@@ -24,7 +24,7 @@ pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const TRUSTED: [&str; 2] = ["https://github.com/AGS26/basalt-manager", "https://github.com/AGS26/magma"];
 const ASSET_SUFFIX: &str = if cfg!(windows) { "-windows-x64.exe" } else { "-linux-x64.AppImage" };
 const LOST: &str = "the program does not know where it is";
-/// Argument of the new version's first start: the PID of the old one, to wait for it.
+/// First start: previous PID, backup timestamp and digest. Older versions only sent the PID.
 pub const AFTER_UPDATE: &str = "--after-update";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -233,25 +233,35 @@ fn verified_update(new: &Path, expected: &str) -> Result<download::Guard, String
 
 fn install(r: &Release) -> Result<(), String> {
     let exe = platform::program_file().ok_or(LOST)?;
-    let (new, old) = (sibling(&exe, "new"), sibling(&exe, "old"));
+    let new = sibling(&exe, "new");
     let _guard = verified_update(&new, &r.file.sha256)?;
+    let pid = std::process::id();
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let old = backup(&exe, pid, stamp);
+    let hash = download::sha256_file(&exe)?;
     swap(&exe, &new, &old)?;
     let mut cmd = Command::new(&exe);
-    cmd.args([AFTER_UPDATE, &std::process::id().to_string()]);
+    cmd.arg(AFTER_UPDATE).arg(pid.to_string()).arg(stamp.to_string()).arg(hash);
     platform::detach(&mut cmd);
-    cmd.spawn().map(|_| ()).map_err(|e| {
-        let _ = swap(&exe, &old, &new);
-        e.to_string()
-    })
+    if let Err(e) = cmd.spawn() {
+        swap(&exe, &old, &new)?;
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+fn backup(exe: &Path, pid: u32, stamp: u128) -> PathBuf {
+    sibling(exe, &format!("old-{pid}-{stamp}"))
 }
 
 /// exe -> old, new -> exe. If the second step fails, the first is undone.
 fn swap(exe: &Path, new: &Path, old: &Path) -> Result<(), String> {
-    std::fs::rename(exe, old).map_err(|e| e.to_string())?;
-    std::fs::rename(new, exe).map_err(|e| {
-        let _ = std::fs::rename(old, exe);
-        e.to_string()
-    })
+    platform::rename_new(exe, old).map_err(|e| e.to_string())?;
+    if let Err(e) = platform::rename_new(new, exe) {
+        platform::rename_new(old, exe).map_err(|err| err.to_string())?;
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// First start after an update: waits for the old version to end (it holds the single-instance lock).
@@ -274,22 +284,35 @@ pub fn wait_for_old(args: &[String]) {
 
 /// Deletes the previous version left by an update, in the background: Windows can keep the file of a process that has
 /// just ended in use for a moment.
-pub fn clean_up() {
-    // (a copy that is not updated did not leave anything, and a file with that name is not its own)
-    let Some(old) = platform::program_file().filter(|_| supported()).map(|exe| sibling(&exe, "old")) else {
+pub fn clean_up(args: &[String]) {
+    let Some(exe) = platform::program_file().filter(|_| supported()) else {
         return;
     };
-    if !old.exists() {
-        return;
-    }
+    let Some((old, hash)) = previous(&exe, args) else { return };
     std::thread::spawn(move || {
         for _ in 0..20 {
-            if std::fs::remove_file(&old).is_ok() {
+            if remove_previous(&old, &hash).is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));
         }
     });
+}
+
+/// Never infer ownership from a filename alone, even on a restart from a legacy updater.
+fn previous(exe: &Path, args: &[String]) -> Option<(PathBuf, String)> {
+    let [flag, pid, stamp, hash] = args else { return None };
+    if flag != AFTER_UPDATE || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((backup(exe, pid.parse().ok()?, stamp.parse().ok()?), hash.clone()))
+}
+
+fn remove_previous(old: &Path, hash: &str) -> std::io::Result<()> {
+    if old.symlink_metadata()?.is_file() && download::sha256_file(old).map_err(std::io::Error::other)? == hash {
+        std::fs::remove_file(old)?;
+    }
+    Ok(())
 }
 
 /// Debug builds with `--snapshot`: `MAGMA_UPDATE_DEMO=available|downloading|ready` shows that state.
@@ -373,10 +396,50 @@ mod tests {
         let hash = download::sha256_file(&new).unwrap();
         let guard = verified_update(&new, &hash).unwrap();
         assert!(verified_update(&new, &hash).is_err());
+        std::fs::write(&old, "personal").unwrap();
+        assert!(swap(&exe, &new, &old).is_err());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "personal");
+        let old = backup(&exe, 123, 456);
         swap(&exe, &new, &old).unwrap();
-        drop(guard);
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "2");
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "1");
+        // A failed launch rolls back, without overwriting a file that appeared in the meantime.
+        std::fs::write(&new, "unrelated").unwrap();
+        assert!(swap(&exe, &old, &new).is_err());
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "unrelated");
+        std::fs::remove_file(&new).unwrap();
+        swap(&exe, &old, &new).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "2");
+        drop(guard);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn restart_removes_only_the_matching_backup() {
+        let d = std::env::temp_dir().join(format!("magma-test-restart-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let exe = d.join("Magma.AppImage");
+        let personal = sibling(&exe, "old");
+        let new = sibling(&exe, "new");
+        let old = backup(&exe, 123, 456);
+        std::fs::write(&personal, "personal").unwrap();
+        std::fs::write(&exe, "1").unwrap();
+        std::fs::write(&new, "2").unwrap();
+        let args = [AFTER_UPDATE.into(), "123".into(), "456".into(), download::sha256_file(&exe).unwrap()];
+        swap(&exe, &new, &old).unwrap();
+        assert!(previous(&exe, &[]).is_none());
+        assert!(previous(&exe, &args[..2]).is_none());
+        let (path, hash) = previous(&exe, &args).unwrap();
+        assert_eq!(path, old);
+        std::fs::write(&old, "changed").unwrap();
+        remove_previous(&path, &hash).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "changed");
+        std::fs::write(&old, "1").unwrap();
+        remove_previous(&path, &hash).unwrap();
+        assert!(!old.exists());
+        assert_eq!(std::fs::read_to_string(&personal).unwrap(), "personal");
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "2");
         let _ = std::fs::remove_dir_all(d);
     }
 }

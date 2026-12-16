@@ -14,6 +14,21 @@ use std::time::{Duration, Instant};
 
 pub const WINDOW_TITLE: &str = "Magma";
 
+/// Move within the update folder only if the destination is free.
+pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    let result = unsafe {
+        libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE)
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn no_window(_cmd: &mut Command) {}
 
 /// In a session of its own: it does not end with the terminal that Magma was opened from.
