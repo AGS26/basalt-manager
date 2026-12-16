@@ -975,7 +975,7 @@ impl BasaltApp {
             }
             Err(e) => {
                 (run.undoing, run.undone) = (false, None);
-                run.status = Status::Failed(format!("{}: {e}", t(self.lang, "models_delete_failed")));
+                run.status = Status::Failed(format!("{}: {}", t(self.lang, "models_delete_failed"), crate::i18n::reason(self.lang, &e)));
             }
         }
         ctx.request_repaint();

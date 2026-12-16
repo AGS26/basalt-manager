@@ -503,6 +503,7 @@ mod tests {
         // half way: Basalt is there, the model is not complete
         let exe = if cfg!(windows) { "basalt.exe" } else { "basalt" };
         write(&format!("basalt-v0.7.3-windows-x64/bin/{exe}"));
+        versions::Env::of(&cfg).writable().unwrap();
         write("env/cuda/a.dll");
         write("models/New.basalt.abababab.part");
         write("logs/basalt-1.log");
@@ -519,6 +520,11 @@ mod tests {
         left.sort();
         assert_eq!(left, ["models", "notes.txt"]);
         assert!(home.join("models/Other.basalt").is_file() && !home.join("models/New.basalt.abababab.part").exists());
+
+        // An unrelated environment can appear between choosing the folder and cancelling.
+        write("env/tmp/user");
+        undo(&cfg).unwrap();
+        assert_eq!(std::fs::read(home.join("env/tmp/user")).unwrap(), b"12345");
 
         // where there was a Basalt, only the model goes
         write(&format!("basalt-v0.7.3-windows-x64/bin/{exe}"));

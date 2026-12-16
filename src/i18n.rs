@@ -246,6 +246,7 @@ pub fn standard_field_label(path: &str) -> Option<(&'static str, &'static str)> 
 /// would use. Anything else stays as it is (those of Windows already come in its language).
 pub fn reason(lang: Lang, text: &str) -> String {
     const REASONS: &[(&str, &str, &str)] = &[
+        ("unverified runtime folder", "Magma no puede verificar que la carpeta del entorno sea suya", "Magma cannot verify that it owns the runtime folder"),
         ("SHA-256 mismatch", "el archivo descargado no es el publicado", "the downloaded file is not the published one"),
         ("closed early", "se ha cortado la conexión", "the connection was cut"),
         ("Dns Failed", "no hay conexión a Internet", "there is no Internet connection"),
