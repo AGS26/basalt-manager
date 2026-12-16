@@ -63,28 +63,72 @@ pub fn basalt_root(
 }
 
 /// Follow only Basalt processes. An unrelated child cuts off its entire branch.
-pub fn basalt_tree(root: u32, procs: &[ProcInfo], owned: impl Fn(u32) -> bool) -> Vec<u32> {
-    let mut ids = Vec::new();
-    if root == 0 || !owned(root) {
-        return ids;
+pub fn basalt_tree<T>(root: u32, procs: &[ProcInfo], open: impl Fn(u32) -> Option<T>) -> Vec<(u32, T)> {
+    if root == 0 {
+        return Vec::new();
     }
-    ids.push(root);
+    let Some(target) = open(root) else { return Vec::new() };
+    let mut targets = vec![(root, target)];
     let mut i = 0;
-    while i < ids.len() {
-        let id = ids[i];
+    while i < targets.len() {
+        let id = targets[i].0;
         for p in procs.iter().filter(|p| p.ppid == id) {
-            if p.pid != 0 && !ids.contains(&p.pid) && owned(p.pid) {
-                ids.push(p.pid);
+            if p.pid != 0 && !targets.iter().any(|t| t.0 == p.pid) {
+                if let Some(target) = open(p.pid) {
+                    targets.push((p.pid, target));
+                }
             }
         }
         i += 1;
     }
-    ids
+    targets
+}
+
+pub fn original_target<T>(targets: &[(u32, T)], pid: u32, alive: impl Fn(&T) -> bool) -> Option<&T> {
+    let (_, target) = targets.iter().find(|t| t.0 == pid)?;
+    alive(target).then_some(target)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_keeps_the_original_processes_across_unload() {
+        use std::cell::Cell;
+        let procs = [ProcInfo { pid: 12, ppid: 11 }, ProcInfo { pid: 13, ppid: 11 }];
+        // Even another instance of the same executable would pass an ownership check.
+        let current = Cell::new([Some(1), Some(2), Some(3)]);
+        let open = |pid: u32| current.get()[(pid - 11) as usize];
+        let targets = basalt_tree(11, &procs, open);
+        let stop = || {
+            let closing = basalt_tree(11, &procs, |pid| {
+                original_target(&targets, pid, |target| open(pid) == Some(*target))
+            });
+            closing.into_iter().rev().map(|(_, target)| *target).collect::<Vec<_>>()
+        };
+        assert_eq!(stop(), [3, 2, 1]);
+        current.set([Some(1), Some(4), None]);
+        assert_eq!(stop(), [1]);
+        current.set([Some(5), Some(2), Some(3)]);
+        assert!(stop().is_empty());
+    }
+
+    #[test]
+    fn stop_target_tracks_a_child_until_exit() {
+        use std::process::{Command, Stdio};
+        #[cfg(windows)]
+        let mut cmd = Command::new("more.com");
+        #[cfg(target_os = "linux")]
+        let mut cmd = Command::new("cat");
+        no_window(&mut cmd);
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let target = StopTarget::open(child.id()).unwrap();
+        assert!(target.alive());
+        assert!(target.kill());
+        assert!(!child.wait().unwrap().success());
+        assert!(!target.alive());
+    }
 
     #[test]
     fn shared_directory_does_not_authorize_the_shell() {
@@ -97,9 +141,9 @@ mod tests {
         assert_eq!(root(13), None);
         assert_eq!(root(14), None);
         let top = root(12).unwrap();
-        let tree = |id| basalt_tree(id, &procs, |pid| engine(pid) || server(pid));
-        assert_eq!(tree(10), Vec::<u32>::new());
-        assert_eq!(tree(11), [11, 12, 16]);
+        let tree = |id| basalt_tree(id, &procs, |pid| (engine(pid) || server(pid)).then_some(()));
+        assert!(tree(10).is_empty());
+        assert_eq!(tree(11), [(11, ()), (12, ()), (16, ())]);
         assert_eq!(top, if cfg!(windows) { 11 } else { 12 });
     }
 

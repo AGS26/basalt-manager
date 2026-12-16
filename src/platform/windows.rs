@@ -3,6 +3,7 @@
 use super::ProcInfo;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -185,15 +186,20 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
-pub fn kill(pid: u32) -> bool {
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if h.is_null() {
-            return false;
-        }
-        let ok = TerminateProcess(h, 1) != 0;
-        CloseHandle(h);
-        ok
+pub struct StopTarget(OwnedHandle);
+
+impl StopTarget {
+    pub fn open(pid: u32) -> Option<Self> {
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+        (!h.is_null()).then(|| Self(unsafe { OwnedHandle::from_raw_handle(h) }))
+    }
+
+    pub fn alive(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
+
+    pub fn kill(&self) -> bool {
+        unsafe { TerminateProcess(self.0.as_raw_handle(), 1) != 0 }
     }
 }
 

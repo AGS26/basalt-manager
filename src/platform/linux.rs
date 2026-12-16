@@ -3,6 +3,7 @@
 use super::{wayland, ProcInfo};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -184,8 +185,26 @@ pub fn font_file(name: &str) -> Option<PathBuf> {
     fonts.get(name).cloned()
 }
 
-pub fn kill(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, libc::SIGKILL) == 0 }
+pub struct StopTarget(OwnedFd);
+
+impl StopTarget {
+    pub fn open(pid: u32) -> Option<Self> {
+        // Never fall back to a numeric PID on kernels without pidfds.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        (fd >= 0).then(|| Self(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
+    }
+
+    pub fn alive(&self) -> bool {
+        let mut fd = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut fd, 1, 0) == 0 }
+    }
+
+    pub fn kill(&self) -> bool {
+        unsafe {
+            libc::syscall(libc::SYS_pidfd_send_signal, self.0.as_raw_fd(), libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(), 0u32) == 0
+        }
+    }
 }
 
 /// PID listening on the port: socket inode from /proc/net/tcp{,6}, then a search in /proc/*/fd.

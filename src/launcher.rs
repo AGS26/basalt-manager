@@ -189,9 +189,29 @@ pub fn stop(
         return r;
     }
     let Some(top) = top else { return r };
+    // Pin each process before checking ownership. A PID can change hands during unload.
+    let owned = |pid| if pid == top {
+        platform::basalt_root(Some(pid), None, &procs, &engine, &server) == Some(top)
+    } else {
+        engine(pid) || server(pid)
+    };
+    let targets = platform::basalt_tree(top, &procs, |pid| {
+        let target = platform::StopTarget::open(pid)?;
+        (owned(pid) && target.alive()).then_some(target)
+    });
+    let original = |pid| platform::original_target(&targets, pid, platform::StopTarget::alive);
+    if original(listener.unwrap_or(top)).is_none() {
+        r.foreign = true;
+        return r;
+    }
     r.was_running = true;
 
-    if listener.is_some() {
+    if let Some(pid) = listener {
+        let listening = || platform::listener_pid(port) == Some(pid) && original(pid).is_some();
+        if !listening() {
+            r.foreign = true;
+            return r;
+        }
         progress(StopStage::Unloading);
         let model = api::health(cfg).model;
         let start = Instant::now();
@@ -200,6 +220,9 @@ pub fn stop(
             let h = api::health(cfg);
             if h.reachable && (h.loading == Some(true) || h.starting) {
                 r.loading = true;
+                break;
+            }
+            if !listening() {
                 break;
             }
             match api::unload(cfg, model.as_deref()) {
@@ -217,7 +240,7 @@ pub fn stop(
         if r.unloaded {
             // the engine exits and saves its profile: wait until the model shows as unloaded
             let t0 = Instant::now();
-            while t0.elapsed() < Duration::from_secs(30) && api::health(cfg).loaded == Some(true) {
+            while t0.elapsed() < Duration::from_secs(30) && listening() && api::health(cfg).loaded == Some(true) {
                 std::thread::sleep(Duration::from_millis(500));
             }
             std::thread::sleep(Duration::from_secs(1));
@@ -227,23 +250,15 @@ pub fn stop(
     if !r.loading {
         progress(StopStage::Closing);
     }
-    let procs = platform::processes();
-    let mut ids = platform::basalt_tree(top, &procs, |pid| {
-        if pid == top {
-            platform::basalt_root(Some(pid), None, &procs, &engine, &server) == Some(top)
-        } else {
-            engine(pid) || server(pid)
-        }
-    });
-    ids.reverse(); // children first
-    for id in &ids {
-        if platform::kill(*id) {
+    let closing = platform::basalt_tree(top, &platform::processes(), |pid| original(pid).filter(|_| owned(pid)));
+    for (_, target) in closing.iter().rev() {
+        if target.kill() {
             r.killed += 1;
         }
     }
     // closed with the model in memory, the system takes some time to take it back
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(15) && platform::processes().iter().any(|p| ids.contains(&p.pid)) {
+    while t0.elapsed() < Duration::from_secs(15) && closing.iter().any(|(_, target)| target.alive()) {
         std::thread::sleep(Duration::from_millis(100));
     }
     progress(StopStage::Closing);
