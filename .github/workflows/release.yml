@@ -59,12 +59,13 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --release --locked
 
-      # what the updater downloads: src/updater.rs looks for *-linux-x64.AppImage
+      # what the updater downloads: src/updater.rs looks for *-linux-x64.AppImage. No version in the name: it keeps it when
+      # it updates itself, and releases/latest/download/magma-linux-x64.AppImage always gives the latest one
       - name: Package
         run: |
           mkdir dist
-          sh packaging/appimage.sh target/release/Magma "dist/magma-$TAG-linux-x64.AppImage"
-          APPIMAGE_EXTRACT_AND_RUN=1 "dist/magma-$TAG-linux-x64.AppImage" --version
+          sh packaging/appimage.sh target/release/Magma dist/magma-linux-x64.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 dist/magma-linux-x64.AppImage --version
 
       - uses: actions/upload-artifact@v7
         with:

@@ -22,7 +22,7 @@ Install it, get a model that fits your computer, find its fastest settings and c
 ## What it does
 
 - **Installs Basalt from scratch.** It checks whether your computer can run it, suggests a model and leaves Basalt running, all
-  in one folder. No administrator rights, and nothing installed in Windows except the shortcuts you ask for. [More](#first-installation)
+  in one folder. No administrator rights, and nothing installed in the system except the shortcuts you ask for. [More](#first-installation)
 - **Downloads models** from Hugging Face, and says which ones fit in your computer and why. [More](#downloading-models)
 - **Starts and stops Basalt** with one button, and shows what it is doing while it loads.
 - **Shows the memory before you start**: what goes on the GPU, in RAM and on the SSD with the settings you have chosen.
@@ -37,11 +37,11 @@ In English and Spanish, dark or light, with other colors for color blindness. Up
 repository keeps that name.
 
 **You need** Windows 10 (1903) or 11, or Linux (x64, beta: see [below](#linux)), an NVIDIA Blackwell card (the RTX 50 series or the
-professional ones of its generation) with driver 580 or later, and a processor with AVX2.
+professional ones of its generation) with driver 580 or later (580.95.05 on Linux), and a processor with AVX2.
 
 ## Getting started
 
-(On Windows; [Linux](#linux) has its own file.)
+(On Windows; [Linux](#linux) has its own download.)
 
 1. Download the portable zip of the [latest release](https://github.com/AGS26/basalt-manager/releases/latest) and unzip it
    wherever you like (a folder you can write to, so that it can update itself), or build it (below). The executable is not
@@ -55,16 +55,21 @@ that is not on your `PATH`, add it to `env_path_prepend` in `magma.json`.
 
 ### Linux
 
-It is a beta, and does the same as on Windows. Download the `.AppImage` of the
-[latest release](https://github.com/AGS26/basalt-manager/releases/latest), leave it in a folder you can write to (so that it can
-update itself), make it executable (`chmod +x`, or in its properties) and open it.
+It is a beta, and does the same as on Windows. Download
+[`magma-linux-x64.AppImage`](https://github.com/AGS26/basalt-manager/releases/latest/download/magma-linux-x64.AppImage) from the
+latest release, leave it in a folder you can write to (so that it can update itself), make it executable (`chmod +x`, or in its
+properties) and open it. It keeps its name when it updates itself.
 
 - **It has been used only on KDE Plasma 6 with Wayland** (CachyOS). On GNOME, Hyprland, other desktops and X11 **it has not been
   tested**: it should open, install Basalt and chat, but something may fail there. If you try it, [say how it goes](https://github.com/AGS26/basalt-manager/issues).
+- No AppImage manager is needed: the first installation can put Magma in the applications menu. If you use one, such as
+  Gear Lever, it works too.
+- If it does not open, install `fuse3` from your distribution (`libfuse2` is not needed), or open it with
+  `--appimage-extract-and-run`.
 - The tray, and opening Magma when you sign in, are only for Plasma with Wayland. Elsewhere, closing the window closes Magma, and
   Basalt can go on running.
-- Basalt needs glibc 2.38 or later (Ubuntu 24.04, Fedora 39, Debian 13…) and driver 580.95.05 or later. The first installation
-  checks both.
+- Basalt needs glibc 2.38 or later (Ubuntu 24.04, Fedora 39, Debian 13…) and driver 580.95.05 or later, but not a 615 before
+  615.71.09: with those, Basalt repeats its reply without end. The first installation checks all of it.
 - The chat cannot take photos with the camera on Linux.
 
 ### First installation
@@ -78,7 +83,7 @@ would be read from the SSD. If not, one of Basalt's author that fits whole, or t
 It depends on the memory free at that moment, and you can choose another.
 
 Two more pages ask how you want to use Magma, with the simple or the detailed window, and whether you want shortcuts on the
-desktop and in the start menu, or Magma in the tray when Windows starts. All of it can be changed later in the settings. The total
+desktop and in the start menu (the applications menu on Linux), or Magma in the tray when you sign in. All of it can be changed later in the settings. The total
 to download is shown before you accept.
 
 After that it goes on by itself: Basalt, Python and CUDA (about 580 MB), the model, its settings (those of **Automatic settings**) and a first
@@ -87,11 +92,11 @@ not repeated. *Cancel…* deletes what it downloaded, and nothing else in the fo
 
 | In the folder | What it is |
 |---|---|
-| `basalt-vX.Y.Z-windows-x64` | Basalt, one folder per version |
+| `basalt-vX.Y.Z-windows-x64` (`-linux-x64` on Linux) | Basalt, one folder per version |
 | `env` | [Its Python and CUDA](#versions-of-basalt) |
 | `models`, `logs`, `*.prof` | Models, Basalt's output and what it learns about each model |
 
-If port 8080 is taken, the next free one is used. If Windows may run short of virtual memory with the chosen model, the window
+If port 8080 is taken, the next free one is used. On Windows, if it may run short of virtual memory with the chosen model, the window
 says so: Basalt locks RAM, which counts for the page file too. The app does not change it.
 
 ## The chat
@@ -237,15 +242,15 @@ use Basalt, then the highlights.
 - **Changing** is automatic if Basalt is stopped and the new version takes all your settings. If not, it waits with a **Use**
   button, which restarts Basalt after asking. Going back is the same button on the old version: settings are kept.
 - **Python and CUDA.** A Basalt release brings neither. They are kept once for all the versions in `env`, beside them, and
-  nothing is installed in Windows:
+  nothing is installed in the system:
 
   | In `env` | What it is | Download |
   |---|---|---|
-  | `uv-*.exe` | [uv](https://docs.astral.sh/uv/), the tool Basalt's documentation uses to make its Python environment | 16 MB |
+  | `uv-*` | [uv](https://docs.astral.sh/uv/), the tool Basalt's documentation uses to make its Python environment | 16 MB |
   | `python` | A private Python | 22 MB |
   | `packages-*` | The packages a version pins (`uv.lock` or `requirements.txt`). Another set gets another folder, so the previous version keeps working | 21 MB |
   | `cuda` | cuBLAS and the CUDA runtime, from NVIDIA's packages on PyPI | 436 MB |
-  | `msvc` | Only if Windows does not have it: the Visual C++ runtime, without which Basalt does not start. Microsoft's own files, from the `msvc-runtime` package on PyPI | 2 MB |
+  | `msvc` | Only on Windows, if it does not have it: the Visual C++ runtime, without which Basalt does not start. Microsoft's own files, from the `msvc-runtime` package on PyPI | 2 MB |
 
   What you already have is used: a version with its own `.venv` keeps it, and CUDA libraries found inside a version are
   shared without downloading or copying them (hard links, so they stay if that version is deleted).
@@ -273,7 +278,8 @@ The app hard-codes as little as possible about Basalt beyond its most stable sur
 ## Configuration file
 
 The configuration is saved as `magma.json` next to the executable if that file or `portable.txt` exists there
-(portable mode; the zip includes `portable.txt`; settings saved as `basalt-manager.json` by older versions are copied), otherwise in the user configuration folder (`%APPDATA%\magma\`). See
+(portable mode; the zip includes `portable.txt`; settings saved as `basalt-manager.json` by older versions are copied), otherwise in the user configuration folder (`%APPDATA%\magma\` on Windows, `~/.config/magma/` on Linux). On Linux the
+executable is the AppImage, so `portable.txt` goes beside it. See
 [`magma.example.json`](magma.example.json) for a complete example.
 
 | Key | Meaning |
