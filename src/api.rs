@@ -64,17 +64,10 @@ pub fn health(cfg: &Config) -> Health {
         h.reachable = true;
         return h;
     }
-    // Plan B: the OpenAI endpoint. If it answers, the server is up even if we know nothing else.
-    match with_key(cfg, a.get(&format!("{base}/v1/models"))).call() {
-        Ok(_) => Health {
-            reachable: true,
-            ..Default::default()
-        },
-        Err(ureq::Error::Status(..)) => Health {
-            reachable: true,
-            ..Default::default()
-        },
-        Err(_) => Health::default(),
+    // Any HTTP response, including 401, proves reachability. Never send a key to discover a server.
+    Health {
+        reachable: matches!(a.get(&format!("{base}/v1/models")).call(), Ok(_) | Err(ureq::Error::Status(..))),
+        ..Default::default()
     }
 }
 
@@ -425,6 +418,43 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_field(&v, &f, true), "—");
+    }
+
+    #[test]
+    fn discovery_keeps_the_key_for_authenticated_requests() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = listener.local_addr().unwrap().port().to_string();
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (code, body) in [
+                ("200 OK", "{}"),
+                ("401 Unauthorized", ""),
+                ("200 OK", r#"{"loaded":true}"#),
+                ("200 OK", r#"{"data":[]}"#),
+                ("200 OK", "{}"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut headers = String::new();
+                let mut reader = BufReader::new(&stream);
+                while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+                requests.push(headers.to_ascii_lowercase());
+                write!(stream, "HTTP/1.1 {code}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+            requests
+        });
+        let unknown = health(&cfg);
+        assert!(unknown.reachable && !unknown.is_basalt());
+        assert_eq!(unknown.loaded, None);
+        assert_eq!(health(&cfg).loaded, Some(true));
+        assert!(abilities(&cfg, "model").is_some());
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("get /v1/models "));
+        assert!(requests[..3].iter().all(|r| !r.contains("authorization:")));
+        assert!(requests[3].starts_with("get /v1/models "));
+        assert!(requests[3..].iter().all(|r| r.contains("authorization: bearer dummy\r\n")));
     }
 
     #[test]

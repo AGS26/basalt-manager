@@ -252,6 +252,17 @@ fn just_now(at: Option<Instant>) -> bool {
     at.is_some_and(|t| t.elapsed() < Duration::from_secs(15))
 }
 
+/// Running and idle enable automatic requests for status and model capabilities with the configured key.
+fn server_health(cfg: &Config, h: Health) -> Health {
+    if h.reachable && !h.is_basalt() {
+        let unconfigured = cfg.basalt_dir.trim().is_empty() && cfg.executable.trim().is_empty();
+        if unconfigured || (!h.starting && cfg.api_key().is_some()) {
+            return Health::default();
+        }
+    }
+    h
+}
+
 /// What Basalt is doing, from what it answers and its process. `recent`: it was started, or was still loading, a moment ago.
 /// When a load fails Basalt goes on answering for some seconds that nothing is loaded, and then ends: that is not a model
 /// that was unloaded, and taking it for one hid the reason.
@@ -402,11 +413,7 @@ impl Worker {
     fn poll(&mut self) {
         self.polled = Some(Instant::now());
         let cfg = self.cfg();
-        let mut h = api::health(&cfg);
-        // the port is a common one: without Basalt here, what answers is usually another program
-        if cfg.basalt_dir.trim().is_empty() && cfg.executable.trim().is_empty() && !h.is_basalt() {
-            h = Health::default();
-        }
+        let h = server_health(&cfg, api::health(&cfg));
         let mut exited = false;
         if let Some(c) = self.child.as_mut() {
             if let Ok(Some(_)) = c.try_wait() {
@@ -681,6 +688,18 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_server_cannot_trigger_authenticated_polling() {
+        let mut cfg = Config::default();
+        cfg.executable = "basalt".into();
+        let unknown = Health { reachable: true, ..Default::default() };
+        assert!(server_health(&cfg, unknown.clone()).reachable);
+        cfg.extra_args.push("--api-key=dummy".into());
+        assert!(!server_health(&cfg, unknown.clone()).reachable);
+        assert!(server_health(&cfg, Health { starting: true, ..unknown.clone() }).starting);
+        assert!(server_health(&cfg, Health { loaded: Some(true), ..unknown }).reachable);
+    }
 
     #[test]
     fn a_restart_is_not_a_stop() {
