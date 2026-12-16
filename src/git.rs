@@ -1,5 +1,5 @@
 //! The git of a folder, through the `git` program of the computer: how it is, starting it, changing the branch and saving
-//! the changes. Only what is inside the folder: it may be a part of something bigger. Nothing here is in the hands of the
+//! the changes. Status and commits cover only the folder. Switching affects the whole repository. Nothing here is in the hands of the
 //! model, which cannot write in `.git` either.
 
 use crate::folder::shown;
@@ -169,9 +169,22 @@ pub fn commit(dir: &Path, message: &str) -> Result<(), String> {
     git(dir, args).map(|_| ())
 }
 
-/// Git refuses if it would lose something that is not in a commit.
-pub fn switch(dir: &Path, branch: &str) -> Result<(), String> {
-    git(dir, &["switch", branch]).map(|_| ())
+#[derive(Debug, PartialEq)]
+pub struct Confirmation {
+    pub branch: String,
+    pub root: String,
+}
+
+/// Return the scope to confirm without switching. Check it again when the user answers.
+pub fn switch(dir: &Path, branch: &str, confirmed: Option<&Confirmation>) -> Result<Option<Confirmation>, String> {
+    if git(dir, &["rev-parse", "--show-prefix"])? != "\n" || confirmed.is_some() {
+        let root = git(dir, &["rev-parse", "--show-toplevel"])?;
+        let request = Confirmation { branch: branch.into(), root: root.strip_suffix('\n').unwrap_or(&root).into() };
+        if confirmed != Some(&request) {
+            return Ok(Some(request));
+        }
+    }
+    git(dir, &["switch", "--", branch]).map(|_| None)
 }
 
 #[cfg(test)]
@@ -273,10 +286,18 @@ mod tests {
         let first = s.branch;
         commit(&dir, "a").unwrap();
         git(&dir, &["branch", "old", "HEAD~2"]).unwrap();
+        let part = dir.join("part");
+        let request = switch(&part, "old", None).unwrap().unwrap();
+        let stale = Confirmation { branch: "old".into(), root: "another repository".into() };
+        assert_eq!(switch(&part, "old", Some(&stale)).unwrap().as_ref(), Some(&request));
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "2");
         put("a.txt", "3");
-        assert!(switch(&dir, "old").is_err() && look(&dir).branch == first);
+        assert!(switch(&dir, "old", None).is_err() && look(&dir).branch == first);
         commit(&dir, "b").unwrap();
-        switch(&dir, "old").unwrap();
+        assert!(switch(&part, "old", Some(&request)).unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "1");
+        assert!(switch(&dir, &first, None).unwrap().is_none());
+        assert!(switch(&dir, "old", None).unwrap().is_none());
         let s = look(&dir);
         assert!(s.branch == "old" && s.branches.len() == 2);
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "1");

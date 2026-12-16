@@ -378,6 +378,8 @@ pub struct UiPrefs {
     pub simple: bool,
     /// Name of the first branch when git is started from the chat. Empty: the one git has set.
     pub git_branch: String,
+    /// Ask before switching the entire repository from a subfolder. Otherwise block it.
+    pub git_switch_from_subfolder: bool,
 }
 
 impl Default for UiPrefs {
@@ -402,6 +404,7 @@ impl Default for UiPrefs {
             color_blind: false,
             simple: false,
             git_branch: String::new(),
+            git_switch_from_subfolder: false,
         }
     }
 }

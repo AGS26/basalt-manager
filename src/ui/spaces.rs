@@ -32,9 +32,10 @@ struct Told {
     result: Option<Result<Done, String>>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 enum Done {
     Started,
+    Confirm(git::Confirmation),
     Switched,
     Committed,
 }
@@ -115,6 +116,7 @@ pub(super) struct Commit {
 
 /// A question that waits for an answer, over the conversation.
 pub(super) enum Question {
+    Switch(PathBuf, git::Confirmation),
     /// Basalt is going to start with this model and this context: what to do with the conversation.
     Model { path: String, context: u64, used: u64 },
     /// An exported chat that takes almost all the context.
@@ -505,7 +507,7 @@ impl ChatView {
         self.repo_at = self.repo_at.min(paths.len() - 1);
         let dir = PathBuf::from(&paths[self.repo_at]);
         if self.repo.as_ref().is_none_or(|r| r.dir != dir) {
-            self.repo = Some(Repo::new(dir));
+            self.repo = Some(Repo::new(dir.clone()));
         }
         let Some(repo) = &mut self.repo else { return };
         let told = repo.told.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -526,6 +528,13 @@ impl ChatView {
             ctx.request_repaint_after(EVERY);
         }
         match result {
+            Some(Ok(Done::Confirm(request))) => {
+                if !self.ctrl.config().ui.git_switch_from_subfolder {
+                    self.refused = Some(self.t("git_switch_blocked").into());
+                } else if self.question.is_none() && !self.busy() {
+                    self.question = Some(Question::Switch(dir, request));
+                }
+            }
             Some(Ok(done)) => {
                 if done == Done::Committed {
                     self.commit = Commit::default();
@@ -709,8 +718,12 @@ impl ChatView {
         } else if copy {
             crate::ui::copy(&ctx, &state.branch);
         } else if let Some(branch) = switch {
-            self.git_do(&ctx, move |dir| git::switch(dir, &branch).map(|_| Done::Switched));
+            self.switch_branch(&ctx, branch, None);
         }
+    }
+
+    pub(super) fn switch_branch(&mut self, ctx: &egui::Context, branch: String, confirmed: Option<git::Confirmation>) {
+        self.git_do(ctx, move |dir| git::switch(dir, &branch, confirmed.as_ref()).map(|ask| ask.map_or(Done::Switched, Done::Confirm)));
     }
 
     // ------------------------------------------------------------------------------------------------ the line
@@ -834,6 +847,11 @@ impl ChatView {
         let fill = |key: &str, used: u64, total: u64| t(lang, key).replace("{used}", &tokens(used, lang)).replace("{total}", &tokens(total, lang)).replace("{part}", &part(used, total));
         // title, text, the main button and whether it can be used, and the other one
         let (title, text, main, can, other) = match question {
+            Question::Switch(_, request) => {
+                let text = t(lang, "git_switch_confirm").replace("{root}", &request.root).replacen("{branch}", &request.branch, 1);
+                let title = t(lang, "git_switch");
+                (title.to_string(), text, title, !self.busy(), t(lang, "cancel"))
+            }
             Question::Model { context, used, .. } => {
                 let fits = used <= context;
                 let key = match () {
@@ -865,6 +883,9 @@ impl ChatView {
             return;
         }
         match self.question.take() {
+            Some(Question::Switch(dir, request)) if yes && self.repo.as_ref().is_some_and(|r| r.dir == dir) && self.ctrl.config().ui.git_switch_from_subfolder => {
+                self.switch_branch(ctx, request.branch.clone(), Some(request));
+            }
             Some(Question::Model { path, context, .. }) if yes || no => {
                 if no {
                     self.new_chat();

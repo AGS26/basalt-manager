@@ -3573,6 +3573,29 @@ mod tests {
         assert!(until(&mut w, &|v| v.tip == Some("git_committed")), "{:?}", w.view.refused);
         let state = w.view.repo.as_ref().unwrap().state.clone();
         assert!(state.changes.is_empty() && state.branches.len() == 1 && w.view.commit.text.is_empty());
+
+        git(&["branch", "other"]);
+        let part = dir.join("part");
+        std::fs::create_dir(&part).unwrap();
+        w.view.open_folder(&part, true);
+        assert!(until(&mut w, &|v| v.repo.as_ref().is_some_and(|r| r.state.branches.len() == 2)));
+        w.view.switch_branch(&w.ctx, "other".into(), None);
+        assert!(until(&mut w, &|v| v.refused.as_ref().is_some_and(|s| s.contains("repository root"))));
+        let mut cfg = w.view.ctrl.config();
+        cfg.ui.git_switch_from_subfolder = true;
+        w.view.ctrl.send(Cmd::SetConfig(cfg));
+        assert!(until(&mut w, &|v| v.ctrl.config().ui.git_switch_from_subfolder));
+        for x in [155.0, 40.0] {
+            w.view.switch_branch(&w.ctx, "other".into(), None);
+            assert!(until(&mut w, &|v| matches!(v.question, Some(spaces::Question::Switch(..)))));
+            assert_eq!(crate::git::look(&dir).branch, state.branch);
+            w.frame(vec![], Modifiers::NONE);
+            w.frame(vec![], Modifiers::NONE);
+            let rect = w.ctx.memory(|m| m.area_rect(egui::Id::new("chat-question"))).unwrap();
+            click(&mut w, Pos2::new(rect.right() - x, rect.bottom() - 30.0));
+            assert!(w.view.question.is_none());
+        }
+        assert!(until(&mut w, &|v| v.repo.as_ref().is_some_and(|r| r.state.branch == "other")));
     }
 
     #[test]
