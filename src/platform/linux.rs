@@ -402,26 +402,38 @@ pub fn disk_free(dir: &std::path::Path) -> Option<u64> {
 }
 
 pub fn map_file(path: &Path) -> Option<&'static [u8]> {
-    map(path).map(|b| &*b)
+    font_bytes(path, None)
 }
 
-/// What is written there stays in the memory of this program: the file does not change.
-fn map(path: &Path) -> Option<&'static mut [u8]> {
-    use std::os::fd::AsRawFd;
-    let file = std::fs::File::open(path).ok()?;
-    let len = usize::try_from(file.metadata().ok()?.len()).ok().filter(|n| *n > 0)?;
-    unsafe {
-        let at = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE, file.as_raw_fd(), 0);
-        (at != libc::MAP_FAILED).then(|| std::slice::from_raw_parts_mut(at as *mut u8, len))
+/// Even a private mapping can raise SIGBUS if the file is truncated. Keep one snapshot
+/// per variant for the life of the app, reused when another script is loaded.
+fn font_bytes(path: &Path, row: Option<(f32, f32)>) -> Option<&'static [u8]> {
+    type Key = (PathBuf, Option<(u32, u32)>);
+    static CACHE: OnceLock<Mutex<HashMap<Key, &'static [u8]>>> = OnceLock::new();
+    let key = (path.to_owned(), row.map(|(a, b)| (a.to_bits(), b.to_bits())));
+    let mut fonts = CACHE.get_or_init(Default::default).lock().ok()?;
+    if let Some(bytes) = fonts.get(&key) {
+        return Some(*bytes);
     }
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len == 0 || len > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = vec![0; len];
+    file.read_exact(&mut bytes).ok()?;
+    if let Some(row) = row {
+        set_row(&mut bytes, row);
+    }
+    let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    fonts.insert(key, bytes);
+    Some(bytes)
 }
 
 /// A font with rows of another height: what they have over and under the line, for letters of size 1. egui takes it from the
 /// font, and it is the only way to change it.
 pub fn map_font(path: &Path, row: (f32, f32)) -> Option<&'static [u8]> {
-    let font = map(path)?;
-    set_row(font, row);
-    Some(font)
+    font_bytes(path, Some(row))
 }
 
 /// If it is not as expected, the font stays as it is.
@@ -716,6 +728,50 @@ fn entry(exe: &Path, icon: &Path, place: super::Shortcut) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_survives_file_changes() {
+        use std::fs;
+        if std::env::var_os("MAGMA_FONT_TEST").is_some() {
+            let fonts = eframe::egui::FontDefinitions::default();
+            let original = fonts.font_data.values().max_by_key(|f| f.font.len()).unwrap().font.as_ref();
+            let path = Path::new("font.ttf");
+            let mut file = fs::File::create_new(path).unwrap();
+            assert!(map_file(path).is_none());
+            file.set_len(64 * 1024 * 1024 + 1).unwrap();
+            assert!(map_file(path).is_none());
+            file.set_len(0).unwrap();
+            file.write_all(original).unwrap();
+            let plain = map_file(path).unwrap();
+            let row = (1.079, 0.251);
+            let adjusted = map_font(path, row).unwrap();
+            let mut expected = original.to_vec();
+            set_row(&mut expected, row).unwrap();
+            assert!(fs::read(path).unwrap() == original);
+            fs::File::create_new("other").unwrap();
+            fs::rename("other", path).unwrap();
+            assert!(adjusted == expected);
+            assert!(plain == original);
+            file.set_len(0).unwrap();
+            assert!(adjusted == expected);
+            assert!(plain == original);
+            assert!(std::ptr::eq(map_file(path).unwrap(), plain));
+            assert!(std::ptr::eq(map_font(path, row).unwrap(), adjusted));
+            return;
+        }
+
+        // A truncated file mapping can kill the reader with SIGBUS. Keep it out of the test runner.
+        let dir = std::env::temp_dir().join(format!("magma-font-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let status = Command::new(program_file().unwrap())
+            .args(["--exact", "platform::linux::tests::font_survives_file_changes"])
+            .env("MAGMA_FONT_TEST", "1")
+            .current_dir(&dir)
+            .status().unwrap();
+        fs::remove_file(dir.join("font.ttf")).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert!(status.success(), "{status}");
+    }
 
     #[test]
     fn the_code_of_python() {
