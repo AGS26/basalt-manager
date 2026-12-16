@@ -815,6 +815,13 @@ impl Root {
             _ if all => {}
             _ => return Err(format!("error: that text is {times} times in {name}: give more of what is around it, or use all")),
         }
+        // Count bytes after line ending conversion, before allocating the result.
+        let size = old.len().checked_mul(times)
+            .and_then(|removed| before.len().checked_sub(removed))
+            .and_then(|kept| kept.checked_add(new.len().checked_mul(times)?));
+        if size.is_none_or(|bytes| bytes > MAX_FILE as usize) {
+            return Err(format!("error: too much for {name}"));
+        }
         let after = before.replace(&old, &new);
         self.change(&full, &name, Some(before), after).map(|c| (c, if times > 1 { format!("replaced {times} times") } else { "replaced".into() }))
     }
@@ -1257,6 +1264,30 @@ mod tests {
         assert_eq!(p.get("project/README.md"), "# \nText\n");
         assert!(!run(&f, "write_file", json!({"path": "README.md", "content": ""})).0.failed);
         assert_eq!(p.get("project/README.md"), "");
+    }
+
+    #[test]
+    fn replacement_limit_counts_utf8_bytes() {
+        let p = Place::new("replacement-limit");
+        let f = p.open(true);
+        let before = "é".repeat(1024);
+        let block = "界".repeat(682) + "é"; // 2048 bytes
+        let replace = |path, old: &str, new: &str| run(&f, "replace", json!({"path": path, "old": old, "new": new, "all": true}));
+
+        let over = format!("{before}!");
+        p.put("project/over.txt", &over);
+        let (step, answer) = replace("over.txt", "é", &block);
+        assert!(step.failed && step.change.is_none());
+        assert_eq!(answer, "error: too much for over.txt");
+        assert_eq!(p.get("project/over.txt"), over);
+        assert!(!p.0.join("copies").exists());
+
+        p.put("project/exact.txt", &before);
+        assert!(!replace("exact.txt", "é", &block).0.failed);
+        assert_eq!(p.get("project/exact.txt").len(), MAX_FILE as usize);
+        assert!(!replace("exact.txt", &block, "x").0.failed);
+        assert_eq!(p.get("project/exact.txt"), "x".repeat(1024));
+        assert_eq!(p.get("copies/exact.txt"), before);
     }
 
     #[test]
