@@ -83,9 +83,58 @@ pub fn exe_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
-/// Is its executable inside `dir`?
-pub fn runs_from(pid: u32, dir: &std::path::Path) -> bool {
-    exe_path(pid).is_some_and(|e| super::path_in(&e, dir))
+/// The venv redirector and the interpreter both carry the server arguments.
+/// Their parent chain must also lead to the configured Basalt executable.
+pub fn python_server(pid: u32, _dir: &std::path::Path) -> bool {
+    let Some(exe) = exe_path(pid) else { return false };
+    if !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("python.exe")) {
+        return false;
+    }
+    command_line(pid).is_some_and(|line| server_command(&line))
+}
+
+fn server_command(line: &str) -> bool {
+    let line = line.trim_start();
+    let args = if let Some(quoted) = line.strip_prefix('"') {
+        quoted.split_once('"')
+    } else {
+        line.split_once(char::is_whitespace)
+    };
+    let Some((_, args)) = args else { return false };
+    let mut args = args.split_whitespace().map(|s| s.trim_matches('"'));
+    args.next() == Some("-m") && args.next() == Some("serve.server")
+}
+
+fn command_line(pid: u32) -> Option<String> {
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
+
+    // A UNICODE_STRING followed by up to 32767 UTF-16 code units. Keep the buffer aligned.
+    let mut buf = vec![0usize; 65536 / size_of::<usize>() + 2];
+    let mut len = 0;
+    let status = unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let status = NtQueryInformationProcess(
+            h, ProcessCommandLineInformation, buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(buf.as_slice()) as u32, &mut len,
+        );
+        CloseHandle(h);
+        status
+    };
+    if status < 0 || (len as usize) < size_of::<UNICODE_STRING>() {
+        return None;
+    }
+    // Validate the returned address before reading any text.
+    let line = unsafe { &*buf.as_ptr().cast::<UNICODE_STRING>() };
+    let offset = (line.Buffer as usize).checked_sub(buf.as_ptr() as usize)?;
+    let end = offset.checked_add(line.Length as usize)?;
+    if offset % 2 != 0 || line.Length % 2 != 0 || end > len as usize || end > std::mem::size_of_val(buf.as_slice()) {
+        return None;
+    }
+    let units = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u16>(), end / 2) };
+    String::from_utf16(&units[offset / 2..]).ok()
 }
 
 /// What finds the libraries of a program besides its own folder.
@@ -772,6 +821,16 @@ fn link(file: &std::path::Path, to: &std::path::Path, arguments: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_server_command_matches() {
+        let line = command_line(std::process::id()).unwrap();
+        assert!(line.contains("Magma"));
+        assert!(!server_command(&line));
+        assert!(server_command(r#""C:\Program Files\python.exe" -m serve.server --port 8080"#));
+        assert!(!server_command("python.exe other.py -m serve.server"));
+        assert!(!server_command("python.exe -m serve.other"));
+    }
 
     #[test]
     fn the_folder_of_the_camera_before_the_first_photo() {

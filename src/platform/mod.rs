@@ -12,8 +12,6 @@ pub mod wayland;
 #[cfg(target_os = "linux")]
 pub use self::linux::*;
 
-use std::path::Path;
-
 #[derive(Clone, Copy, Debug)]
 pub struct ProcInfo {
     pub pid: u32,
@@ -33,51 +31,52 @@ pub enum Shortcut {
 /// Argument of a start that only leaves the icon of the tray.
 pub const TO_TRAY: &str = "--tray";
 
-/// Is `child` inside `dir`? (case-insensitive on Windows)
-pub fn path_in(child: &Path, dir: &Path) -> bool {
-    let norm = |p: &Path| -> String {
-        let s = p.to_string_lossy().replace('\\', "/");
-        let s = s.trim_end_matches('/').to_string();
-        if cfg!(windows) {
-            s.to_lowercase()
-        } else {
-            s
-        }
-    };
-    let (c, d) = (norm(child), norm(dir));
-    !d.is_empty() && (c == d || c.starts_with(&(d + "/")))
-}
-
-/// The highest process in the parent chain of `pid` that runs something inside `dir` (see `runs_from`).
-pub fn top_owned_ancestor(pid: u32, dir: &Path, procs: &[ProcInfo]) -> Option<u32> {
-    let mut top = None;
-    let mut cur = Some(pid);
-    for _ in 0..16 {
-        let Some(p) = cur else { break };
-        if runs_from(p, dir) {
-            top = Some(p);
-        }
-        cur = procs
-            .iter()
-            .find(|x| x.pid == p)
-            .map(|x| x.ppid)
-            .filter(|pp| *pp != 0 && *pp != p);
+/// Windows keeps the Basalt launcher above Python (sometimes with a venv redirector).
+/// On Linux the launcher becomes the server itself.
+pub fn basalt_root(
+    listener: Option<u32>,
+    known: Option<u32>,
+    procs: &[ProcInfo],
+    engine: &dyn Fn(u32) -> bool,
+    server: &dyn Fn(u32) -> bool,
+) -> Option<u32> {
+    // A known child is useful before the port opens, never as proof about another listener.
+    let pid = listener.or(known).filter(|&p| p != 0)?;
+    if engine(pid) {
+        return Some(pid);
     }
-    top
+    if !server(pid) {
+        return None;
+    }
+    if cfg!(target_os = "linux") {
+        return Some(pid);
+    }
+    let parent = |id| procs.iter().find(|p| p.pid == id).map(|p| p.ppid).filter(|p| *p != 0);
+    let p = parent(pid)?;
+    if engine(p) {
+        return Some(p);
+    }
+    if !server(p) {
+        return None;
+    }
+    parent(p).filter(|&id| engine(id))
 }
 
-/// `root` and all its descendants.
-pub fn tree(root: u32, procs: &[ProcInfo]) -> Vec<u32> {
-    let mut ids = vec![root];
+/// Follow only Basalt processes. An unrelated child cuts off its entire branch.
+pub fn basalt_tree(root: u32, procs: &[ProcInfo], owned: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut ids = Vec::new();
+    if root == 0 || !owned(root) {
+        return ids;
+    }
+    ids.push(root);
     let mut i = 0;
     while i < ids.len() {
         let id = ids[i];
-        let kids: Vec<u32> = procs
-            .iter()
-            .filter(|p| p.ppid == id && p.pid != id && !ids.contains(&p.pid))
-            .map(|p| p.pid)
-            .collect();
-        ids.extend(kids);
+        for p in procs.iter().filter(|p| p.ppid == id) {
+            if p.pid != 0 && !ids.contains(&p.pid) && owned(p.pid) {
+                ids.push(p.pid);
+            }
+        }
         i += 1;
     }
     ids
@@ -88,18 +87,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn path_inside() {
-        assert!(path_in(Path::new("/a/b/c.exe"), Path::new("/a/b")));
-        assert!(!path_in(Path::new("/a/bc/c.exe"), Path::new("/a/b")));
-        assert!(!path_in(Path::new("/a/b"), Path::new("")));
+    fn shared_directory_does_not_authorize_the_shell() {
+        let p = |pid, ppid| ProcInfo { pid, ppid };
+        let procs = [p(10, 0), p(11, 10), p(12, 11), p(13, 10), p(14, 12), p(15, 14), p(16, 12)];
+        let engine = |id| matches!(id, 11 | 15 | 16);
+        let server = |id| id == 12;
+        let root = |id| basalt_root(Some(id), None, &procs, &engine, &server);
+        assert_eq!(root(10), None);
+        assert_eq!(root(13), None);
+        assert_eq!(root(14), None);
+        let top = root(12).unwrap();
+        let tree = |id| basalt_tree(id, &procs, |pid| engine(pid) || server(pid));
+        assert_eq!(tree(10), Vec::<u32>::new());
+        assert_eq!(tree(11), [11, 12, 16]);
+        assert_eq!(top, if cfg!(windows) { 11 } else { 12 });
     }
 
     #[test]
-    fn process_tree() {
-        let p = |pid, ppid| ProcInfo { pid, ppid };
-        let procs = [p(1, 0), p(10, 1), p(11, 10), p(12, 11), p(20, 1)];
-        let mut t = tree(10, &procs);
-        t.sort();
-        assert_eq!(t, vec![10, 11, 12]);
+    fn a_known_child_cannot_authorize_another_listener() {
+        let root = |listener| basalt_root(listener, Some(11), &[], &|id| id == 11, &|_| false);
+        assert_eq!(root(None), Some(11));
+        assert_eq!(root(Some(11)), Some(11));
+        assert_eq!(root(Some(13)), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn python_needs_the_launcher_even_with_a_venv_redirector() {
+        let procs = [ProcInfo { pid: 3, ppid: 2 }, ProcInfo { pid: 2, ppid: 1 }];
+        let root = |exe| basalt_root(Some(3), None, &procs, &|id| id == exe, &|id| id == 2 || id == 3);
+        assert_eq!(root(1), Some(1));
+        assert_eq!(root(4), None);
     }
 }

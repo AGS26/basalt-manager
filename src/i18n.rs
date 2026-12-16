@@ -594,6 +594,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "closing" => s!("Cerrando los procesos de Basalt…", "Closing Basalt's processes…"),
         "stopped_ok" => s!("Basalt detenido. VRAM y RAM liberadas.", "Basalt stopped. VRAM and RAM released."),
         "no_unload" => s!("No se pudo liberar el modelo limpiamente: el perfil de expertos puede no haberse guardado", "Could not unload cleanly: the expert profile may not have been saved"),
+        "stop_failed" => s!("No se ha podido detener Basalt", "Could not stop Basalt"),
         "still_listening" => s!("Algo sigue escuchando en el puerto", "Something still listens on the port"),
         "exited" => s!("Basalt terminó durante la carga", "Basalt exited while loading"),
         "end_vram" => s!(

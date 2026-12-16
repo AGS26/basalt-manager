@@ -133,8 +133,13 @@ pub fn run(
                 let pid = child.id();
                 let outcome = measure(&c, &mut child, &started.log, lang, cancel, &|f, w| step(f, w));
                 step(0.93, t(lang, "stopping_btn"));
-                launcher::stop(&c, Some(pid), &|_| {});
-                let _ = child.wait();
+                let report = launcher::stop(&c, Some(pid), &|_| {});
+                if report.foreign || report.still_listening {
+                    return Err(launcher::stop_summary(&report, lang).1);
+                }
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    return Err(t(lang, "stop_failed").into());
+                }
                 match outcome {
                     Ok((load_s, speeds)) => {
                         row.tok_s = Some(speeds.iter().sum::<f64>() / speeds.len() as f64);

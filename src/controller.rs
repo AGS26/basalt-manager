@@ -596,12 +596,17 @@ impl Worker {
             }
             notify();
         });
-        if let Some(mut c) = self.child.take() {
-            let _ = c.wait();
+        if self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))) {
+            self.child = None;
         }
-        let (err, text) = launcher::stop_summary(&report, self.lang);
+        let (err, text) = if self.child.is_some() && !report.foreign {
+            (true, t(self.lang, "stop_failed").to_string())
+        } else {
+            launcher::stop_summary(&report, self.lang)
+        };
+        let failed = self.child.is_some() || report.foreign || report.still_listening;
         self.update(|s| {
-            s.phase = if report.foreign || report.still_listening {
+            s.phase = if failed {
                 Phase::Error
             } else {
                 Phase::Stopped

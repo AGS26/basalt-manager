@@ -1,6 +1,6 @@
 //! Linux, with what is only for Wayland in `wayland.rs`.
 
-use super::{path_in, wayland, ProcInfo};
+use super::{wayland, ProcInfo};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -52,42 +52,36 @@ pub fn exe_path(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
-/// Does it run something of `dir`? Its executable or, if it is Python, its code: `basalt serve` becomes the Python of its
-/// server (`exec`: `python -m serve.server`, from that folder), which can be anywhere. Only Python, and only with code of
-/// that folder: a terminal opened there, or an editor with one of its files, is not Basalt.
-pub fn runs_from(pid: u32, dir: &Path) -> bool {
-    if dir.as_os_str().is_empty() {
-        return false;
-    }
+/// After exec, /proc shows the system Python. Check both the entry point and the project.
+pub fn python_server(pid: u32, dir: &Path) -> bool {
     let Some(exe) = exe_path(pid) else { return false };
-    // (/proc has the real paths, without symbolic links)
-    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    if path_in(&exe, &dir) {
-        return true;
-    }
-    if !exe.file_name().is_some_and(|n| n.to_string_lossy().starts_with("python")) {
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else { return false };
+    if !name.strip_prefix("python").is_some_and(|v| v.bytes().all(|c| c.is_ascii_digit() || c == b'.')) {
         return false;
     }
-    let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
-    python_code(&line).and_then(|s| cwd.join(s).canonicalize().ok()).is_some_and(|s| path_in(&s, &dir))
+    let Ok(dir) = dir.canonicalize() else { return false };
+    let Ok(cwd) = std::fs::read_link(format!("/proc/{pid}/cwd")) else { return false };
+    let Ok(line) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
+    server_command(&line, &cwd, &dir)
 }
 
-/// What a Python runs, from its command line: its script, or the first folder of its module (`serve` in `-m serve.server`).
-fn python_code(line: &[u8]) -> Option<PathBuf> {
-    let mut args = line.split(|b| *b == 0).skip(1).map(String::from_utf8_lossy);
+fn server_command(line: &[u8], cwd: &Path, dir: &Path) -> bool {
+    let mut args = line.split(|b| *b == 0).skip(1);
     while let Some(a) = args.next() {
-        match a.as_ref() {
-            "-c" | "-" | "" => return None,
-            "-m" => return args.next()?.split('.').next().map(PathBuf::from),
-            "-X" | "-W" => {
+        match a {
+            b"-c" | b"-" | b"" => return false,
+            b"-m" => return args.next() == Some(b"serve.server".as_slice()) && cwd == dir,
+            b"-X" | b"-W" => {
                 args.next();
             }
-            a if a.starts_with('-') => {}
-            a => return Some(a.into()),
+            a if a.starts_with(b"-") => {}
+            a => {
+                use std::os::unix::ffi::OsStrExt;
+                return cwd.join(std::ffi::OsStr::from_bytes(a)) == dir.join("serve/server.py");
+            }
         }
     }
-    None
+    false
 }
 
 pub fn process_alive(pid: u32) -> bool {
@@ -603,19 +597,14 @@ mod tests {
 
     #[test]
     fn the_code_of_python() {
-        let of = |line: &str| python_code(line.replace(' ', "\0").as_bytes());
-        assert_eq!(of("python3 /b/serve/server.py --port 8080"), Some("/b/serve/server.py".into()));
-        assert_eq!(of("python3 -u -X utf8 -W ignore serve/server.py"), Some("serve/server.py".into()));
-        assert_eq!(of("/b/.venv/bin/python -m serve.server --engine-bin /b/bin/basalt"), Some("serve".into()));
-        assert_eq!((of("python3 -c x /b/a.py"), of("python3"), of("python3 -m")), (None, None, None));
-    }
-
-    #[test]
-    fn what_runs_from_a_folder() {
-        let me = std::process::id();
-        let exe = std::env::current_exe().unwrap();
-        assert!(runs_from(me, exe.parent().unwrap()));
-        assert!(!runs_from(me, Path::new("/nowhere")) && !runs_from(me, Path::new("")));
+        let of = |line: &str, cwd: &str| server_command(line.replace(' ', "\0").as_bytes(), Path::new(cwd), Path::new("/b"));
+        assert!(of("python3 /b/serve/server.py --port 8080", "/tmp"));
+        assert!(of("python3 -u -X utf8 -W ignore serve/server.py", "/b"));
+        assert!(of("/b/.venv/bin/python -m serve.server --engine-bin /b/bin/basalt", "/b"));
+        assert!(!of("python3 -m serve.server", "/other"));
+        for line in ["python3 -m serve.other", "python3 -c x /b/serve/server.py", "python3", "python3 -m", "python3 /b/other.py"] {
+            assert!(!of(line, "/b"));
+        }
     }
 
     /// A process that has ended stays in the list until its parent asks: it does not count.

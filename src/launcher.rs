@@ -92,25 +92,10 @@ pub fn with_ram_cap(cfg: &Config, args: Vec<String>) -> Vec<String> {
     }
 }
 
-/// Folders that count as "Basalt's" when deciding which processes may be closed.
-fn owned_dirs(cfg: &Config) -> Vec<PathBuf> {
-    let mut v = vec![];
-    if !cfg.basalt_dir.trim().is_empty() {
-        v.push(PathBuf::from(cfg.basalt_dir.trim()));
-    }
-    if let Some(dir) = cfg
-        .executable()
-        .and_then(|e| e.parent().map(Path::to_path_buf))
-    {
-        v.push(dir);
-    }
-    v
-}
-
-fn owned_top(pid: u32, cfg: &Config, procs: &[platform::ProcInfo]) -> Option<u32> {
-    owned_dirs(cfg)
-        .iter()
-        .find_map(|d| platform::top_owned_ancestor(pid, d, procs))
+/// An executable directory can be shared with a shell or even the entire system.
+fn is_engine(pid: u32, exe: Option<&Path>) -> bool {
+    let Some(exe) = exe else { return false };
+    platform::exe_path(pid).and_then(|p| p.canonicalize().ok()).as_deref() == Some(exe)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -194,13 +179,11 @@ pub fn stop(
     let port = cfg.port();
     let listener = platform::listener_pid(port);
     let procs = platform::processes();
-    let top = listener
-        .and_then(|p| owned_top(p, cfg, &procs))
-        .or_else(|| {
-            known_pid
-                .filter(|p| platform::process_alive(*p))
-                .and_then(|p| owned_top(p, cfg, &procs).or(Some(p)))
-        });
+    let exe = cfg.executable().and_then(|p| p.canonicalize().ok());
+    let dir = Path::new(cfg.basalt_dir.trim());
+    let engine = |pid| is_engine(pid, exe.as_deref());
+    let server = |pid| platform::python_server(pid, dir);
+    let top = platform::basalt_root(listener, known_pid, &procs, &engine, &server);
     if listener.is_some() && top.is_none() {
         r.foreign = true;
         return r;
@@ -245,7 +228,13 @@ pub fn stop(
         progress(StopStage::Closing);
     }
     let procs = platform::processes();
-    let mut ids = platform::tree(top, &procs);
+    let mut ids = platform::basalt_tree(top, &procs, |pid| {
+        if pid == top {
+            platform::basalt_root(Some(pid), None, &procs, &engine, &server) == Some(top)
+        } else {
+            engine(pid) || server(pid)
+        }
+    });
     ids.reverse(); // children first
     for id in &ids {
         if platform::kill(*id) {
@@ -453,6 +442,15 @@ fn cut_details(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_configured_executable_matches() {
+        let me = std::process::id();
+        let exe = platform::exe_path(me).unwrap().canonicalize().unwrap();
+        assert!(is_engine(me, Some(&exe)));
+        assert!(!is_engine(me, exe.parent()));
+        assert!(!is_engine(me, None));
+    }
 
     /// The end of a real log (0.7.3), with an option that does not exist.
     #[test]
