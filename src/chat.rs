@@ -44,6 +44,15 @@ impl Problem {
     }
 }
 
+type Listener = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The destination and credentials of this round, independent of later settings changes.
+struct ActiveRound {
+    listening: Listener,
+    url: String,
+    authorization: Option<String>,
+}
+
 /// What has arrived of a reply.
 #[derive(Default)]
 pub struct Reply {
@@ -59,6 +68,7 @@ pub struct Reply {
     calls: Vec<Call>,
     /// Name of the request, to ask for the answer now.
     id: String,
+    active: Option<Arc<ActiveRound>>,
     /// Tokens of the prompt: (read, total).
     pub prompt: Option<(u64, u64)>,
     /// Tokens written, the thinking too. Basalt sends one in each piece; its own count comes at the end.
@@ -246,16 +256,35 @@ impl Request {
     }
 
     /// No more thinking: the answer, with what it has.
-    pub fn answer_now(&self, cfg: &Config) {
-        let id = self.reply.lock().unwrap_or_else(|e| e.into_inner()).id.clone();
-        let cfg = cfg.clone();
-        // (if it was already answering, Basalt refuses and nothing happens)
-        let ask = move || {
-            let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
-            let request = api::with_key(&cfg, agent.post(&format!("{}/v1/answer_now", cfg.base_url())));
-            let _ = request.set("Content-Type", "application/json").send_string(&json!({"request_id": id}).to_string());
+    pub fn answer_now(&self) -> Option<std::thread::JoinHandle<()>> {
+        let (round, id) = {
+            let r = self.reply.lock().unwrap_or_else(|e| e.into_inner());
+            if r.id.is_empty() || r.answered.is_some() {
+                return None;
+            }
+            (r.active.clone()?, r.id.clone())
         };
-        let _ = std::thread::Builder::new().name("answer-now".into()).spawn(ask);
+        let reply = self.reply.clone();
+        let stop = self.stop.clone();
+        let ask = move || {
+            let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(10)).build();
+            let mut request = agent.post(&round.url).set("Content-Type", "application/json");
+            if let Some(auth) = &round.authorization {
+                request = request.set("Authorization", auth);
+            }
+            let body = json!({"request_id": id}).to_string();
+            if !(round.listening)() {
+                return;
+            }
+            // The listener check can outlast this round. Never hold the reply lock over HTTP.
+            let r = reply.lock().unwrap_or_else(|e| e.into_inner());
+            if stop.load(Ordering::SeqCst) || r.answered.is_some() || !r.active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &round)) {
+                return;
+            }
+            drop(r);
+            let _ = request.send_string(&body);
+        };
+        std::thread::Builder::new().name("answer-now".into()).spawn(ask).ok()
     }
 
     /// What there is until now. The next piece will call `wake` again.
@@ -356,7 +385,7 @@ const MOST_ROUNDS: usize = 40;
 /// Asks, does in the folder what the model wants and asks again with what came out, until it answers.
 fn converse(cfg: &Config, mut body: Value, mut messages: Vec<Value>, folder: Option<&Folder>, reply: &Mutex<Reply>, stop: &AtomicBool, wake: &dyn Fn()) -> Result<(), Problem> {
     // Tool results must go back to the same process, even without an API key.
-    let listening = crate::launcher::authenticated_listener(cfg).ok_or(Problem::Unverified)?;
+    let listening: Listener = Arc::new(crate::launcher::authenticated_listener(cfg).ok_or(Problem::Unverified)?);
     let lock = || reply.lock().unwrap_or_else(|e| e.into_inner());
     let stopped = || stop.load(Ordering::SeqCst);
     for round in 0.. {
@@ -407,10 +436,11 @@ fn converse(cfg: &Config, mut body: Value, mut messages: Vec<Value>, folder: Opt
     Ok(())
 }
 
-fn read(cfg: &Config, body: &str, listening: &dyn Fn() -> bool, reply: &Mutex<Reply>, stop: &AtomicBool, wake: &dyn Fn()) -> Result<(), Problem> {
+fn read(cfg: &Config, body: &str, listening: &Listener, reply: &Mutex<Reply>, stop: &AtomicBool, wake: &dyn Fn()) -> Result<(), Problem> {
     // (short of RAM, Basalt waits up to 30 s before it refuses; while it works it always sends something)
     let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(180)).build();
     let request = api::with_key(cfg, agent.post(&format!("{}/v1/chat/completions", cfg.base_url())));
+    let authorization = request.header("Authorization").map(str::to_owned);
     if !listening() {
         return Err(Problem::Unverified);
     }
@@ -426,6 +456,8 @@ fn read(cfg: &Config, body: &str, listening: &dyn Fn() -> bool, reply: &Mutex<Re
     if !(200..300).contains(&answer.status()) {
         return Err(Problem::Cut);
     }
+    let active = ActiveRound { listening: listening.clone(), url: format!("{}/v1/answer_now", cfg.base_url()), authorization };
+    reply.lock().unwrap_or_else(|e| e.into_inner()).active = Some(Arc::new(active));
     read_stream(BufReader::new(answer.into_reader()), reply, stop, wake)
 }
 
@@ -463,6 +495,7 @@ fn read_stream(mut lines: impl BufRead, reply: &Mutex<Reply>, stop: &AtomicBool,
         let new = reply.line(event, Instant::now());
         line.clear();
         if let Some(end) = reply.round.take() {
+            reply.active = None;
             break end;
         }
         drop(reply);
@@ -472,6 +505,7 @@ fn read_stream(mut lines: impl BufRead, reply: &Mutex<Reply>, stop: &AtomicBool,
     };
     if result.is_err() || stop.load(Ordering::SeqCst) {
         let mut reply = reply.lock().unwrap_or_else(|e| e.into_inner());
+        reply.active = None;
         reply.calls.clear();
         reply.doing = None;
     }
@@ -588,6 +622,22 @@ mod tests {
         assert!(r.full);
     }
 
+    fn read_post(s: &mut std::net::TcpStream) -> String {
+        let mut asked = Vec::new();
+        let mut buf = [0; 4096];
+        loop {
+            let n = s.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            asked.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&asked).split_once("\r\n\r\n").is_some_and(|(_, body)| serde_json::from_str::<Value>(body).is_ok()) {
+                break;
+            }
+        }
+        String::from_utf8(asked).unwrap()
+    }
+
     /// A server that answers `text` to whatever it is asked, and the port it listens on.
     fn server(text: String) -> (Config, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -597,21 +647,12 @@ mod tests {
         cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port;
         let served = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut asked = Vec::new();
-            let mut buf = [0; 4096];
-            loop {
-                let n = s.read(&mut buf).unwrap();
-                if n == 0 {
-                    return String::from_utf8_lossy(&asked).into();
-                }
-                asked.extend_from_slice(&buf[..n]);
-                if String::from_utf8_lossy(&asked).split_once("\r\n\r\n").is_some_and(|(_, body)| serde_json::from_str::<Value>(body).is_ok()) {
-                    break;
-                }
-            }
+            let asked = read_post(&mut s);
             drop(listener);
-            s.write_all(text.as_bytes()).unwrap();
-            String::from_utf8_lossy(&asked).into()
+            if !asked.is_empty() {
+                s.write_all(text.as_bytes()).unwrap();
+            }
+            asked
         });
         (cfg, served)
     }
@@ -697,6 +738,57 @@ mod tests {
         assert_eq!(next.to_json().unwrap().len(), 6);
         drop(reply);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn answer_now_stays_with_the_active_chat() {
+        let original = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        original.set_nonblocking(true).unwrap();
+        other.set_nonblocking(true).unwrap();
+        let accept = || {
+            let start = Instant::now();
+            loop {
+                if let Ok((s, _)) = original.accept() {
+                    s.set_nonblocking(false).unwrap();
+                    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    return s;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let mut cfg = Config::default();
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = original.local_addr().unwrap().port().to_string();
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = ask(&cfg, plain(said(&["question"])), move || { let _ = tx.send(()); });
+        let mut stream = accept();
+        assert!(r.answer_now().is_none());
+        assert!(read_post(&mut stream).starts_with("POST /v1/chat/completions "));
+        let thought = piece(r#"{"reasoning_content":"thinking"}"#);
+        write!(stream, "HTTP/1.0 200 OK\r\n\r\n{thought}\n\n").unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = other.local_addr().unwrap().port().to_string();
+        cfg.extra_args.clear();
+        // A second binding makes ownership ambiguous even though the stream is still open.
+        let conflict = TcpListener::bind(("127.0.0.2", original.local_addr().unwrap().port())).unwrap();
+        r.answer_now().unwrap().join().unwrap();
+        assert!(original.accept().is_err());
+        drop(conflict);
+        let worker = r.answer_now().unwrap();
+        let mut control = accept();
+        let sent = read_post(&mut control);
+        assert!(sent.starts_with("POST /v1/answer_now "));
+        assert!(sent.to_ascii_lowercase().contains("authorization: bearer dummy\r\n"));
+        assert!(sent.ends_with(r#"{"request_id":"chatcmpl-1"}"#));
+        write!(control, "HTTP/1.0 302 Found\r\nLocation: {}/other\r\nContent-Length: 0\r\n\r\n", cfg.base_url()).unwrap();
+        worker.join().unwrap();
+        assert!(other.accept().is_err(), "answer_now reached the new port");
+        write!(stream, "data: [DONE]\n\n").unwrap();
+        assert_eq!(wait(&r), Ok(()));
+        assert!(r.answer_now().is_none());
     }
 
     #[test]

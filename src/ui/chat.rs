@@ -1984,8 +1984,7 @@ impl ChatView {
             self.edit();
         }
         if let Some(r) = self.running.as_ref().filter(|_| now) {
-            r.answer_now(&self.ctrl.config());
-            self.hurried = true;
+            self.hurried = r.answer_now().is_some();
         }
         if let Some(m) = copy.and_then(|i| self.messages.get(i)) {
             crate::ui::copy(ui.ctx(), &m.text);
