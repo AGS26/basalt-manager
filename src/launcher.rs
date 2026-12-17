@@ -100,6 +100,15 @@ fn is_engine(pid: u32, exe: Option<&Path>) -> bool {
 
 /// Keep the same process pinned across automatic authenticated requests.
 pub fn authenticated_listener(cfg: &Config) -> Option<impl Fn() -> bool> {
+    verified_listener(cfg, None)
+}
+
+/// A benchmark must measure the child it started, including when Python owns the socket.
+pub fn benchmark_listener(cfg: &Config, child: u32) -> Option<impl Fn() -> bool> {
+    verified_listener(cfg, Some(child))
+}
+
+fn verified_listener(cfg: &Config, child: Option<u32>) -> Option<impl Fn() -> bool> {
     let address = cfg.host().parse::<std::net::Ipv4Addr>().ok()?;
     if !address.is_loopback() {
         return None;
@@ -109,9 +118,15 @@ pub fn authenticated_listener(cfg: &Config) -> Option<impl Fn() -> bool> {
     let target = platform::StopTarget::open(pid)?;
     let exe = cfg.executable().and_then(|p| p.canonicalize().ok());
     let dir = Path::new(cfg.basalt_dir.trim());
-    platform::basalt_root(Some(pid), None, &platform::processes(),
+    let root = platform::basalt_root(Some(pid), None, &platform::processes(),
         &|p| is_engine(p, exe.as_deref()), &|p| platform::python_server(p, dir))?;
-    Some(move || platform::local_listener(port, address) == Some(pid) && target.alive())
+    let launcher = match child {
+        Some(expected) if expected != root => return None,
+        Some(_) if root != pid => Some(platform::StopTarget::open(root)?),
+        _ => None,
+    };
+    Some(move || platform::local_listener(port, address) == Some(pid)
+        && target.alive() && launcher.as_ref().is_none_or(platform::StopTarget::alive))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

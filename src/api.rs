@@ -220,7 +220,7 @@ pub fn unload(cfg: &Config, model: Option<&str>, listening: impl Fn() -> bool) -
 
 /// Sends a message (no streaming, temperature 0, no reasoning) and returns the generation speed in tok/s.
 /// Uses `timings.predicted_per_second` when the server provides it (llama.cpp and Basalt); otherwise generated tokens / total time.
-pub fn chat_speed(cfg: &Config, model: &str, prompt: &str, max_tokens: u32) -> Result<f64, String> {
+pub fn chat_speed(cfg: &Config, model: &str, prompt: &str, max_tokens: u32, verify: &dyn Fn() -> Result<(), String>) -> Result<f64, String> {
     let body = serde_json::json!({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -229,17 +229,23 @@ pub fn chat_speed(cfg: &Config, model: &str, prompt: &str, max_tokens: u32) -> R
         "reasoning_effort": "none",
         "stream": false,
     });
+    let body = body.to_string();
+    let a = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(300)).build();
+    let request = with_key(cfg, a.post(&format!("{}/v1/chat/completions", cfg.base_url())))
+        .set("Content-Type", "application/json");
+    verify()?;
     let t0 = std::time::Instant::now();
-    let a = agent(Duration::from_secs(300));
-    let resp = with_key(cfg, a.post(&format!("{}/v1/chat/completions", cfg.base_url())))
-        .set("Content-Type", "application/json")
-        .send_string(&body.to_string())
+    let resp = request.send_string(&body)
         .map_err(|e| match e {
             ureq::Error::Status(code, r) => format!("HTTP {code}: {}", error_text(&r.into_string().unwrap_or_default())),
             e => e.to_string(),
         })?;
     let wall = t0.elapsed().as_secs_f64();
+    if !(200..300).contains(&resp.status()) {
+        return Err(format!("HTTP {}", resp.status()));
+    }
     let v = body_json(resp);
+    verify()?;
     if let Some(tps) = lookup(&v, "timings.predicted_per_second")
         .and_then(num)
         .filter(|x| *x > 0.0)

@@ -653,6 +653,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "test_running" => s!("Ejecutando test…", "Running test…"),
         "test_stop" => s!("Pulsa para detener", "Click to stop"),
         "test_measuring" => s!("midiendo", "measuring"),
+        "test_unverified" => s!("Magma no pudo verificar que el servidor fuera el que inició para la prueba.", "Magma couldn't verify that the server was the one it started for the test."),
         "test_nothing" => s!("No hay nada que probar (revisa \"autotest.vary\" en el JSON)", "Nothing to test (check \"autotest.vary\" in the JSON)"),
         "test_cancelled" => s!("Test cancelado", "Test cancelled"),
         "test_all_failed" => s!("Ninguna combinación funcionó", "No combination worked"),
