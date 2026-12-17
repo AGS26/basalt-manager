@@ -195,6 +195,12 @@ pub struct ProcInfo {
     pub ppid: u32,
 }
 
+/// Owner of the server side of an established loopback connection.
+pub enum Peer {
+    AwaitingAccept,
+    Process(u32),
+}
+
 /// Where a shortcut to this program can be.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shortcut {

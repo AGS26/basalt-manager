@@ -463,35 +463,7 @@ pub fn local_listener(port: u16, address: std::net::Ipv4Addr) -> Option<u32> {
 }
 
 fn find_listener(port: u16, address: Option<std::net::Ipv4Addr>) -> Option<u32> {
-    unsafe {
-        let mut size = 0u32;
-        let af = windows_sys::Win32::Networking::WinSock::AF_INET as u32;
-        GetExtendedTcpTable(
-            std::ptr::null_mut(),
-            &mut size,
-            0,
-            af,
-            TCP_TABLE_OWNER_PID_LISTENER,
-            0,
-        );
-        if size == 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; size as usize + 1024];
-        size = buf.len() as u32;
-        if GetExtendedTcpTable(
-            buf.as_mut_ptr() as *mut c_void,
-            &mut size,
-            0,
-            af,
-            TCP_TABLE_OWNER_PID_LISTENER,
-            0,
-        ) != 0
-        {
-            return None;
-        }
-        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+    tcp_rows(TCP_TABLE_OWNER_PID_LISTENER, |rows| {
         let mut matching = rows.iter().filter(|r| u16::from_be((r.dwLocalPort & 0xffff) as u16) == port);
         let row = matching.next()?;
         if let Some(addr) = address {
@@ -500,6 +472,58 @@ fn find_listener(port: u16, address: Option<std::net::Ipv4Addr>) -> Option<u32> 
             }
         }
         Some(row.dwOwningPid)
+    })
+}
+
+pub fn connection_peer(server: std::net::SocketAddrV4, client: std::net::SocketAddrV4) -> Option<super::Peer> {
+    let endpoint = |ip: u32, port: u32, addr: std::net::SocketAddrV4| {
+        ip.to_ne_bytes() == addr.ip().octets() && u16::from_be(port as u16) == addr.port()
+    };
+    tcp_rows(TCP_TABLE_OWNER_PID_CONNECTIONS, |rows| {
+        let mut matching = rows.iter().filter(|r| {
+            r.dwState == MIB_TCP_STATE_ESTAB as u32
+                && endpoint(r.dwLocalAddr, r.dwLocalPort, server)
+                && endpoint(r.dwRemoteAddr, r.dwRemotePort, client)
+        });
+        let Some(row) = matching.next() else { return Some(super::Peer::AwaitingAccept) };
+        matching.next().is_none().then_some(super::Peer::Process(row.dwOwningPid))
+    })
+}
+
+fn tcp_rows<T>(class: TCP_TABLE_CLASS, select: impl FnOnce(&[MIB_TCPROW_OWNER_PID]) -> Option<T>) -> Option<T> {
+    unsafe {
+        let mut size = 0u32;
+        let af = windows_sys::Win32::Networking::WinSock::AF_INET as u32;
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            af,
+            class,
+            0,
+        );
+        if size == 0 {
+            return None;
+        }
+        // The IPv4 owner table is a DWORD count followed by DWORD-aligned rows.
+        let mut buf = vec![0u32; (size as usize).div_ceil(4) + 256];
+        size = u32::try_from(buf.len() * 4).ok()?;
+        if GetExtendedTcpTable(
+            buf.as_mut_ptr() as *mut c_void,
+            &mut size,
+            0,
+            af,
+            class,
+            0,
+        ) != 0
+        {
+            return None;
+        }
+        let count = buf[0] as usize;
+        if count > std::mem::size_of_val(&buf[1..]) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>() {
+            return None;
+        }
+        select(std::slice::from_raw_parts(buf[1..].as_ptr().cast(), count))
     }
 }
 

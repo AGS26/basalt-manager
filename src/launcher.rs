@@ -100,19 +100,63 @@ fn is_engine(pid: u32, exe: Option<&Path>) -> bool {
 
 /// Keep the same process pinned across automatic authenticated requests.
 pub fn authenticated_listener(cfg: &Config) -> Option<impl Fn() -> bool> {
-    verified_listener(cfg, None)
+    let listener = pin_listener(cfg)?;
+    Some(move || listener.current())
 }
 
 /// A benchmark must measure the child it started, including when Python owns the socket.
 pub fn benchmark_listener(cfg: &Config, child: u32) -> Option<impl Fn() -> bool> {
-    verified_listener(cfg, Some(child))
+    let listener = verified_listener(cfg, Some(child))?;
+    Some(move || listener.current())
 }
 
 fn loopback_address(cfg: &Config) -> Option<std::net::Ipv4Addr> {
     cfg.host().parse::<std::net::Ipv4Addr>().ok().filter(|a| a.is_loopback())
 }
 
-fn verified_listener(cfg: &Config, child: Option<u32>) -> Option<impl Fn() -> bool> {
+pub struct PinnedListener {
+    address: std::net::SocketAddrV4,
+    pid: u32,
+    target: platform::StopTarget,
+    launcher: Option<platform::StopTarget>,
+}
+
+pub fn pin_listener(cfg: &Config) -> Option<PinnedListener> {
+    verified_listener(cfg, None)
+}
+
+impl PinnedListener {
+    pub fn alive(&self) -> bool {
+        self.target.alive() && self.launcher.as_ref().is_none_or(platform::StopTarget::alive)
+    }
+
+    fn current(&self) -> bool {
+        platform::local_listener(self.address.port(), *self.address.ip()) == Some(self.pid) && self.alive()
+    }
+
+    /// Validate the reverse TCP tuple of this socket before handing it to the HTTP writer.
+    pub fn connect(&self, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Option<std::net::TcpStream> {
+        if cancelled() || !self.current() {
+            return None;
+        }
+        let timeout = deadline.checked_duration_since(Instant::now())?.min(Duration::from_secs(5));
+        let stream = std::net::TcpStream::connect_timeout(&self.address.into(), timeout).ok()?;
+        let std::net::SocketAddr::V4(client) = stream.local_addr().ok()? else { return None };
+        let until = deadline.min(Instant::now() + Duration::from_millis(500));
+        while !cancelled() && Instant::now() < until && self.alive() {
+            match platform::connection_peer(self.address, client)? {
+                platform::Peer::Process(pid) => {
+                    return (pid == self.pid && self.current() && Instant::now() < until && !cancelled()).then_some(stream);
+                }
+                // Linux has no socket inode for the owner until accept.
+                platform::Peer::AwaitingAccept => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        None
+    }
+}
+
+fn verified_listener(cfg: &Config, child: Option<u32>) -> Option<PinnedListener> {
     let address = loopback_address(cfg)?;
     let port = cfg.port();
     let pid = platform::local_listener(port, address)?;
@@ -126,8 +170,7 @@ fn verified_listener(cfg: &Config, child: Option<u32>) -> Option<impl Fn() -> bo
         Some(_) if root != pid => Some(platform::StopTarget::open(root)?),
         _ => None,
     };
-    Some(move || platform::local_listener(port, address) == Some(pid)
-        && target.alive() && launcher.as_ref().is_none_or(platform::StopTarget::alive))
+    Some(PinnedListener { address: std::net::SocketAddrV4::new(address, port), pid, target, launcher })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

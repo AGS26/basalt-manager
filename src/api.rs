@@ -5,6 +5,8 @@ use crate::config::{Config, StatusField};
 use serde_json::Value;
 use std::time::Duration;
 
+mod local;
+
 #[derive(Clone, Debug, Default)]
 pub struct Health {
     /// Something answers HTTP on the port.
@@ -114,19 +116,10 @@ pub fn status(cfg: &Config) -> Option<Value> {
 /// Tokens that some messages (whether it is of the user, and its text) take with the loaded model.
 pub fn count_tokens(cfg: &Config, model: &str, messages: &[(bool, &str)]) -> Option<u64> {
     // Imported conversations are private even when the server needs no API key.
-    let listening = crate::launcher::authenticated_listener(cfg)?;
+    let listener = crate::launcher::pin_listener(cfg)?;
     let of = |(mine, text): &(bool, &str)| serde_json::json!({"role": if *mine { "user" } else { "assistant" }, "content": text});
     let body = serde_json::json!({"model": model, "messages": messages.iter().map(of).collect::<Vec<_>>()}).to_string();
-    let a = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).redirects(0).build();
-    let request = with_key(cfg, a.post(&format!("{}/v1/messages/count_tokens", cfg.base_url())));
-    if !listening() {
-        return None;
-    }
-    let response = request.set("Content-Type", "application/json").send_string(&body).ok()?;
-    if !(200..300).contains(&response.status()) {
-        return None;
-    }
-    let answer = body_json(response);
+    let answer = local::token_count(&listener, cfg.api_key(), body.as_bytes())?;
     answer.get("input_tokens")?.as_u64().filter(|n| *n > 0)
 }
 
@@ -454,9 +447,112 @@ mod tests {
         assert_eq!(format_field(&v, &f, true), "—");
     }
 
+    fn read_count_request(stream: &std::net::TcpStream) -> Option<(String, Vec<u8>)> {
+        use std::io::{BufRead, BufReader, Read};
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+        if headers.is_empty() {
+            return None;
+        }
+        let headers = headers.to_ascii_lowercase();
+        let len = headers.lines().find_map(|s| s.strip_prefix("content-length: ")).unwrap();
+        let mut bytes = vec![0; len.parse().unwrap()];
+        reader.read_exact(&mut bytes).unwrap();
+        Some((headers, bytes))
+    }
+
+    fn accept_count(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok((stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn token_count_checks_the_server_side_of_the_connection() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+        const SERVER: &str = "MAGMA_COUNT_FIXTURE";
+        if std::env::var_os(SERVER).is_some() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            println!("\nport={}", listener.local_addr().unwrap().port());
+            for cancelled in [true, false] {
+                let mut stream = accept_count(&listener);
+                let request = read_count_request(&stream);
+                if cancelled {
+                    assert!(request.is_none());
+                } else {
+                    assert!(request.unwrap().0.contains("authorization: bearer dummy\r\n"));
+                    let body = r#"{"input_tokens":37}"#;
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                }
+            }
+            // Keep the process alive until the client has consumed the response.
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            return;
+        }
+        let exe = crate::platform::exe_path(std::process::id()).unwrap();
+        let mut cmd = Command::new(&exe);
+        crate::platform::no_window(&mut cmd);
+        let mut child = cmd.args(["--exact", "api::tests::token_count_checks_the_server_side_of_the_connection", "--nocapture"])
+            .env(SERVER, "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let port = (&mut output).lines().map(Result::unwrap).find_map(|s| s.strip_prefix("port=").map(str::to_owned)).unwrap();
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port;
+        cfg.executable = exe.display().to_string();
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+        let listener = crate::launcher::pin_listener(&cfg).unwrap();
+        let checked = std::cell::Cell::new(false);
+        assert!(listener.connect(Instant::now() + Duration::from_secs(2), &|| checked.replace(true)).is_none());
+        let count = count_tokens(&cfg, "model", &[(true, "test")]);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(count, Some(37));
+    }
+
+    #[test]
+    fn token_count_framing_and_limits() {
+        use std::io::Write;
+        let json = r#"{"input_tokens":42}"#;
+        let chunk = format!("{:x}\r\n{json}\r\n", json.len());
+        let large = format!("{json}{}", " ".repeat(65536));
+        for (response, expected) in [
+            (format!("Connection: close\r\n\r\n{json}"), Some(42)),
+            (format!("Transfer-Encoding: chunked\r\n\r\n{chunk}0\r\n\r\n"), Some(42)),
+            (format!("Content-Length: {}\r\n\r\n{large}", large.len()), None),
+            (format!("Transfer-Encoding: chunked\r\n\r\n{chunk}"), None),
+            (format!("Content-Length: 500\r\n\r\n{json}"), None),
+            (format!("Content-Length: {}\r\nTransfer-Encoding: chunked\r\n\r\n{chunk}0\r\n\r\n", json.len()), None),
+            (format!("Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{large}\r\n0\r\n\r\n", large.len()), None),
+            (format!("X-Padding: {}\r\n\r\n{json}", "a".repeat(32768)), None),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut cfg = Config::default();
+            cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = listener.local_addr().unwrap().port().to_string();
+            cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+            let server = std::thread::spawn(move || {
+                let mut stream = accept_count(&listener);
+                read_count_request(&stream).unwrap();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\n{response}");
+            });
+            let count = count_tokens(&cfg, "model", &[(true, "test")]);
+            server.join().unwrap();
+            assert_eq!(count, expected);
+        }
+    }
+
     #[test]
     fn token_counts_only_send_imported_messages_to_the_configured_server() {
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::Write;
         for keyed in [true, false] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -468,17 +564,8 @@ mod tests {
             let server = std::thread::spawn(move || {
                 let mut requests = Vec::new();
                 loop {
-                    let (mut stream, _) = listener.accept().unwrap();
-                    let mut reader = BufReader::new(&stream);
-                    let mut headers = String::new();
-                    while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
-                    if headers.is_empty() {
-                        return requests;
-                    }
-                    let headers = headers.to_ascii_lowercase();
-                    let len = headers.lines().find_map(|s| s.strip_prefix("content-length: ")).unwrap_or("0");
-                    let mut bytes = vec![0; len.parse().unwrap()];
-                    reader.read_exact(&mut bytes).unwrap();
+                    let mut stream = accept_count(&listener);
+                    let Some((headers, bytes)) = read_count_request(&stream) else { return requests };
                     let status = if requests.len() == 1 { "307 Temporary Redirect\r\nLocation: /other" } else { "200 OK" };
                     requests.push((headers, bytes));
                     let body = r#"{"input_tokens":42}"#;

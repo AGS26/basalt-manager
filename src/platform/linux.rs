@@ -423,6 +423,10 @@ fn find_listener(port: u16, address: Option<std::net::Ipv4Addr>) -> Option<u32> 
     if inodes.is_empty() {
         return None;
     }
+    socket_owner(&inodes, address.is_some())
+}
+
+fn socket_owner(inodes: &[String], unique: bool) -> Option<u32> {
     let mut owner = None;
     for e in std::fs::read_dir("/proc").ok()?.flatten() {
         let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
@@ -435,7 +439,7 @@ fn find_listener(port: u16, address: Option<std::net::Ipv4Addr>) -> Option<u32> 
         {
             if let Ok(target) = std::fs::read_link(fd.path()) {
                 if inodes.iter().any(|i| target.to_string_lossy() == *i) {
-                    if address.is_none() {
+                    if !unique {
                         return Some(pid);
                     }
                     if owner.is_some_and(|other| other != pid) {
@@ -448,6 +452,30 @@ fn find_listener(port: u16, address: Option<std::net::Ipv4Addr>) -> Option<u32> 
         }
     }
     owner
+}
+
+pub fn connection_peer(server: std::net::SocketAddrV4, client: std::net::SocketAddrV4) -> Option<super::Peer> {
+    let endpoint = |addr: std::net::SocketAddrV4| {
+        format!("{:08X}:{:04X}", u32::from_ne_bytes(addr.ip().octets()), addr.port())
+    };
+    let (local, remote) = (endpoint(server), endpoint(client));
+    let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    let mut matches = table.lines().skip(1).filter_map(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        if fields.next()? != local || fields.next()? != remote || fields.next()? != "01" {
+            return None;
+        }
+        fields.nth(5) // inode of the established server socket
+    });
+    // The TCP snapshot may precede publication of the accepted socket.
+    let Some(inode) = matches.next() else { return Some(super::Peer::AwaitingAccept) };
+    if matches.next().is_some() {
+        return None;
+    }
+    if inode == "0" {
+        return Some(super::Peer::AwaitingAccept);
+    }
+    socket_owner(&[format!("socket:[{inode}]")], true).map(super::Peer::Process)
 }
 
 pub fn local_timestamp() -> (String, String) {
