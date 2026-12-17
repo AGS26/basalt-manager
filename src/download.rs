@@ -176,9 +176,13 @@ fn hash_into(mut f: &File, h: &mut Sha256, cancel: &AtomicBool, progress: &dyn F
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut h = Sha256::new();
     let file = File::open(path).map_err(|e| e.to_string())?;
-    match hash_into(&file, &mut h, &AtomicBool::new(false), &|_| {}) {
+    sha256_open(&file)
+}
+
+pub fn sha256_open(file: &File) -> Result<String, String> {
+    let mut h = Sha256::new();
+    match hash_into(file, &mut h, &AtomicBool::new(false), &|_| {}) {
         Ok(_) => Ok(hex(h)),
         Err(Error::Failed(e)) => Err(e),
         Err(Error::Cancelled) => Err("cancelled".into()),
@@ -220,7 +224,10 @@ pub fn fetch(job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<
         match transfer(&agent, job, &part, &mut done, cancel, progress) {
             Ok(()) => {
                 if crate::platform::publish_download(&part, job.dest, |file| {
-                    matches_download(file, job, cancel, progress)
+                    use crate::platform::Publication;
+                    matches_download(file, job, cancel, progress).map(|valid| {
+                        if valid { Publication::Replace } else { Publication::Discard }
+                    })
                 })? {
                     return Ok(guard);
                 }

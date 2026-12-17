@@ -19,6 +19,12 @@ fn staging_name() -> String {
     format!(".magma-{:016x}.tmp", random.hash_one(()))
 }
 
+pub enum Publication {
+    Replace,
+    Create,
+    Discard,
+}
+
 pub struct FolderEntry {
     pub name: String,
     /// Links need a separate check against the project root.

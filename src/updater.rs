@@ -236,29 +236,34 @@ fn check_version(
     Ok(())
 }
 
-/// A different release may have been downloaded while waiting for the user.
-fn verified_update(new: &Path, expected: &str) -> Result<download::Guard, String> {
-    let guard = download::lock(new)?;
-    if download::sha256_file(new)? != expected {
-        return Err("SHA-256 mismatch".into());
-    }
-    Ok(guard)
-}
-
 fn install(r: &Release) -> Result<(), String> {
     let exe = platform::program_file().ok_or(LOST)?;
     let new = sibling(&exe, "new");
-    let _guard = verified_update(&new, &r.file.sha256)?;
+    let _guard = download::lock(&new)?;
     let pid = std::process::id();
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let old = backup(&exe, pid, stamp);
     let hash = download::sha256_file(&exe)?;
-    swap(&exe, &new, &old)?;
-    let mut cmd = Command::new(&exe);
-    cmd.arg(AFTER_UPDATE).arg(pid.to_string()).arg(stamp.to_string()).arg(hash);
-    platform::detach(&mut cmd);
-    if let Err(e) = cmd.spawn() {
-        swap(&exe, &old, &new)?;
+    replace_and_start(&exe, &new, &old, &r.file.sha256, &hash, |mut cmd| {
+        cmd.arg(AFTER_UPDATE).arg(pid.to_string()).arg(stamp.to_string()).arg(&hash);
+        platform::detach(&mut cmd);
+        cmd.spawn().map(|_| ())
+    })
+}
+
+fn replace_and_start(
+    exe: &Path, new: &Path, old: &Path, expected: &str, original: &str,
+    start: impl FnOnce(Command) -> std::io::Result<()>,
+) -> Result<(), String> {
+    swap(exe, new, old, expected, original)?;
+    // Keep the installed file open through spawn, then release it before rollback.
+    let launch = || -> std::io::Result<()> {
+        let program = platform::UpdateProbe::open(exe)?;
+        verify_executable(&program.file, expected)?;
+        start(program.command()?)
+    };
+    if let Err(e) = launch() {
+        swap(exe, old, new, original, expected)?;
         return Err(e.to_string());
     }
     Ok(())
@@ -268,11 +273,30 @@ fn backup(exe: &Path, pid: u32, stamp: u128) -> PathBuf {
     sibling(exe, &format!("old-{pid}-{stamp}"))
 }
 
-/// exe -> old, new -> exe. If the second step fails, the first is undone.
-fn swap(exe: &Path, new: &Path, old: &Path) -> Result<(), String> {
-    platform::rename_new(exe, old).map_err(|e| e.to_string())?;
-    if let Err(e) = platform::rename_new(new, exe) {
-        platform::rename_new(old, exe).map_err(|err| err.to_string())?;
+fn verify_executable(file: &std::fs::File, expected: &str) -> std::io::Result<()> {
+    if download::sha256_open(file).map_err(std::io::Error::other)? != expected {
+        return Err(std::io::Error::other("SHA-256 mismatch"));
+    }
+    Ok(())
+}
+
+/// Verify the incoming file before moving the running program. Both directions
+/// require a free destination and preserve a mismatched release or backup.
+fn swap(exe: &Path, new: &Path, old: &Path, expected: &str, original: &str) -> Result<(), String> {
+    let mut moved = false;
+    let result = platform::publish_download(new, exe, |file| {
+        verify_executable(file, expected)?;
+        platform::rename_new(exe, old)?;
+        moved = true;
+        Ok::<_, std::io::Error>(platform::Publication::Create)
+    });
+    if let Err(e) = result {
+        if moved {
+            platform::publish_download(old, exe, |file| {
+                verify_executable(file, original)?;
+                Ok::<_, std::io::Error>(platform::Publication::Create)
+            }).map_err(|err| err.to_string())?;
+        }
         return Err(e.to_string());
     }
     Ok(())
@@ -447,6 +471,41 @@ mod tests {
     }
 
     #[test]
+    fn install_rechecks_the_pending_release_and_rolls_back() {
+        let d = std::env::temp_dir().join(format!("magma-test-install-update-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let exe = d.join("Magma.exe");
+        let (new, old) = (sibling(&exe, "new"), backup(&exe, 123, 456));
+        std::fs::write(&exe, "original").unwrap();
+        std::fs::write(&new, "verified").unwrap();
+        let original = download::sha256_file(&exe).unwrap();
+        let expected = download::sha256_file(&new).unwrap();
+        let guard = download::lock(&new).unwrap();
+        std::fs::write(&new, "switched").unwrap();
+        assert!(replace_and_start(&exe, &new, &old, &expected, &original, |_| panic!("wrong release")).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"original");
+        assert_eq!(std::fs::read(&new).unwrap(), b"switched");
+        std::fs::write(&new, "verified").unwrap();
+        let result = replace_and_start(&exe, &new, &old, &expected, &original, |cmd| {
+            assert_eq!(std::fs::read(cmd.get_program()).unwrap(), b"verified");
+            Err(std::io::Error::other("launch failed"))
+        });
+        assert_eq!(result.unwrap_err(), "launch failed");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"original");
+        assert_eq!(std::fs::read(&new).unwrap(), b"verified");
+        assert!(!old.exists());
+        let result = replace_and_start(&exe, &new, &old, &expected, &original, |_| {
+            std::fs::write(&old, "unrelated").unwrap();
+            Err(std::io::Error::other("launch failed"))
+        });
+        assert_eq!(result.unwrap_err(), "SHA-256 mismatch");
+        assert_eq!(std::fs::read(&old).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"verified");
+        drop(guard);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn swap_and_undo() {
         let d = std::env::temp_dir().join(format!("magma-test-swap-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -454,29 +513,52 @@ mod tests {
         let (new, old) = (sibling(&exe, "new"), sibling(&exe, "old"));
         assert_eq!(new.file_name().unwrap(), "Magma.new.exe");
         std::fs::write(&exe, "1").unwrap();
-        assert!(swap(&exe, &new, &old).is_err()); // nothing downloaded: the current one stays in place
+        let original = download::sha256_file(&exe).unwrap();
+        assert!(swap(&exe, &new, &old, "", &original).is_err()); // nothing downloaded
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "1");
         std::fs::write(&new, "2").unwrap();
-        assert_eq!(verified_update(&new, "different").unwrap_err(), "SHA-256 mismatch");
+        assert_eq!(swap(&exe, &new, &old, "different", &original).unwrap_err(), "SHA-256 mismatch");
         let hash = download::sha256_file(&new).unwrap();
-        let guard = verified_update(&new, &hash).unwrap();
-        assert!(verified_update(&new, &hash).is_err());
+        let guard = download::lock(&new).unwrap();
+        assert!(download::lock(&new).is_err());
         std::fs::write(&old, "personal").unwrap();
-        assert!(swap(&exe, &new, &old).is_err());
+        assert!(swap(&exe, &new, &old, &hash, &original).is_err());
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "personal");
         let old = backup(&exe, 123, 456);
-        swap(&exe, &new, &old).unwrap();
+        swap(&exe, &new, &old, &hash, &original).unwrap();
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "2");
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "1");
         // A failed launch rolls back, without overwriting a file that appeared in the meantime.
         std::fs::write(&new, "unrelated").unwrap();
-        assert!(swap(&exe, &old, &new).is_err());
+        assert!(swap(&exe, &old, &new, &original, &hash).is_err());
         assert_eq!(std::fs::read_to_string(&new).unwrap(), "unrelated");
         std::fs::remove_file(&new).unwrap();
-        swap(&exe, &old, &new).unwrap();
+        swap(&exe, &old, &new, &original, &hash).unwrap();
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "1");
         assert_eq!(std::fs::read_to_string(&new).unwrap(), "2");
         drop(guard);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn restart_uses_the_verified_program_despite_a_late_rename() {
+        let d = std::env::temp_dir().join(format!("magma-test-late-rename-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let exe = d.join("Magma.exe");
+        let (new, old) = (sibling(&exe, "new"), backup(&exe, 123, 456));
+        std::fs::write(&exe, "1").unwrap();
+        std::fs::write(&new, "2").unwrap();
+        let expected = download::sha256_file(&new).unwrap();
+        let original = download::sha256_file(&exe).unwrap();
+        replace_and_start(&exe, &new, &old, &expected, &original, |cmd| {
+            // Windows blocks the rename. Linux launches through the open descriptor.
+            if std::fs::rename(&exe, &new).is_ok() {
+                std::fs::write(&exe, "replacement").unwrap();
+            }
+            assert_eq!(std::fs::read(cmd.get_program()).unwrap(), b"2");
+            Ok(())
+        }).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"1");
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -492,7 +574,11 @@ mod tests {
         std::fs::write(&exe, "1").unwrap();
         std::fs::write(&new, "2").unwrap();
         let args = [AFTER_UPDATE.into(), "123".into(), "456".into(), download::sha256_file(&exe).unwrap()];
-        swap(&exe, &new, &old).unwrap();
+        let expected = download::sha256_file(&new).unwrap();
+        replace_and_start(&exe, &new, &old, &expected, &args[3], |cmd| {
+            assert_eq!(std::fs::read(cmd.get_program()).unwrap(), b"2");
+            Ok(())
+        }).unwrap();
         assert!(previous(&exe, &[]).is_none());
         assert!(previous(&exe, &args[..2]).is_none());
         let (path, hash) = previous(&exe, &args).unwrap();

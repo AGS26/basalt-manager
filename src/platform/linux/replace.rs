@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use crate::platform::Publication;
 use std::path::Path;
 
 fn check(ok: bool) -> io::Result<()> {
@@ -32,7 +33,7 @@ fn same(dir: &File, name: &CStr, expected: &Metadata) -> io::Result<bool> {
 /// Isolate the completed part before hashing. A new entry at the public part
 /// name cannot be published, discarded or overwritten by rollback.
 pub fn publish_download<E: From<io::Error>>(
-    part: &Path, dest: &Path, verify: impl FnOnce(&File) -> Result<bool, E>,
+    part: &Path, dest: &Path, verify: impl FnOnce(&File) -> Result<Publication, E>,
 ) -> Result<bool, E> {
     let dest = std::path::absolute(dest)?;
     let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
@@ -55,17 +56,19 @@ pub fn publish_download<E: From<io::Error>>(
     let publish = || -> Result<bool, E> {
         check(same(&stage, entry, &original)?)?;
         let before = file.metadata()?;
-        let valid = verify(&file)?;
+        let action = verify(&file)?;
         let after = file.metadata()?;
         check(after.nlink() == 1 && before.len() == after.len()
             && before.ctime() == after.ctime() && before.ctime_nsec() == after.ctime_nsec()
             && before.modified()? == after.modified()? && same(&stage, entry, &original)?)?;
-        if valid {
-            move_entry(&stage, entry, &dir, &target, 0)?;
-        } else {
+        if matches!(action, Publication::Discard) {
             syscall(unsafe { libc::unlinkat(stage.as_raw_fd(), entry.as_ptr(), 0) })?;
+            Ok(false)
+        } else {
+            let flags = if matches!(action, Publication::Create) { libc::RENAME_NOREPLACE } else { 0 };
+            move_entry(&stage, entry, &dir, &target, flags)?;
+            Ok(true)
         }
-        Ok(valid)
     };
     let result = match move_entry(&dir, &source, &stage, entry, libc::RENAME_NOREPLACE) {
         Ok(()) => {

@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
+use crate::platform::Publication;
 use std::path::Path;
 use windows_sys::Win32::Storage::FileSystem::*;
 
@@ -36,7 +37,7 @@ fn rename_handle(file: &File, dir: &File, name: &OsStr, replace: bool) -> io::Re
 
 /// Exclude writes and renames from the first read through publication or discard.
 pub fn publish_download<E: From<io::Error>>(
-    part: &Path, dest: &Path, verify: impl FnOnce(&File) -> Result<bool, E>,
+    part: &Path, dest: &Path, verify: impl FnOnce(&File) -> Result<Publication, E>,
 ) -> Result<bool, E> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let dest = std::path::absolute(dest)?;
@@ -50,14 +51,15 @@ pub fn publish_download<E: From<io::Error>>(
     if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !super::single_link(&file)? {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
     }
-    let valid = verify(&file)?;
-    if valid {
-        let name = dest.file_name().ok_or(io::Error::from(io::ErrorKind::InvalidInput))?;
-        rename_handle(&file, &dir, name, true)?;
-    } else {
+    let action = verify(&file)?;
+    if matches!(action, Publication::Discard) {
         super::discard(&file)?;
+        Ok(false)
+    } else {
+        let name = dest.file_name().ok_or(io::Error::from(io::ErrorKind::InvalidInput))?;
+        rename_handle(&file, &dir, name, matches!(action, Publication::Replace))?;
+        Ok(true)
     }
-    Ok(valid)
 }
 
 fn security(file: &File) -> io::Result<Vec<u8>> {
