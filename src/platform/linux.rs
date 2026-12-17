@@ -73,6 +73,12 @@ pub(super) fn create_child(parent: &std::fs::File, name: &std::ffi::OsStr, direc
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
+pub fn backup_id(file: &std::fs::File) -> std::io::Result<u128> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((u128::from(meta.dev()) << 64) | u128::from(meta.ino()))
+}
+
 pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     Ok(file.metadata()?.nlink() == 1)

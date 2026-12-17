@@ -164,12 +164,22 @@ fn create_entry(parent: &std::fs::File, name: &std::ffi::OsStr, directory: bool,
 }
 
 pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {
+    Ok(file_info(file)?.nNumberOfLinks == 1)
+}
+
+pub fn backup_id(file: &std::fs::File) -> std::io::Result<u128> {
+    let info = file_info(file)?;
+    Ok((u128::from(info.dwVolumeSerialNumber) << 64)
+        | (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow))
+}
+
+fn file_info(file: &std::fs::File) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(info.nNumberOfLinks == 1)
+    Ok(info)
 }
 
 pub const CAN_UNDO_CREATION: bool = true;
