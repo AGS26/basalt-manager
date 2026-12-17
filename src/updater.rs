@@ -197,11 +197,15 @@ fn sibling(exe: &Path, tag: &str) -> PathBuf {
     exe.with_file_name(name)
 }
 
+fn update_job<'a>(new: &'a Path, r: &'a Release) -> Job<'a> {
+    Job { url: &r.file.url, dest: new, size: r.file.size, sha256: &r.file.sha256 }
+}
+
 fn fetch(r: &Release, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<(), download::Error> {
     let exe = platform::program_file().ok_or_else(|| download::Error::Failed(LOST.into()))?;
     let new = sibling(&exe, "new");
     let _guard = download::fetch(
-        &Job { url: &r.file.url, dest: &new, size: r.file.size, sha256: &r.file.sha256 },
+        &update_job(&new, r),
         cancel,
         &|step| {
             if let download::Step::Downloading(done) = step {
@@ -209,14 +213,24 @@ fn fetch(r: &Release, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<(),
             }
         },
     )?;
-    platform::make_runnable(&new)?;
-    // it must run on this machine and be the version it claims before it replaces anything
-    let mut cmd = Command::new(&new);
+    check_version(&new, r, cancel, |cmd| crate::probe::run_capture(cmd, Duration::from_secs(30)))
+}
+
+fn check_version(
+    new: &Path, r: &Release, cancel: &AtomicBool, run: impl FnOnce(Command) -> Option<String>,
+) -> Result<(), download::Error> {
+    // The destination lock only coordinates Magma instances. Pin the program
+    // before hashing it again, including when fetch reused an existing download.
+    let program = platform::UpdateProbe::open(new)?;
+    if !download::matches_download(&program.file, &update_job(new, r), cancel, &|_| {})? {
+        return Err(download::Error::Failed("SHA-256 mismatch".into()));
+    }
+    let mut cmd = program.command()?;
     cmd.arg("--version");
     platform::no_window(&mut cmd);
-    let out = crate::probe::run_capture(cmd, Duration::from_secs(30)).unwrap_or_default();
-    if parse_version(&out) != parse_version(&r.version) {
-        let _ = std::fs::remove_file(&new);
+    let out = run(cmd).unwrap_or_default();
+    // Never delete by name on failure. A replacement could now occupy it.
+    if parse_version(&out) != parse_version(&r.version) || !program.still_present()? {
         return Err(download::Error::Failed("the new version does not start".into()));
     }
     Ok(())
@@ -379,6 +393,57 @@ mod tests {
         v["assets"] = json!([]);
         assert!(parse_release(&v, "0.1.0").is_err());
         assert!(parse_release(&json!({}), "0.1.0").is_err());
+    }
+
+    #[test]
+    fn update_probe_can_start_a_local_binary() {
+        let d = std::env::temp_dir().join(format!("magma-test-probe-binary-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let new = d.join("Magma.new.exe");
+        std::fs::copy(platform::program_file().unwrap(), &new).unwrap();
+        let program = platform::UpdateProbe::open(&new).unwrap();
+        let mut cmd = program.command().unwrap();
+        platform::no_window(&mut cmd);
+        // Ask the test harness to list one test without running it.
+        cmd.args(["--list", "updater::tests::swap_and_undo"]);
+        let out = crate::probe::run_capture(cmd, Duration::from_secs(30)).unwrap();
+        assert!(out.contains("updater::tests::swap_and_undo"));
+        assert!(program.still_present().unwrap());
+        drop(program);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn version_probe_checks_the_download_before_running_it() {
+        let d = std::env::temp_dir().join(format!("magma-test-probe-update-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let new = d.join("Magma.new.exe");
+        let mut r = parse_release(&release("v9.0.0"), "0.1.0").unwrap().unwrap();
+        std::fs::write(&new, b"verified").unwrap();
+        r.file.size = 8;
+        r.file.sha256 = download::sha256_file(&new).unwrap();
+        let cancel = AtomicBool::new(false);
+        std::fs::write(&new, b"switched").unwrap();
+        assert!(check_version(&new, &r, &cancel, |_| panic!("unverified program")).is_err());
+        assert_eq!(std::fs::read(&new).unwrap(), b"switched");
+        std::fs::write(&new, b"verified").unwrap();
+        assert_eq!(check_version(&new, &r, &AtomicBool::new(true), |_| panic!("cancelled")),
+            Err(download::Error::Cancelled));
+        check_version(&new, &r, &cancel, |cmd| {
+            assert_eq!(std::fs::read(cmd.get_program()).unwrap(), b"verified");
+            Some("Magma 9.0.0".into())
+        }).unwrap();
+        assert!(check_version(&new, &r, &cancel, |cmd| {
+            let _ = std::fs::rename(&new, d.join("moved"));
+            if !new.exists() {
+                std::fs::write(&new, b"switched").unwrap();
+            }
+            assert_eq!(std::fs::read(cmd.get_program()).unwrap(), b"verified");
+            None
+        }).is_err());
+        let expected = if d.join("moved").exists() { b"switched" } else { b"verified" };
+        assert_eq!(std::fs::read(&new).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

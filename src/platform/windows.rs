@@ -363,8 +363,35 @@ pub fn can_update() -> bool {
     cfg!(target_arch = "x86_64")
 }
 
-pub fn make_runnable(_file: &std::path::Path) -> std::io::Result<()> {
-    Ok(())
+pub struct UpdateProbe {
+    pub file: std::fs::File,
+    path: PathBuf,
+    _parent: std::fs::File,
+}
+
+impl UpdateProbe {
+    pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let parent = open_parent(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+        let file = std::fs::File::options().read(true).share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        let file = check_path(file, path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !single_link(&file)? {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Self { file, path: path.into(), _parent: parent })
+    }
+
+    pub fn command(&self) -> std::io::Result<Command> {
+        check_path(self.file.try_clone()?, &self.path)?;
+        Ok(Command::new(&self.path))
+    }
+
+    pub fn still_present(&self) -> std::io::Result<bool> {
+        Ok(check_path(self.file.try_clone()?, &self.path).is_ok())
+    }
 }
 
 /// Name of a Linux, and version of its C library.

@@ -252,7 +252,43 @@ pub fn can_update() -> bool {
     cfg!(target_arch = "x86_64") && image().is_some()
 }
 
-pub fn make_runnable(file: &Path) -> std::io::Result<()> {
+pub struct UpdateProbe {
+    pub file: std::fs::File,
+    path: PathBuf,
+    original: std::fs::Metadata,
+}
+
+impl UpdateProbe {
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        let file = open_resolved(path, false)?;
+        let original = file.metadata()?;
+        if !original.is_file() || !single_link(&file)? {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Self { file, path: path.into(), original })
+    }
+
+    pub fn command(&self) -> std::io::Result<Command> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let now = self.file.metadata()?;
+        if now.ctime() != self.original.ctime() || now.ctime_nsec() != self.original.ctime_nsec()
+            || !self.still_present()? {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        self.file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        // exec resolves this descriptor before close-on-exec takes effect.
+        Ok(Command::new(format!("/proc/self/fd/{}", self.file.as_raw_fd())))
+    }
+
+    pub fn still_present(&self) -> std::io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let now = self.path.symlink_metadata()?;
+        Ok(now.dev() == self.original.dev() && now.ino() == self.original.ino()
+            && now.nlink() == 1 && now.len() == self.original.len() && now.modified()? == self.original.modified()?)
+    }
+}
+
+fn make_runnable(file: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))
 }

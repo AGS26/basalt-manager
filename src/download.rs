@@ -256,7 +256,7 @@ fn verified(path: &Path, job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)
     Ok(valid && after.is_file() && after.len() == job.size && before.modified()? == after.modified()?)
 }
 
-fn matches_download(file: &File, job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<bool, Error> {
+pub fn matches_download(file: &File, job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<bool, Error> {
     let mut h = Sha256::new();
     let size = hash_into(file, &mut h, cancel, progress)?;
     Ok(size == job.size && hex(h) == job.sha256)
