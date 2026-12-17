@@ -108,11 +108,12 @@ pub fn benchmark_listener(cfg: &Config, child: u32) -> Option<impl Fn() -> bool>
     verified_listener(cfg, Some(child))
 }
 
+fn loopback_address(cfg: &Config) -> Option<std::net::Ipv4Addr> {
+    cfg.host().parse::<std::net::Ipv4Addr>().ok().filter(|a| a.is_loopback())
+}
+
 fn verified_listener(cfg: &Config, child: Option<u32>) -> Option<impl Fn() -> bool> {
-    let address = cfg.host().parse::<std::net::Ipv4Addr>().ok()?;
-    if !address.is_loopback() {
-        return None;
-    }
+    let address = loopback_address(cfg)?;
     let port = cfg.port();
     let pid = platform::local_listener(port, address)?;
     let target = platform::StopTarget::open(pid)?;
@@ -199,12 +200,48 @@ pub struct StopReport {
     pub still_listening: bool,
 }
 
+fn stop_targets<T>(
+    top: u32,
+    procs: &[platform::ProcInfo],
+    open: impl Fn(u32) -> Option<T>,
+    benchmark: Option<(u32, impl FnOnce() -> bool)>,
+) -> Vec<(u32, T)> {
+    if benchmark.as_ref().is_some_and(|(pid, _)| *pid != top) {
+        return Vec::new();
+    }
+    let targets = platform::basalt_tree(top, procs, open);
+    // Check the original Child after pinning. A replacement with the same PID
+    // cannot pass this check, and later signals use only the pinned handles.
+    if benchmark.is_some_and(|(_, running)| !running()) {
+        return Vec::new();
+    }
+    targets
+}
+
 /// Stops Basalt: clean unload (the engine saves its profile), retries while busy, then closes the process tree.
 /// `known_pid`: the process this app started, if any (useful even before it listens on the port).
 pub fn stop(
     cfg: &Config,
     known_pid: Option<u32>,
     progress: &dyn Fn(StopStage),
+) -> StopReport {
+    stop_inner(cfg, known_pid, progress, None)
+}
+
+/// A stopped test child never authorizes a fresh lookup by its old PID.
+pub fn stop_benchmark(cfg: &Config, child: &mut Child) -> StopReport {
+    match child.try_wait() {
+        Ok(Some(_)) => StopReport { foreign: platform::listener_pid(cfg.port()).is_some(), ..Default::default() },
+        Err(_) => StopReport { foreign: true, ..Default::default() },
+        Ok(None) => stop_inner(cfg, Some(child.id()), &|_| {}, Some(child)),
+    }
+}
+
+fn stop_inner(
+    cfg: &Config,
+    known_pid: Option<u32>,
+    progress: &dyn Fn(StopStage),
+    benchmark: Option<&mut Child>,
 ) -> StopReport {
     let mut r = StopReport::default();
     let port = cfg.port();
@@ -226,10 +263,12 @@ pub fn stop(
     } else {
         engine(pid) || server(pid)
     };
-    let targets = platform::basalt_tree(top, &procs, |pid| {
+    let testing = benchmark.is_some();
+    let expected = benchmark.map(|child| (child.id(), move || matches!(child.try_wait(), Ok(None))));
+    let targets = stop_targets(top, &procs, |pid| {
         let target = platform::StopTarget::open(pid)?;
         (owned(pid) && target.alive()).then_some(target)
-    });
+    }, expected);
     let original = |pid| platform::original_target(&targets, pid, platform::StopTarget::alive);
     if original(listener.unwrap_or(top)).is_none() {
         r.foreign = true;
@@ -238,7 +277,14 @@ pub fn stop(
     r.was_running = true;
 
     if let Some(pid) = listener {
-        let listening = || platform::listener_pid(port) == Some(pid) && original(pid).is_some();
+        let listening = || {
+            let owner = if testing {
+                loopback_address(cfg).and_then(|a| platform::local_listener(port, a))
+            } else {
+                platform::listener_pid(port)
+            };
+            owner == Some(pid) && original(pid).is_some() && (!testing || original(top).is_some())
+        };
         if !listening() {
             r.foreign = true;
             return r;
@@ -485,6 +531,35 @@ fn cut_details(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn benchmark_stop_only_targets_the_original_child() {
+        let process = |pid, ppid| platform::ProcInfo { pid, ppid };
+        let procs = [process(11, 1), process(12, 11), process(21, 1), process(22, 21)];
+        let engine = |pid| matches!(pid, 11 | 21);
+        let server = |pid| matches!(pid, 12 | 22);
+        let select = |listener, running| {
+            let top = platform::basalt_root(listener, Some(11), &procs, &engine, &server).unwrap();
+            stop_targets(top, &procs, Some, Some((11, || running)))
+        };
+        assert!(select(Some(21), true).is_empty(), "another instance took the port");
+        assert!(select(Some(22), true).is_empty(), "another Python server took the port");
+        assert!(select(Some(11), false).is_empty(), "the original PID was reused");
+        assert!(select(None, false).is_empty());
+        assert_eq!(select(Some(11), true), [(11, 11), (12, 12)]);
+        assert_eq!(select(None, true), [(11, 11), (12, 12)]);
+        #[cfg(windows)]
+        assert_eq!(select(Some(12), true), [(11, 11), (12, 12)]);
+
+        let running = std::cell::Cell::new(true);
+        let targets = stop_targets(11, &procs, |pid| {
+            if pid == 12 {
+                running.set(false);
+            }
+            Some(pid)
+        }, Some((11, || running.get())));
+        assert!(targets.is_empty(), "the launcher exited while pinning its tree");
+    }
 
     #[test]
     fn only_the_configured_executable_matches() {

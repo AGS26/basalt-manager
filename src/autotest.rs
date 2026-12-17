@@ -130,11 +130,13 @@ pub fn run(
             Err(e) => row.error = e,
             Ok(started) => {
                 let mut child = started.child;
-                let pid = child.id();
                 let outcome = measure(&c, &mut child, &started.log, lang, cancel, &|f, w| step(f, w));
                 step(0.93, t(lang, "stopping_btn"));
-                let report = launcher::stop(&c, Some(pid), &|_| {});
-                if report.foreign || report.still_listening {
+                let report = launcher::stop_benchmark(&c, &mut child);
+                if report.foreign {
+                    return Err(t(lang, "test_unverified").into());
+                }
+                if report.still_listening {
                     return Err(launcher::stop_summary(&report, lang).1);
                 }
                 if !matches!(child.try_wait(), Ok(Some(_))) {
