@@ -85,27 +85,22 @@ pub fn from_health_json(v: &Value) -> Health {
     }
 }
 
-/// Read the key only once so a changing key file cannot bypass the ownership check.
-fn automatic_get(cfg: &Config, timeout: Duration) -> Option<impl Fn(&str) -> Option<Value> + '_> {
-    let auth = match cfg.api_key() {
-        Some(key) => Some((key, crate::launcher::authenticated_listener(cfg)?)),
-        None => None,
+/// Pin one process and read the key once for the whole query, including the optional /props.
+fn automatic_get(cfg: &Config, timeout: Duration) -> Option<impl Fn(&'static str) -> Option<Value> + '_> {
+    enum Client {
+        Authenticated(crate::launcher::PinnedListener, String),
+        Plain(ureq::Agent),
+    }
+    let client = match cfg.api_key() {
+        Some(key) => Client::Authenticated(crate::launcher::pin_listener(cfg)?, key),
+        None => Client::Plain(agent(timeout)),
     };
-    let a = if auth.is_some() {
-        ureq::AgentBuilder::new().timeout(timeout).redirects(0).build()
-    } else {
-        agent(timeout)
-    };
-    Some(move |path: &str| {
-        let mut request = a.get(&format!("{}{path}", cfg.base_url()));
-        if let Some((k, listening)) = &auth {
-            request = request.set("Authorization", &format!("Bearer {k}"));
-            if !listening() {
-                return None;
-            }
+    Some(move |path: &'static str| match &client {
+        Client::Authenticated(listener, key) => local::metadata(listener, key, path, timeout),
+        Client::Plain(agent) => {
+            let response = agent.get(&format!("{}{path}", cfg.base_url())).call().ok()?;
+            (200..300).contains(&response.status()).then(|| body_json(response))
         }
-        let response = request.call().ok()?;
-        (200..300).contains(&response.status()).then(|| body_json(response))
     })
 }
 
@@ -447,7 +442,7 @@ mod tests {
         assert_eq!(format_field(&v, &f, true), "—");
     }
 
-    fn read_count_request(stream: &std::net::TcpStream) -> Option<(String, Vec<u8>)> {
+    fn read_local_request(stream: &std::net::TcpStream) -> Option<(String, Vec<u8>)> {
         use std::io::{BufRead, BufReader, Read};
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut reader = BufReader::new(stream);
@@ -457,13 +452,13 @@ mod tests {
             return None;
         }
         let headers = headers.to_ascii_lowercase();
-        let len = headers.lines().find_map(|s| s.strip_prefix("content-length: ")).unwrap();
+        let len = headers.lines().find_map(|s| s.strip_prefix("content-length: ")).unwrap_or("0");
         let mut bytes = vec![0; len.parse().unwrap()];
         reader.read_exact(&mut bytes).unwrap();
         Some((headers, bytes))
     }
 
-    fn accept_count(listener: &std::net::TcpListener) -> std::net::TcpStream {
+    fn accept_local(listener: &std::net::TcpListener) -> std::net::TcpStream {
         listener.set_nonblocking(true).unwrap();
         let start = std::time::Instant::now();
         loop {
@@ -477,24 +472,27 @@ mod tests {
     }
 
     #[test]
-    fn token_count_checks_the_server_side_of_the_connection() {
+    fn checked_http_requests_use_the_server_side_of_each_connection() {
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Command, Stdio};
         use std::time::Instant;
-        const SERVER: &str = "MAGMA_COUNT_FIXTURE";
+        const SERVER: &str = "MAGMA_LOCAL_HTTP_FIXTURE";
         if std::env::var_os(SERVER).is_some() {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             println!("\nport={}", listener.local_addr().unwrap().port());
-            for cancelled in [true, false] {
-                let mut stream = accept_count(&listener);
-                let request = read_count_request(&stream);
-                if cancelled {
-                    assert!(request.is_none());
-                } else {
-                    assert!(request.unwrap().0.contains("authorization: bearer dummy\r\n"));
-                    let body = r#"{"input_tokens":37}"#;
-                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-                }
+            assert!(read_local_request(&accept_local(&listener)).is_none());
+            for (method, body) in [
+                ("post /v1/messages/count_tokens", r#"{"input_tokens":37}"#),
+                ("get /v1/status", r#"{"free":23}"#),
+                ("get /v1/models", r#"{"data":[{"id":"model","architecture":{"input_modalities":["image"]}}]}"#),
+                ("get /props", r#"{"basalt":{"capabilities":["documents"]}}"#),
+            ] {
+                let mut stream = accept_local(&listener);
+                let (headers, bytes) = read_local_request(&stream).unwrap();
+                assert!(headers.starts_with(&format!("{method} http/1.1\r\n")));
+                assert!(headers.contains("authorization: bearer dummy\r\n"));
+                assert_eq!(bytes.is_empty(), method.starts_with("get"));
+                write!(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len()).unwrap();
             }
             // Keep the process alive until the client has consumed the response.
             std::io::stdin().read_line(&mut String::new()).unwrap();
@@ -503,7 +501,7 @@ mod tests {
         let exe = crate::platform::exe_path(std::process::id()).unwrap();
         let mut cmd = Command::new(&exe);
         crate::platform::no_window(&mut cmd);
-        let mut child = cmd.args(["--exact", "api::tests::token_count_checks_the_server_side_of_the_connection", "--nocapture"])
+        let mut child = cmd.args(["--exact", "api::tests::checked_http_requests_use_the_server_side_of_each_connection", "--nocapture"])
             .env(SERVER, "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let port = (&mut output).lines().map(Result::unwrap).find_map(|s| s.strip_prefix("port=").map(str::to_owned)).unwrap();
@@ -515,8 +513,12 @@ mod tests {
         let checked = std::cell::Cell::new(false);
         assert!(listener.connect(Instant::now() + Duration::from_secs(2), &|| checked.replace(true)).is_none());
         let count = count_tokens(&cfg, "model", &[(true, "test")]);
+        let metadata = status(&cfg);
+        let can = abilities(&cfg, "model");
         assert!(child.wait().unwrap().success());
         assert_eq!(count, Some(37));
+        assert_eq!(metadata.unwrap()["free"], 23);
+        assert!(can.is_some_and(|a| a.images && a.documents));
     }
 
     #[test]
@@ -540,8 +542,8 @@ mod tests {
             cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = listener.local_addr().unwrap().port().to_string();
             cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
             let server = std::thread::spawn(move || {
-                let mut stream = accept_count(&listener);
-                read_count_request(&stream).unwrap();
+                let mut stream = accept_local(&listener);
+                read_local_request(&stream).unwrap();
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\n{response}");
             });
             let count = count_tokens(&cfg, "model", &[(true, "test")]);
@@ -564,8 +566,8 @@ mod tests {
             let server = std::thread::spawn(move || {
                 let mut requests = Vec::new();
                 loop {
-                    let mut stream = accept_count(&listener);
-                    let Some((headers, bytes)) = read_count_request(&stream) else { return requests };
+                    let mut stream = accept_local(&listener);
+                    let Some((headers, bytes)) = read_local_request(&stream) else { return requests };
                     let status = if requests.len() == 1 { "307 Temporary Redirect\r\nLocation: /other" } else { "200 OK" };
                     requests.push((headers, bytes));
                     let body = r#"{"input_tokens":42}"#;
@@ -660,9 +662,9 @@ mod tests {
                 ("200 OK", "{}"),
                 ("401 Unauthorized", ""),
                 ("200 OK", r#"{"loaded":true}"#),
-                ("200 OK", "{}"),
-                ("200 OK", r#"{"data":[]}"#),
-                ("200 OK", "{}"),
+                ("200 OK", r#"{"free":42}"#),
+                ("200 OK", r#"{"data":[{"id":"model","architecture":{"input_modalities":["image"]}}]}"#),
+                ("200 OK", r#"{"basalt":{"capabilities":["answer_now"]}}"#),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut headers = String::new();
@@ -689,13 +691,15 @@ mod tests {
         let _ = std::net::TcpStream::connect(addr);
         let (requests, _) = server.join().unwrap();
         assert!(foreign_status.is_none() && foreign_abilities.is_none());
-        assert!(trusted_status.is_some() && trusted_abilities.is_some());
+        assert_eq!(trusted_status.unwrap()["free"], 42);
+        assert!(trusted_abilities.is_some_and(|a| a.images && a.answer_now));
         assert!(requests[1].starts_with("get /v1/models "));
         assert!(requests[..3].iter().all(|r| !r.contains("authorization:")));
         assert!(requests[3].starts_with("get /v1/status "));
         assert!(requests[4].starts_with("get /v1/models "));
         assert!(requests[5].starts_with("get /props "));
         assert!(requests[3..].iter().all(|r| r.contains("authorization: bearer dummy\r\n")));
+        assert!(requests[3..].iter().all(|r| r.contains("connection: close\r\n")));
     }
 
     #[test]
@@ -718,6 +722,30 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_status_rejects_redirects_and_incomplete_json_responses() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = listener.local_addr().unwrap().port().to_string();
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+        let server = std::thread::spawn(move || {
+            for response in [
+                "302 Found\r\nLocation: /other\r\nContent-Length: 2",
+                "200 OK\r\nContent-Length: 100",
+            ] {
+                let mut stream = accept_local(&listener);
+                let (headers, _) = read_local_request(&stream).unwrap();
+                assert!(headers.starts_with("get /v1/status "));
+                write!(stream, "HTTP/1.1 {response}\r\n\r\n{{}}").unwrap();
+            }
+        });
+        assert!(status(&cfg).is_none());
+        assert!(status(&cfg).is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
     fn no_props_after_the_listener_disappears_even_on_keep_alive() {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -728,16 +756,18 @@ mod tests {
         cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            drop(listener);
             stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut reader = BufReader::new(&stream);
             let mut headers = String::new();
             while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
             assert!(headers.starts_with("GET /v1/models "));
-            write!(&stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+            drop(listener);
+            let body = r#"{"data":[{"id":"model","architecture":{"input_modalities":["image"]}}]}"#;
+            write!(&stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
             assert_eq!(stream.read(&mut [0]).unwrap(), 0);
         });
-        assert!(abilities(&cfg, "model").is_some());
+        let partial = abilities(&cfg, "model").unwrap();
+        assert!(partial.images && !partial.answer_now);
         server.join().unwrap();
     }
 

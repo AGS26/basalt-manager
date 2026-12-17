@@ -11,6 +11,8 @@ use ureq_proto::BodyMode;
 
 const HEADER_LIMIT: usize = 32 * 1024;
 const COUNT_LIMIT: usize = 64 * 1024;
+// Preserve the previous ureq into_string limit for server metadata.
+const METADATA_LIMIT: usize = 10 * 1024 * 1024;
 
 struct Connection<'a> {
     socket: TcpStream,
@@ -57,25 +59,33 @@ impl<'a> Connection<'a> {
         Some(n)
     }
 
-    fn post(mut self, request: Request<()>, mut data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    fn exchange(mut self, request: Request<()>, data: Option<&[u8]>, limit: usize) -> Option<Vec<u8>> {
         let mut head = Call::new(request).ok()?.proceed();
         let mut buf = vec![0; HEADER_LIMIT];
         let n = head.write(&mut buf).ok()?;
         if !head.can_proceed() {
             return None;
         }
-        let SendRequestResult::SendBody(mut body) = head.proceed().ok()?? else { return None };
-        self.send(&buf[..n])?;
-        while !data.is_empty() {
-            let (used, n) = body.write(data, &mut buf).ok()?;
-            if used == 0 {
-                return None;
+        let mut response = match (head.proceed().ok()??, data) {
+            (SendRequestResult::RecvResponse(response), None) => {
+                self.send(&buf[..n])?;
+                response
             }
-            self.send(&buf[..n])?;
-            data = &data[used..];
-        }
+            (SendRequestResult::SendBody(mut body), Some(mut bytes)) => {
+                self.send(&buf[..n])?;
+                while !bytes.is_empty() {
+                    let (used, n) = body.write(bytes, &mut buf).ok()?;
+                    if used == 0 {
+                        return None;
+                    }
+                    self.send(&buf[..n])?;
+                    bytes = &bytes[used..];
+                }
+                body.proceed()?
+            }
+            _ => return None,
+        };
 
-        let mut response = body.proceed()?;
         let mut pending = Vec::new();
         let mut header_bytes = 0;
         loop {
@@ -143,6 +153,17 @@ pub(super) fn token_count(listener: &PinnedListener, key: Option<String>, body: 
     if let Some(key) = key {
         request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
     }
-    let data = connection.post(request.body(()).ok()?, body, COUNT_LIMIT)?;
+    let data = connection.exchange(request.body(()).ok()?, Some(body), COUNT_LIMIT)?;
+    serde_json::from_slice(&data).ok()
+}
+
+pub(super) fn metadata(listener: &PinnedListener, key: &str, path: &'static str, timeout: Duration) -> Option<serde_json::Value> {
+    let connection = Connection::open(listener, timeout, &|| false)?;
+    let addr = connection.socket.peer_addr().ok()?;
+    let request = Request::get(format!("http://{addr}{path}"))
+        .header(header::CONNECTION, "close")
+        .header(header::AUTHORIZATION, format!("Bearer {key}"))
+        .body(()).ok()?;
+    let data = connection.exchange(request, None, METADATA_LIMIT)?;
     serde_json::from_slice(&data).ok()
 }
