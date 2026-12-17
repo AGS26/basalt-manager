@@ -687,6 +687,7 @@ fn decimal(text: String, lang: Lang) -> String {
 fn explain(problem: &Problem, server: &Server, address: &str) -> String {
     let key = match problem {
         Problem::Unreachable => "chat_unreachable",
+        Problem::Unverified => "chat_unverified",
         Problem::Cut => "chat_cut",
         Problem::LowRam => "chat_low_ram",
         Problem::TooLong => "chat_too_long",
@@ -2719,12 +2720,12 @@ mod tests {
 
     impl Window {
         fn new(phase: Phase) -> Self {
-            Self::on_port(phase, "9", "m") // nothing listens there
+            let mut cfg = Config::default();
+            cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = "9".into();
+            Self::with_config(phase, cfg, "m")
         }
 
-        fn on_port(phase: Phase, port: &str, model: &str) -> Self {
-            let mut cfg = Config::default();
-            cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port.into();
+        fn with_config(phase: Phase, cfg: Config, model: &str) -> Self {
             let server = Server { phase, restarting: false, percent: None, model: model.into(), name: "Model".into(), context: Some(131_072), lang: Lang::En, percent_used: false, size: 14.0 };
             let ctrl = Controller::new(cfg, Lang::En, std::sync::Arc::new(|| {}));
             static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -3808,15 +3809,13 @@ mod tests {
         assert!(w.view.panel.is_none());
     }
 
-    /// With Basalt running (MAGMA_TEST_PORT) and a context of 32K.
+    /// With Basalt running (MAGMA_TEST_PORT and MAGMA_TEST_CONFIG) and a context of 32K.
     #[test]
     #[ignore]
     fn real_summary() {
-        let port = std::env::var("MAGMA_TEST_PORT").unwrap();
-        let mut cfg = Config::default();
-        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port.clone();
+        let cfg = chat::real_chat_config();
         let health = api::health(&cfg);
-        let mut w = Window::on_port(Phase::Running, &port, &health.model.unwrap());
+        let mut w = Window::with_config(Phase::Running, cfg, &health.model.unwrap());
         w.view.server.context = health.max_context;
         w.view.effort = "none".into();
         let wait = |w: &mut Window| {
@@ -3851,13 +3850,11 @@ mod tests {
         }
     }
 
-    /// With Basalt running (MAGMA_TEST_PORT): the summary is in the language of the conversation, whatever that of the app is.
+    /// With Basalt running (MAGMA_TEST_PORT and MAGMA_TEST_CONFIG): the summary is in the language of the conversation, whatever that of the app is.
     #[test]
     #[ignore]
     fn real_summary_languages() {
-        let port = std::env::var("MAGMA_TEST_PORT").unwrap();
-        let mut cfg = Config::default();
-        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port.clone();
+        let cfg = chat::real_chat_config();
         let health = api::health(&cfg);
         // (language, conversation, words of which the summary has one)
         let talks = [
@@ -3872,7 +3869,7 @@ mod tests {
         let mut wrong = vec![];
         for lang in [Lang::Es, Lang::En] {
             for (name, talk, words) in &talks {
-                let mut w = Window::on_port(Phase::Running, &port, health.model.as_deref().unwrap());
+                let mut w = Window::with_config(Phase::Running, cfg.clone(), health.model.as_deref().unwrap());
                 w.view.server.lang = lang;
                 w.view.server.context = health.max_context;
                 for _ in 0..40 {
@@ -3901,14 +3898,13 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 
-    /// With Basalt running (MAGMA_TEST_PORT).
+    /// With Basalt running (MAGMA_TEST_PORT and MAGMA_TEST_CONFIG).
     #[test]
     #[ignore]
     fn real_conversation() {
-        let port = std::env::var("MAGMA_TEST_PORT").unwrap();
-        let mut cfg = Config::default();
-        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port.clone();
-        let mut w = Window::on_port(Phase::Running, &port, &api::health(&cfg).model.unwrap());
+        let cfg = chat::real_chat_config();
+        let model = api::health(&cfg).model.unwrap();
+        let mut w = Window::with_config(Phase::Running, cfg, &model);
         w.view.effort = "none".into();
         let ctx = w.ctx.clone();
         let wait = |w: &mut Window| {

@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 pub enum Problem {
     /// Nothing answers at that address.
     Unreachable,
+    /// The configured server could not be verified before sending a round.
+    Unverified,
     /// The connection ended in the middle.
     Cut,
     /// Basalt stopped the request: hardly any RAM left.
@@ -353,6 +355,8 @@ const MOST_ROUNDS: usize = 40;
 
 /// Asks, does in the folder what the model wants and asks again with what came out, until it answers.
 fn converse(cfg: &Config, mut body: Value, mut messages: Vec<Value>, folder: Option<&Folder>, reply: &Mutex<Reply>, stop: &AtomicBool, wake: &dyn Fn()) -> Result<(), Problem> {
+    // Tool results must go back to the same process, even without an API key.
+    let listening = crate::launcher::authenticated_listener(cfg).ok_or(Problem::Unverified)?;
     let lock = || reply.lock().unwrap_or_else(|e| e.into_inner());
     let stopped = || stop.load(Ordering::SeqCst);
     for round in 0.. {
@@ -363,7 +367,7 @@ fn converse(cfg: &Config, mut body: Value, mut messages: Vec<Value>, folder: Opt
             }
         }
         body["messages"] = messages.clone().into();
-        read(cfg, &body.to_string(), reply, stop, wake)?;
+        read(cfg, &body.to_string(), &listening, reply, stop, wake)?;
         let mut r = lock();
         let calls: Vec<Call> = std::mem::take(&mut r.calls).into_iter().filter(|c| !c.name.is_empty()).collect();
         let Some(folder) = folder.filter(|_| !calls.is_empty() && !stopped() && round < MOST_ROUNDS) else { return Ok(()) };
@@ -403,16 +407,25 @@ fn converse(cfg: &Config, mut body: Value, mut messages: Vec<Value>, folder: Opt
     Ok(())
 }
 
-fn read(cfg: &Config, body: &str, reply: &Mutex<Reply>, stop: &AtomicBool, wake: &dyn Fn()) -> Result<(), Problem> {
+fn read(cfg: &Config, body: &str, listening: &dyn Fn() -> bool, reply: &Mutex<Reply>, stop: &AtomicBool, wake: &dyn Fn()) -> Result<(), Problem> {
     // (short of RAM, Basalt waits up to 30 s before it refuses; while it works it always sends something)
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(180)).build();
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(180)).build();
     let request = api::with_key(cfg, agent.post(&format!("{}/v1/chat/completions", cfg.base_url())));
+    if !listening() {
+        return Err(Problem::Unverified);
+    }
+    if stop.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let answer = request.set("Content-Type", "application/json").send_string(body).map_err(|e| match e {
         ureq::Error::Status(401 | 403, _) => Problem::Key,
         ureq::Error::Status(_, r) => Problem::from_text(&api::error_text(&r.into_string().unwrap_or_default())),
         ureq::Error::Transport(e) if e.kind() == ureq::ErrorKind::ConnectionFailed => Problem::Unreachable,
         ureq::Error::Transport(_) => Problem::Cut,
     })?;
+    if !(200..300).contains(&answer.status()) {
+        return Err(Problem::Cut);
+    }
     read_stream(BufReader::new(answer.into_reader()), reply, stop, wake)
 }
 
@@ -463,6 +476,16 @@ fn read_stream(mut lines: impl BufRead, reply: &Mutex<Reply>, stop: &AtomicBool,
         reply.doing = None;
     }
     result
+}
+
+#[cfg(test)]
+pub(crate) fn real_chat_config() -> Config {
+    let installed = crate::config::load(std::path::Path::new(&std::env::var("MAGMA_TEST_CONFIG").unwrap())).unwrap();
+    let mut cfg = Config::default();
+    cfg.basalt_dir = installed.basalt_dir;
+    cfg.executable = installed.executable;
+    cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = std::env::var("MAGMA_TEST_PORT").unwrap();
+    cfg
 }
 
 #[cfg(test)]
@@ -569,16 +592,24 @@ mod tests {
     fn server(text: String) -> (Config, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut cfg = Config::default();
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
         let port = listener.local_addr().unwrap().port().to_string();
         cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port;
         let served = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let mut asked = Vec::new();
             let mut buf = [0; 4096];
-            while !String::from_utf8_lossy(&asked).contains("\"stream\":true") {
+            loop {
                 let n = s.read(&mut buf).unwrap();
+                if n == 0 {
+                    return String::from_utf8_lossy(&asked).into();
+                }
                 asked.extend_from_slice(&buf[..n]);
+                if String::from_utf8_lossy(&asked).split_once("\r\n\r\n").is_some_and(|(_, body)| serde_json::from_str::<Value>(body).is_ok()) {
+                    break;
+                }
             }
+            drop(listener);
             s.write_all(text.as_bytes()).unwrap();
             String::from_utf8_lossy(&asked).into()
         });
@@ -607,6 +638,7 @@ mod tests {
     fn server_of_rounds(answers: Vec<String>) -> (Config, std::thread::JoinHandle<Vec<Value>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut cfg = Config::default();
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
         cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = listener.local_addr().unwrap().port().to_string();
         let served = std::thread::spawn(move || {
             let mut asked = vec![];
@@ -668,13 +700,52 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_listener_gets_no_conversation() {
+        for keyed in [true, false] {
+            let (mut cfg, served) = server("HTTP/1.0 200 OK\r\n\r\ndata: [DONE]\n\n".into());
+            cfg.executable = "missing-test-engine".into();
+            if keyed {
+                cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+            }
+            let result = wait(&ask(&cfg, plain(said(&["private history", "reply", "question"])), || {}));
+            if result.is_err() {
+                // Wake the fixture when the client refused to connect.
+                drop(std::net::TcpStream::connect(("127.0.0.1", cfg.port())).unwrap());
+            }
+            assert!(served.join().unwrap().is_empty(), "sent a request with keyed={keyed}");
+            assert_eq!(result, Err(Problem::Unverified));
+        }
+    }
+
+    #[test]
+    fn a_tool_round_requires_the_original_listener() {
+        let call = piece(r#"{"tool_calls":[{"index":0,"id":"c0","function":{"name":"read_file","arguments":"{}"}}]}"#);
+        let (cfg, served) = server(format!("HTTP/1.0 200 OK\r\n\r\n{call}\n\ndata: [DONE]\n\n"));
+        // A missing path produces a tool result without touching any files.
+        let folder = Folder::open(std::path::Path::new("src"), false, Default::default(), &[]).ok().unwrap();
+        let r = ask(&cfg, Ask { folder: Some(folder), ..plain(said(&["question"])) }, || {});
+        assert_eq!(wait(&r), Err(Problem::Unverified));
+        assert_eq!(r.look().trace.last().unwrap()["role"], "tool");
+        assert!(served.join().unwrap().starts_with("POST /v1/chat/completions "));
+    }
+
+    #[test]
+    fn a_redirect_cannot_supply_a_chat_reply() {
+        let (cfg, served) = server("HTTP/1.0 307 Temporary Redirect\r\nLocation: /other\r\n\r\ndata: [DONE]\n\n".into());
+        assert_eq!(wait(&ask(&cfg, plain(said(&["question"])), || {})), Err(Problem::Cut));
+        served.join().unwrap();
+    }
+
+    #[test]
     fn a_conversation_over_the_network() {
         let head = "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
-        let (cfg, served) = server(format!("{head}{}\n\ndata: [DONE]\n\n", piece(r#"{"content": "ñandú"}"#)));
+        let (mut cfg, served) = server(format!("{head}{}\n\ndata: [DONE]\n\n", piece(r#"{"content": "ñandú"}"#)));
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
         let r = ask(&cfg, Ask { instructions: " be brief\n", effort: Some("low"), ..plain(said(&["a", "b", "c"])) }, || {});
         assert_eq!(wait(&r), Ok(()));
         assert_eq!(r.look().text, "ñandú");
         let asked = served.join().unwrap();
+        assert!(asked.to_ascii_lowercase().contains("authorization: bearer dummy\r\n"));
         assert!(asked.contains(r#""messages":[{"content":"be brief","role":"system"},{"content":"a","role":"user"}"#), "{asked}");
         assert!(asked.contains(r#"{"content":"b","role":"assistant"}"#) && asked.contains(r#""reasoning_effort":"low""#), "{asked}");
 
@@ -695,18 +766,15 @@ mod tests {
         let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let mut cfg = cfg;
         cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = free.to_string();
-        assert_eq!(wait(&ask(&cfg, plain(said(&["a"])), || {})), Err(Problem::Unreachable));
+        assert_eq!(wait(&ask(&cfg, plain(said(&["a"])), || {})), Err(Problem::Unverified));
     }
 
-    /// With Basalt running (MAGMA_TEST_PORT) and a model that sees; MAGMA_TEST_FILES: folder with the files, and "what to ask|what
+    /// With Basalt running (MAGMA_TEST_PORT and MAGMA_TEST_CONFIG) and a model that sees; MAGMA_TEST_FILES: folder with the files, and "what to ask|what
     /// the answer has" in a `.ask` file beside each one.
     #[test]
     #[ignore]
     fn real_files() {
-        let mut cfg = Config::default();
-        if let Ok(port) = std::env::var("MAGMA_TEST_PORT") {
-            cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port;
-        }
+        let cfg = real_chat_config();
         let model = api::health(&cfg).model.expect("Basalt is not running");
         let can = api::abilities(&cfg, &model).unwrap();
         assert!(can.images && can.documents, "{can:?}");
@@ -731,12 +799,11 @@ mod tests {
         }
     }
 
-    /// With Basalt running (MAGMA_TEST_PORT): jobs in a folder, with what it did checked in the disk.
+    /// With Basalt running (MAGMA_TEST_PORT and MAGMA_TEST_CONFIG): jobs in a folder, with what it did checked in the disk.
     #[test]
     #[ignore]
     fn real_folder() {
-        let mut cfg = Config::default();
-        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = std::env::var("MAGMA_TEST_PORT").unwrap();
+        let cfg = real_chat_config();
         let model = api::health(&cfg).model.expect("Basalt is not running");
         assert!(api::abilities(&cfg, &model).unwrap().tools);
         let top = std::env::temp_dir().join(format!("magma-real-folder-{}", std::process::id()));
@@ -801,11 +868,7 @@ mod tests {
     #[test]
     #[ignore]
     fn real_folders() {
-        let mut cfg = Config::default();
-        let installed = crate::config::load(std::path::Path::new(&std::env::var("MAGMA_TEST_CONFIG").unwrap())).unwrap();
-        cfg.basalt_dir = installed.basalt_dir;
-        cfg.executable = installed.executable;
-        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = std::env::var("MAGMA_TEST_PORT").unwrap();
+        let cfg = real_chat_config();
         let model = api::health(&cfg).model.expect("Basalt is not running");
         let long = "The quick brown fox jumps over the lazy dog. ".repeat(400);
         let count = |messages: &[(bool, &str)]| api::count_tokens(&cfg, &model, messages);
