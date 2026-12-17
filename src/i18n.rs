@@ -620,7 +620,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "pf_no_model" => s!("No hay modelo configurado", "No model set"),
         "pf_model_missing" => s!("No existe el modelo", "Model file not found"),
         "port_busy" => s!("El puerto ya está en uso", "The port is already in use"),
-        "port_foreign" => s!("El puerto lo usa otro programa que no es Basalt; no toco nada", "Another program (not Basalt) uses the port; leaving it alone"),
+        "port_foreign" => s!("Magma no pudo verificar que Basalt escuchara en la dirección y el puerto configurados. Se ha cancelado el cierre.", "Magma couldn't verify that Basalt was listening at the configured address and port. Shutdown was canceled."),
         "skipped" => s!("Omitido (esta versión de Basalt no lo admite)", "Skipped (not supported by this Basalt version)"),
         "unknown_extra" => s!("Flags extra que esta versión no anuncia", "Extra flags this version does not list"),
         "busy_wait" => s!("Basalt está generando una respuesta; espero a que acabe…", "Basalt is generating a reply; waiting for it to finish…"),

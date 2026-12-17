@@ -237,6 +237,11 @@ pub fn stop_benchmark(cfg: &Config, child: &mut Child) -> StopReport {
     }
 }
 
+fn unload_listener(cfg: &Config, pid: u32, top: u32, original: impl Fn(u32) -> bool) -> bool {
+    let owner = loopback_address(cfg).and_then(|a| platform::local_listener(cfg.port(), a));
+    owner == Some(pid) && original(pid) && (pid == top || original(top))
+}
+
 fn stop_inner(
     cfg: &Config,
     known_pid: Option<u32>,
@@ -263,7 +268,6 @@ fn stop_inner(
     } else {
         engine(pid) || server(pid)
     };
-    let testing = benchmark.is_some();
     let expected = benchmark.map(|child| (child.id(), move || matches!(child.try_wait(), Ok(None))));
     let targets = stop_targets(top, &procs, |pid| {
         let target = platform::StopTarget::open(pid)?;
@@ -277,14 +281,7 @@ fn stop_inner(
     r.was_running = true;
 
     if let Some(pid) = listener {
-        let listening = || {
-            let owner = if testing {
-                loopback_address(cfg).and_then(|a| platform::local_listener(port, a))
-            } else {
-                platform::listener_pid(port)
-            };
-            owner == Some(pid) && original(pid).is_some() && (!testing || original(top).is_some())
-        };
+        let listening = || unload_listener(cfg, pid, top, |p| original(p).is_some());
         if !listening() {
             r.foreign = true;
             return r;
@@ -293,6 +290,10 @@ fn stop_inner(
         let model = api::health(cfg).model;
         let start = Instant::now();
         loop {
+            if !listening() {
+                r.foreign = true;
+                return r;
+            }
             // while it loads, Basalt does not unload until it ends; nothing has been used yet, so it is just closed
             let h = api::health(cfg);
             if h.reachable && (h.loading == Some(true) || h.starting) {
@@ -300,6 +301,10 @@ fn stop_inner(
                 break;
             }
             match api::unload(cfg, model.as_deref(), &listening) {
+                Unload::Unverified => {
+                    r.foreign = true;
+                    return r;
+                }
                 Unload::Done => {
                     r.unloaded = true;
                     break;
@@ -531,6 +536,33 @@ fn cut_details(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_unload_requires_the_original_listener_at_the_configured_address() {
+        use std::net::TcpListener;
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let pid = std::process::id();
+        let top = pid + 1;
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port.to_string();
+        let verified = |cfg: &Config| unload_listener(cfg, pid, top, |_| true);
+        assert!(verified(&cfg));
+        for host in ["127.0.0.2", "localhost", "192.0.2.1", "0.0.0.0", "[::1]"] {
+            cfg.host = host.into();
+            assert!(!verified(&cfg), "accepted {host}");
+        }
+        cfg.host = "127.0.0.1".into();
+        assert!(!unload_listener(&cfg, pid, top, |p| p == pid));
+        assert!(!unload_listener(&cfg, pid, top, |p| p == top));
+        assert!(!unload_listener(&cfg, top, top, |_| true));
+        let conflict = TcpListener::bind(("127.0.0.2", port)).unwrap();
+        assert!(!verified(&cfg));
+        drop(conflict);
+        assert!(verified(&cfg));
+        drop(socket);
+        assert!(!verified(&cfg));
+    }
 
     #[test]
     fn benchmark_stop_only_targets_the_original_child() {
