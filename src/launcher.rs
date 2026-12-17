@@ -222,10 +222,7 @@ pub fn stop(
                 r.loading = true;
                 break;
             }
-            if !listening() {
-                break;
-            }
-            match api::unload(cfg, model.as_deref()) {
+            match api::unload(cfg, model.as_deref(), &listening) {
                 Unload::Done => {
                     r.unloaded = true;
                     break;

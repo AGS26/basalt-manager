@@ -151,18 +151,23 @@ fn offered(efforts: &[String]) -> Vec<String> {
 
 #[derive(Debug, PartialEq)]
 pub enum Unload {
+    Unverified,
     Done,
     Busy,
     NotFound,
     Failed(String),
 }
 
-fn post(cfg: &Config, url: &str, body: &str, timeout: Duration) -> Unload {
-    match with_key(cfg, agent(timeout).post(url))
-        .set("Content-Type", "application/json")
-        .send_string(body)
-    {
-        Ok(_) => Unload::Done,
+fn post_unload(cfg: &Config, url: &str, body: &str, listening: &impl Fn() -> bool) -> Unload {
+    // Each POST needs its own check, including the fallback. Never follow a redirect.
+    let a = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).redirects(0).build();
+    let request = with_key(cfg, a.post(url)).set("Content-Type", "application/json");
+    if !listening() {
+        return Unload::Unverified;
+    }
+    match request.send_string(body) {
+        Ok(r) if (200..300).contains(&r.status()) => Unload::Done,
+        Ok(r) => Unload::Failed(format!("HTTP {}", r.status())),
         Err(ureq::Error::Status(409, _)) => Unload::Busy,
         Err(ureq::Error::Status(404, _)) | Err(ureq::Error::Status(405, _)) => Unload::NotFound,
         Err(ureq::Error::Status(code, r)) => Unload::Failed(format!(
@@ -174,17 +179,12 @@ fn post(cfg: &Config, url: &str, body: &str, timeout: Duration) -> Unload {
 }
 
 /// Unloads the model (the engine saves its profile). /unload and, if missing, /v1/unload (the one Basalt's web UI uses).
-pub fn unload(cfg: &Config, model: Option<&str>) -> Unload {
+pub fn unload(cfg: &Config, model: Option<&str>, listening: impl Fn() -> bool) -> Unload {
     let base = cfg.base_url();
-    match post(cfg, &format!("{base}/unload"), "{}", Duration::from_secs(120)) {
+    match post_unload(cfg, &format!("{base}/unload"), "{}", &listening) {
         Unload::NotFound => {
             let body = serde_json::json!({ "model": model.unwrap_or("") }).to_string();
-            post(
-                cfg,
-                &format!("{base}/v1/unload"),
-                &body,
-                Duration::from_secs(120),
-            )
+            post_unload(cfg, &format!("{base}/v1/unload"), &body, &listening)
         }
         other => other,
     }
@@ -418,6 +418,58 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_field(&v, &f, true), "—");
+    }
+
+    #[test]
+    fn unload_rechecks_the_original_listener_before_fallback() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for (initial, after, code, expected) in [
+            (false, false, "404 Not Found", 0),
+            (true, false, "404 Not Found", 1),
+            (true, true, "302 Found", 1),
+            (true, true, "405 Method Not Allowed", 2),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut cfg = Config::default();
+            cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = addr.port().to_string();
+            cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+            let original = AtomicBool::new(initial);
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let mut requests = Vec::new();
+                    for status in [code, "200 OK"] {
+                        let (mut stream, _) = listener.accept().unwrap();
+                        let mut reader = BufReader::new(&stream);
+                        let mut headers = String::new();
+                        while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+                        if headers.is_empty() {
+                            break; // The client finished without another request.
+                        }
+                        let headers = headers.to_ascii_lowercase();
+                        let len = headers.lines().find_map(|s| s.strip_prefix("content-length: ")).unwrap_or("0");
+                        reader.read_exact(&mut vec![0; len.parse().unwrap()]).unwrap();
+                        requests.push(headers);
+                        original.store(after, Ordering::SeqCst);
+                        let location = if status == "302 Found" { "Location: /other\r\n" } else { "" };
+                        write!(stream, "HTTP/1.1 {status}\r\n{location}Connection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    }
+                    requests
+                });
+                let result = unload(&cfg, Some("model"), || original.load(Ordering::SeqCst));
+                drop(std::net::TcpStream::connect(addr).unwrap());
+                let requests = server.join().unwrap();
+                assert_eq!(requests.len(), expected, "initial={initial}, after={after}");
+                assert_eq!(result == Unload::Done, expected == 2);
+                assert_eq!(result == Unload::Unverified, !after);
+                for (request, path) in requests.iter().zip(["/unload", "/v1/unload"]) {
+                    assert!(request.starts_with(&format!("post {path} ")));
+                    assert!(request.contains("authorization: bearer dummy\r\n"));
+                }
+            });
+        }
     }
 
     #[test]
