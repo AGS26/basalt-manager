@@ -797,11 +797,14 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
-    /// With Basalt running (MAGMA_TEST_PORT): the same with two folders at once, and the tokens it counts.
+    /// With Basalt running (MAGMA_TEST_PORT and MAGMA_TEST_CONFIG for listener verification).
     #[test]
     #[ignore]
     fn real_folders() {
         let mut cfg = Config::default();
+        let installed = crate::config::load(std::path::Path::new(&std::env::var("MAGMA_TEST_CONFIG").unwrap())).unwrap();
+        cfg.basalt_dir = installed.basalt_dir;
+        cfg.executable = installed.executable;
         cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = std::env::var("MAGMA_TEST_PORT").unwrap();
         let model = api::health(&cfg).model.expect("Basalt is not running");
         let long = "The quick brown fox jumps over the lazy dog. ".repeat(400);

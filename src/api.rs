@@ -113,11 +113,20 @@ pub fn status(cfg: &Config) -> Option<Value> {
 
 /// Tokens that some messages (whether it is of the user, and its text) take with the loaded model.
 pub fn count_tokens(cfg: &Config, model: &str, messages: &[(bool, &str)]) -> Option<u64> {
+    // Imported conversations are private even when the server needs no API key.
+    let listening = crate::launcher::authenticated_listener(cfg)?;
     let of = |(mine, text): &(bool, &str)| serde_json::json!({"role": if *mine { "user" } else { "assistant" }, "content": text});
-    let body = serde_json::json!({"model": model, "messages": messages.iter().map(of).collect::<Vec<_>>()});
-    let a = agent(Duration::from_secs(20));
+    let body = serde_json::json!({"model": model, "messages": messages.iter().map(of).collect::<Vec<_>>()}).to_string();
+    let a = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).redirects(0).build();
     let request = with_key(cfg, a.post(&format!("{}/v1/messages/count_tokens", cfg.base_url())));
-    let answer = body_json(request.set("Content-Type", "application/json").send_string(&body.to_string()).ok()?);
+    if !listening() {
+        return None;
+    }
+    let response = request.set("Content-Type", "application/json").send_string(&body).ok()?;
+    if !(200..300).contains(&response.status()) {
+        return None;
+    }
+    let answer = body_json(response);
     answer.get("input_tokens")?.as_u64().filter(|n| *n > 0)
 }
 
@@ -437,6 +446,59 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_field(&v, &f, true), "—");
+    }
+
+    #[test]
+    fn token_counts_only_send_imported_messages_to_the_configured_server() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        for keyed in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut cfg = Config::default();
+            cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = addr.port().to_string();
+            if keyed {
+                cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+            }
+            let server = std::thread::spawn(move || {
+                let mut requests = Vec::new();
+                loop {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(&stream);
+                    let mut headers = String::new();
+                    while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+                    if headers.is_empty() {
+                        return requests;
+                    }
+                    let headers = headers.to_ascii_lowercase();
+                    let len = headers.lines().find_map(|s| s.strip_prefix("content-length: ")).unwrap_or("0");
+                    let mut bytes = vec![0; len.parse().unwrap()];
+                    reader.read_exact(&mut bytes).unwrap();
+                    let status = if requests.len() == 1 { "307 Temporary Redirect\r\nLocation: /other" } else { "200 OK" };
+                    requests.push((headers, bytes));
+                    let body = r#"{"input_tokens":42}"#;
+                    write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let count = |cfg: &Config| count_tokens(cfg, "model", &[(true, "private"), (false, "reply")]);
+            cfg.executable = "missing-test-engine".into();
+            let foreign = count(&cfg);
+            cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+            let trusted = count(&cfg);
+            let redirected = count(&cfg);
+            drop(std::net::TcpStream::connect(addr).unwrap());
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 2, "keyed={keyed}");
+            assert_eq!((foreign, trusted, redirected), (None, Some(42), None));
+            for (headers, bytes) in requests {
+                assert!(headers.starts_with("post /v1/messages/count_tokens "));
+                assert_eq!(headers.contains("authorization: bearer dummy\r\n"), keyed);
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), serde_json::json!({
+                    "model": "model", "messages": [
+                        {"role": "user", "content": "private"}, {"role": "assistant", "content": "reply"}
+                    ]
+                }));
+            }
+        }
     }
 
     #[test]
