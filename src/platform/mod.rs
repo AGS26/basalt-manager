@@ -12,6 +12,9 @@ pub mod wayland;
 #[cfg(target_os = "linux")]
 pub use self::linux::*;
 
+// The updater also prepares a command from this same checked file.
+pub use CheckedDownload as UpdateProbe;
+
 /// The name is never reused. Each backend also requires exclusive creation.
 fn staging_name() -> String {
     use std::hash::BuildHasher;

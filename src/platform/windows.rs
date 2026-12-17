@@ -363,13 +363,13 @@ pub fn can_update() -> bool {
     cfg!(target_arch = "x86_64")
 }
 
-pub struct UpdateProbe {
+pub struct CheckedDownload {
     pub file: std::fs::File,
     path: PathBuf,
     _parent: std::fs::File,
 }
 
-impl UpdateProbe {
+impl CheckedDownload {
     pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         use windows_sys::Win32::Storage::FileSystem::*;

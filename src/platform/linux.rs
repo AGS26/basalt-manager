@@ -252,13 +252,13 @@ pub fn can_update() -> bool {
     cfg!(target_arch = "x86_64") && image().is_some()
 }
 
-pub struct UpdateProbe {
+pub struct CheckedDownload {
     pub file: std::fs::File,
     path: PathBuf,
     original: std::fs::Metadata,
 }
 
-impl UpdateProbe {
+impl CheckedDownload {
     pub fn open(path: &Path) -> std::io::Result<Self> {
         let file = open_resolved(path, false)?;
         let original = file.metadata()?;
@@ -303,6 +303,9 @@ impl UpdateProbe {
 
     pub fn still_present(&self) -> std::io::Result<bool> {
         use std::os::unix::fs::MetadataExt;
+        if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GETLEASE) } != libc::F_RDLCK {
+            return Ok(false);
+        }
         let now = self.path.symlink_metadata()?;
         Ok(now.dev() == self.original.dev() && now.ino() == self.original.ino()
             && now.nlink() == 1 && now.len() == self.original.len() && now.modified()? == self.original.modified()?)
@@ -797,19 +800,20 @@ mod tests {
         let path = std::env::temp_dir().join(super::super::staging_name());
         File::create_new(&path).unwrap().write_all(b"verified").unwrap();
         let writer = || File::options().write(true).custom_flags(libc::O_NONBLOCK).open(&path);
-        let probe = UpdateProbe::open(&path).unwrap();
+        let probe = CheckedDownload::open(&path).unwrap();
         let hash = crate::download::sha256_open(&probe.file).unwrap();
         let mut cmd = probe.command().unwrap();
         assert_eq!(writer().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(!probe.still_present().unwrap());
         assert_eq!(fs::read(cmd.get_program()).unwrap(), b"verified");
         assert_eq!(crate::download::sha256_file(&path).unwrap(), hash);
         assert_eq!(cmd.spawn().unwrap_err().raw_os_error(), Some(libc::EBUSY));
         drop(cmd);
         drop(probe);
         let held = writer().unwrap();
-        assert!(UpdateProbe::open(&path).is_err());
+        assert!(CheckedDownload::open(&path).is_err());
         drop(held);
-        assert!(UpdateProbe::open(&path).is_ok());
+        assert!(CheckedDownload::open(&path).is_ok());
         fs::remove_file(path).unwrap();
     }
 

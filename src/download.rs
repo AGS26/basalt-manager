@@ -197,8 +197,7 @@ pub fn fetch(job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<
         return Err(Error::Cancelled);
     }
     let guard = lock(job.dest).map_err(Error::Failed)?;
-    if job.dest.try_exists()? && verified(job.dest, job, cancel, progress)? {
-        progress(Step::Downloading(job.size));
+    if job.dest.try_exists()? && reuse(job, cancel, progress)? {
         return Ok(guard);
     }
     let agent = agent().map_err(Error::Failed)?;
@@ -252,15 +251,29 @@ pub fn fetch(job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<
     }
 }
 
-/// Hash the actual file once, including any prefix reused across requests.
-fn verified(path: &Path, job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<bool, Error> {
-    let before = path.symlink_metadata()?;
+/// A stale download can be replaced. If the file changes during verification,
+/// stop instead of trusting or overwriting the new occupant of the path.
+fn reuse(job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<bool, Error> {
+    let before = job.dest.symlink_metadata()?;
     if !before.is_file() || before.len() != job.size {
         return Ok(false);
     }
-    let valid = matches_download(&File::open(path)?, job, cancel, progress)?;
-    let after = path.symlink_metadata()?;
-    Ok(valid && after.is_file() && after.len() == job.size && before.modified()? == after.modified()?)
+    let cached = crate::platform::CheckedDownload::open(job.dest)?;
+    let valid = matches_download(&cached.file, job, cancel, progress)?;
+    if !cached.still_present()? {
+        return Err(Error::Failed("invalid download file".into()));
+    }
+    if !valid {
+        return Ok(false);
+    }
+    progress(Step::Downloading(job.size));
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Error::Cancelled);
+    }
+    if !cached.still_present()? {
+        return Err(Error::Failed("invalid download file".into()));
+    }
+    Ok(true)
 }
 
 pub fn matches_download(file: &File, job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<bool, Error> {
@@ -409,6 +422,52 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn existing_download_must_still_match_at_completion() {
+        let d = dir("reuse");
+        let dest = d.join("existing.bin");
+        let (url, asked) = serve(b"verified".to_vec(), &[]);
+        let job = Job { url: &url, dest: &dest, size: 8, sha256: &sha(b"verified") };
+        let cancel = AtomicBool::new(false);
+        for step in [Step::Checking(8, 8), Step::Downloading(8)] {
+            std::fs::write(&dest, b"verified").unwrap();
+            let other = d.join("other");
+            std::fs::write(&other, b"switched").unwrap();
+            File::options().write(true).open(&other).unwrap()
+                .set_modified(dest.metadata().unwrap().modified().unwrap()).unwrap();
+            let tried = Cell::new(false);
+            let replaced = Cell::new(false);
+            let result = fetch(&job, &cancel, &|s| {
+                if s == step && !tried.replace(true) {
+                    replaced.set(std::fs::rename(&other, &dest).is_ok());
+                }
+            });
+            assert!(tried.get());
+            if replaced.get() {
+                assert!(matches!(result, Err(Error::Failed(_))), "{step:?}");
+                assert_eq!(std::fs::read(&dest).unwrap(), b"switched");
+            } else {
+                result.unwrap();
+                assert_eq!(std::fs::read(&dest).unwrap(), b"verified");
+            }
+            assert!(asked.try_recv().is_err());
+        }
+        std::fs::write(&dest, b"outdated").unwrap();
+        fetch(&job, &cancel, &|_| {}).unwrap();
+        assert_eq!(asked.try_recv(), Ok(0));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"verified");
+        let result = fetch(&job, &cancel, &|s| {
+            if s == Step::Downloading(8) {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"verified");
+        fetch(&job, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert!(asked.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
