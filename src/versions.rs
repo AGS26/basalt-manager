@@ -1245,6 +1245,11 @@ pub fn install(cfg: &Config, target: &Target, cancel: &AtomicBool, progress: &dy
 }
 
 pub fn delete(cfg: &Config, dir: &Path) -> Result<(), Failure> {
+    let guard = download::lock(&cfg.basalt_home().join(".magma-install")).map_err(Failure::Other)?;
+    delete_locked(cfg, dir, &guard)
+}
+
+fn delete_locked(cfg: &Config, dir: &Path, _guard: &download::Guard) -> Result<(), Failure> {
     if dir == Path::new(cfg.basalt_dir.trim()) || !has_exe(dir) {
         return Err(Failure::Delete("in use".into()));
     }
@@ -1268,9 +1273,9 @@ pub fn delete_all(cfg: &Config) -> Result<(), Failure> {
     if !cfg.basalt_home().try_exists().map_err(|e| Failure::Other(e.to_string()))? {
         return Ok(());
     }
-    let _guard = download::lock(&cfg.basalt_home().join(".magma-install")).map_err(Failure::Other)?;
+    let guard = download::lock(&cfg.basalt_home().join(".magma-install")).map_err(Failure::Other)?;
     for (_, dir) in folders(&cfg.basalt_home(), Path::new("")) {
-        delete(cfg, &dir)?;
+        delete_locked(cfg, &dir, &guard)?;
     }
     let env = Env::of(cfg);
     if owned(&env.root) {
@@ -1490,6 +1495,32 @@ pub mod tests {
         assert!(delete(&cfg, &new).is_err(), "the one in use");
         delete(&cfg, &old).unwrap();
         assert!(!old.exists() && has_cuda(&h.join("env/cuda")) && new.exists());
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn version_removal_respects_the_installation_lock() {
+        let h = home("removal");
+        let cfg = Config { basalt_dir: h.join("unused").to_string_lossy().into_owned(), ..Config::default() };
+        let old = version(&h, "0.7.2", "original");
+        let other = version(&h, "0.7.3", "");
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        let pending = env.tmp().join("deleted/pending");
+        touch(&pending, "installing");
+
+        let guard = download::lock(&h.join(".magma-install")).unwrap();
+        assert!(delete(&cfg, &old).is_err());
+        assert!(delete_all(&cfg).is_err());
+        assert_eq!(std::fs::read_to_string(old.join("requirements.txt")).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&pending).unwrap(), "installing");
+        assert!(has_exe(&old) && has_exe(&other));
+        drop(guard);
+
+        delete(&cfg, &old).unwrap();
+        assert!(!old.exists() && has_exe(&other));
+        delete_all(&cfg).unwrap();
+        assert!(!other.exists() && !env.root.exists());
         let _ = std::fs::remove_dir_all(h);
     }
 
