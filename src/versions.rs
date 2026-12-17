@@ -555,7 +555,7 @@ impl Env {
         self.root.join("downloads")
     }
 
-    /// What is half done; emptied before and after.
+    /// Staging for version removal. Installations use their own scratch directories.
     fn tmp(&self) -> PathBuf {
         self.root.join("tmp")
     }
@@ -810,6 +810,7 @@ enum CudaSource {
 struct Work<'a> {
     cfg: &'a Config,
     env: Env,
+    tmp: &'a Path,
     cancel: &'a AtomicBool,
     report: &'a dyn Fn(Stage, u64),
 }
@@ -912,13 +913,11 @@ impl Work<'_> {
 
     fn install(&self, target: &Target) -> Result<(PathBuf, HashSet<String>), Stop> {
         let needs = needs(self.cfg, target);
-        let tmp = self.env.tmp();
-        clear(&tmp)?;
-        std::fs::create_dir_all(&tmp)?;
+        let tmp = self.tmp;
         // what an earlier download left is already counted as taken
         let part = folder_size(&self.env.downloads(), Path::new(""));
         let room = (needs.disk + DISK_MARGIN).saturating_sub(part);
-        if let Some(free) = disk_free(&tmp).filter(|f| *f < room) {
+        if let Some(free) = disk_free(tmp).filter(|f| *f < room) {
             return Err(Stop::Failed(Failure::NoSpace(room - free)));
         }
         let checked = match target {
@@ -933,7 +932,7 @@ impl Work<'_> {
                 }
                 let zip = self.fetch(&format!("{}{ARCHIVE}", r.folder), &r.url, r.size, &r.sha256, &|s| (Stage::Basalt(s), r.size))?;
                 (self.report)(Stage::Unpack, 0);
-                self.unpack(zip, &tmp)?;
+                self.unpack(zip, tmp)?;
                 let new = tmp.join(&r.folder);
                 self.prepare(&new)?;
                 let flags = self.check(&new, r.version)?;
@@ -942,7 +941,6 @@ impl Work<'_> {
                 (place, flags)
             }
         };
-        let _ = clear(&tmp);
         let _ = clear(&self.env.downloads());
         Ok(checked)
     }
@@ -957,7 +955,7 @@ impl Work<'_> {
         if !system_msvc() && self.env.ready_dir("msvc", has_msvc).is_none() {
             (self.report)(Stage::Msvc, 0);
             let wheel = self.fetch(MSVC.name, MSVC.url, MSVC.size, MSVC.sha256, &|_| (Stage::Msvc, 0))?;
-            let to = self.env.tmp().join("msvc");
+            let to = self.tmp.join("msvc");
             self.unpack(wheel, &to)?;
             clear(&self.env.msvc())?;
             rename(&MSVC_IN_WHEEL.iter().fold(to, |d, p| d.join(p)), &self.env.msvc())?;
@@ -973,7 +971,7 @@ impl Work<'_> {
         }
         if !self.env.uv().is_file() {
             let zip = self.fetch(UV.name, UV.url, UV.size, UV.sha256, &|_| (Stage::Python, 0))?;
-            let to = self.env.tmp().join("uv");
+            let to = self.tmp.join("uv");
             self.unpack(zip, &to)?;
             rename(&to.join(UV_INSIDE), &self.env.uv())?;
         }
@@ -1009,7 +1007,7 @@ impl Work<'_> {
         }
         cmd.current_dir(&self.env.root)
             .env("UV_PYTHON_INSTALL_DIR", self.env.root.join("python"))
-            .env("UV_CACHE_DIR", self.env.tmp().join("cache"))
+            .env("UV_CACHE_DIR", self.tmp.join("cache"))
             .env("UV_PYTHON_PREFERENCE", "only-managed")
             .env("UV_PYTHON_INSTALL_BIN", "0")
             .env("UV_PYTHON_INSTALL_REGISTRY", "0")
@@ -1022,7 +1020,7 @@ impl Work<'_> {
 
     fn download_cuda(&self) -> Result<(), Stop> {
         let total: u64 = CUDA.iter().map(|f| f.size).sum();
-        let to = self.env.tmp().join("cuda");
+        let to = self.tmp.join("cuda");
         let mut before = 0;
         for f in &CUDA {
             let add = |s: Step| match s {
@@ -1271,14 +1269,14 @@ pub fn install(cfg: &Config, target: &Target, cancel: &AtomicBool, progress: &dy
     }
     let home = cfg.basalt_home();
     std::fs::create_dir_all(&home).map_err(|e| Some(Failure::Other(e.to_string())))?;
-    // Installations share the unpacking directory and clear all downloads on success.
+    // Installations share the runtime and clear all downloads on success.
     let _guard = download::lock(&home.join(".magma-install")).map_err(|e| Some(Failure::Other(e)))?;
-    let work = Work { cfg, env: Env::of(cfg), cancel, report: &report };
-    work.env.writable().map_err(Some)?;
+    let env = Env::of(cfg);
+    env.writable().map_err(Some)?;
+    let scratch = platform::InstallScratch::new(&env.root).map_err(|e| Some(Failure::Other(e.to_string())))?;
+    let work = Work { cfg, env, tmp: &scratch.path, cancel, report: &report };
     let result = work.install(target);
-    if result.is_err() {
-        let _ = clear(&work.env.tmp());
-    }
+    let _ = scratch.clean();
     result.map_err(|e| match e {
         Stop::Cancelled => None,
         Stop::Failed(f) => Some(f),
@@ -1705,7 +1703,7 @@ pub mod tests {
     fn check_archive(h: &Path, name: &str, body: Vec<u8>, other: Vec<u8>) {
         let cfg = Config { basalt_dir: h.join("current").to_string_lossy().into(), ..Config::default() };
         let cancel = AtomicBool::new(false);
-        let work = Work { cfg: &cfg, env: Env::of(&cfg), cancel: &cancel, report: &|_, _| {} };
+        let work = Work { cfg: &cfg, env: Env::of(&cfg), tmp: h, cancel: &cancel, report: &|_, _| {} };
         work.env.writable().unwrap();
         let dest = work.env.downloads().join(name);
         let hash = format!("{:x}", Sha256::digest(&body));
@@ -1739,13 +1737,49 @@ pub mod tests {
         assert_eq!(asked.try_iter().collect::<Vec<_>>(), [0]);
     }
 
-    /// Whatever goes wrong, there is no new version and nothing is left but what can be resumed.
+    #[test]
+    fn cancellation_preserves_substituted_scratch() {
+        let h = home("scratch");
+        let cfg = Config { basalt_dir: h.join("current").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        let body = b"cancel before extraction";
+        let (url, _asked) = download::tests::serve(body.to_vec(), &[]);
+        let r = Release { url, size: body.len() as u64, sha256: format!("{:x}", Sha256::digest(body)), ..release((0, 7, 3)) };
+        let cancel = AtomicBool::new(false);
+        let moved = h.join("moved");
+        let result = install(&cfg, &Target::Release(r), &cancel, &|active| {
+            if active.stage == Stage::Unpack {
+                cancel.store(true, Ordering::SeqCst);
+                let scratch = std::fs::read_dir(&env.root).unwrap().flatten().map(|e| e.path())
+                    .find(|p| p.is_dir() && *p != env.downloads()).unwrap();
+                touch(&scratch.join("nested/work"), "temporary");
+                if std::fs::rename(&scratch, &moved).is_ok() {
+                    touch(&scratch.join("personal"), "keep");
+                }
+            }
+        });
+        assert_eq!(result, Err(None));
+        let dirs: Vec<_> = std::fs::read_dir(&env.root).unwrap().flatten().map(|e| e.path())
+            .filter(|p| p.is_dir() && *p != env.downloads()).collect();
+        if moved.exists() {
+            assert_eq!(dirs.len(), 1);
+            assert_eq!(std::fs::read(dirs[0].join("personal")).unwrap(), b"keep");
+        } else {
+            assert!(dirs.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    /// Failures leave resumable downloads and unrelated prior contents alone.
     #[test]
     fn a_failed_installation_leaves_nothing() {
         let h = home("failed");
         let old = version(&h, "0.7.2", "");
         let cfg = Config { basalt_dir: old.to_string_lossy().to_string(), ..Config::default() };
         Env::of(&cfg).writable().unwrap();
+        let prior = h.join("env/tmp/prior");
+        touch(&prior, "keep");
         libraries(&h.join("env").join("cuda"));
         let body = vec![7u8; 600_000];
         let (url, asked) = download::tests::serve(body.clone(), &[]);
@@ -1782,7 +1816,9 @@ pub mod tests {
         assert!(matches!(install(&cfg, &Target::Release(r.clone()), &go, &|_| {}), Err(Some(Failure::Other(_)))));
         std::fs::remove_dir(h.join(&r.folder)).unwrap();
         assert_eq!(here(), [format!("basalt-v0.7.2{FOLDER_END}"), "env".into()]);
-        assert!(!h.join("env").join("tmp").exists());
+        assert_eq!(std::fs::read(prior).unwrap(), b"keep");
+        assert!(!std::fs::read_dir(h.join("env")).unwrap().flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp")));
         let _ = std::fs::remove_dir_all(h);
     }
 

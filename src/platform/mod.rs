@@ -22,6 +22,59 @@ fn staging_name() -> String {
     format!(".magma-{:016x}.tmp", random.hash_one(()))
 }
 
+/// A fresh installation directory. Never recursively remove its public name.
+pub struct InstallScratch {
+    pub path: std::path::PathBuf,
+    dir: std::fs::File,
+    _parent: std::fs::File,
+}
+
+impl InstallScratch {
+    pub fn new(root: &std::path::Path) -> std::io::Result<Self> {
+        let parent = open_parent(root)?;
+        let name = staging_name();
+        let dir = create_child(&parent, name.as_ref(), true)?;
+        Ok(Self { path: root.join(name), dir, _parent: parent })
+    }
+
+    pub fn clean(self) -> std::io::Result<()> {
+        use std::fs;
+        let id = backup_id(&self.dir)?;
+        if backup_id(&open_parent(&self.path)?)? != id {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        // Windows holds both directories without delete sharing. Linux can
+        // rename either, so enumerate and remove children through the fd.
+        #[cfg(windows)]
+        let base = &self.path;
+        #[cfg(target_os = "linux")]
+        let base = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&self.dir));
+        for entry in fs::read_dir(base)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        if backup_id(&open_parent(&self.path)?)? != id {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        // Only an empty directory can be removed at this last lookup.
+        #[cfg(windows)]
+        {
+            drop(self.dir);
+            fs::remove_dir(self.path)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let parent = std::path::PathBuf::from(format!("/proc/self/fd/{}", self._parent.as_raw_fd()));
+            fs::remove_dir(parent.join(self.path.file_name().unwrap()))
+        }
+    }
+}
+
 pub enum Publication {
     Replace,
     Create,
