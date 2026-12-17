@@ -8,6 +8,10 @@ use std::path::Path;
 use windows_sys::Win32::Storage::FileSystem::*;
 
 fn rename(file: &File, dir: &File, name: &OsStr) -> io::Result<()> {
+    rename_handle(file, dir, name, false)
+}
+
+fn rename_handle(file: &File, dir: &File, name: &OsStr, replace: bool) -> io::Result<()> {
     use windows_sys::Wdk::Storage::FileSystem::{NtSetInformationFile, FileRenameInformation, FILE_RENAME_INFORMATION};
     use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
     let wide: Vec<u16> = name.encode_wide().collect();
@@ -16,8 +20,9 @@ fn rename(file: &File, dir: &File, name: &OsStr) -> io::Result<()> {
     let mut buffer = vec![0usize; len.div_ceil(std::mem::size_of::<usize>())];
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
     let mut status = std::mem::MaybeUninit::uninit();
-    // Aligned variable-length record. ReplaceIfExists stays zero, even during rollback.
+    // Only downloads replace an existing destination. Project edits and rollback never do.
     let result = unsafe {
+        (*info).Anonymous.ReplaceIfExists = replace.into();
         (*info).RootDirectory = dir.as_raw_handle();
         (*info).FileNameLength = bytes as u32;
         std::ptr::copy_nonoverlapping(wide.as_ptr(), std::ptr::addr_of_mut!((*info).FileName).cast(), wide.len());
@@ -27,6 +32,32 @@ fn rename(file: &File, dir: &File, name: &OsStr) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(result) } as i32));
     }
     Ok(())
+}
+
+/// Exclude writes and renames from the first read through publication or discard.
+pub fn publish_download<E: From<io::Error>>(
+    part: &Path, dest: &Path, verify: impl FnOnce(&File) -> Result<bool, E>,
+) -> Result<bool, E> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let dest = std::path::absolute(dest)?;
+    let parent = dest.parent().ok_or(io::Error::from(io::ErrorKind::InvalidInput))?.canonicalize()?;
+    let dir = super::open_parent(&parent)?;
+    let path = parent.join(part.file_name().ok_or(io::Error::from(io::ErrorKind::InvalidInput))?);
+    let file = File::options().access_mode(FILE_GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+    let file = super::check_path(file, &path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !super::single_link(&file)? {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+    }
+    let valid = verify(&file)?;
+    if valid {
+        let name = dest.file_name().ok_or(io::Error::from(io::ErrorKind::InvalidInput))?;
+        rename_handle(&file, &dir, name, true)?;
+    } else {
+        super::discard(&file)?;
+    }
+    Ok(valid)
 }
 
 fn security(file: &File) -> io::Result<Vec<u8>> {

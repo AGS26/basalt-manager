@@ -157,8 +157,7 @@ fn hex(h: Sha256) -> String {
 }
 
 /// Feeds a file to the hasher and returns its length.
-fn hash_into(path: &Path, h: &mut Sha256, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<u64, Error> {
-    let mut f = File::open(path)?;
+fn hash_into(mut f: &File, h: &mut Sha256, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<u64, Error> {
     let size = f.metadata()?.len();
     let mut buf = vec![0u8; 1 << 20];
     let mut total = 0;
@@ -178,7 +177,8 @@ fn hash_into(path: &Path, h: &mut Sha256, cancel: &AtomicBool, progress: &dyn Fn
 
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     let mut h = Sha256::new();
-    match hash_into(path, &mut h, &AtomicBool::new(false), &|_| {}) {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    match hash_into(&file, &mut h, &AtomicBool::new(false), &|_| {}) {
         Ok(_) => Ok(hex(h)),
         Err(Error::Failed(e)) => Err(e),
         Err(Error::Cancelled) => Err("cancelled".into()),
@@ -218,13 +218,12 @@ pub fn fetch(job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<
         let before = done;
         progress(Step::Connecting(before));
         match transfer(&agent, job, &part, &mut done, cancel, progress) {
-            Ok(()) if verified(&part, job, cancel, progress)? => {
-                std::fs::rename(&part, job.dest)?;
-                return Ok(guard);
-            }
             Ok(()) => {
-                // corrupt data: never resume from it
-                let _ = std::fs::remove_file(&part);
+                if crate::platform::publish_download(&part, job.dest, |file| {
+                    matches_download(file, job, cancel, progress)
+                })? {
+                    return Ok(guard);
+                }
                 return Err(Error::Failed("SHA-256 mismatch".into()));
             }
             Err(Attempt::Stop(e)) => return Err(e),
@@ -252,11 +251,15 @@ fn verified(path: &Path, job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)
     if !before.is_file() || before.len() != job.size {
         return Ok(false);
     }
-    let mut h = Sha256::new();
-    let size = hash_into(path, &mut h, cancel, progress)?;
+    let valid = matches_download(&File::open(path)?, job, cancel, progress)?;
     let after = path.symlink_metadata()?;
-    Ok(size == job.size && after.is_file() && after.len() == size
-        && before.modified()? == after.modified()? && hex(h) == job.sha256)
+    Ok(valid && after.is_file() && after.len() == job.size && before.modified()? == after.modified()?)
+}
+
+fn matches_download(file: &File, job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<bool, Error> {
+    let mut h = Sha256::new();
+    let size = hash_into(file, &mut h, cancel, progress)?;
+    Ok(size == job.size && hex(h) == job.sha256)
 }
 
 enum Attempt {
@@ -399,6 +402,59 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn publication_uses_the_checked_file() {
+        let d = dir("publish");
+        let dest = d.join("f.bin");
+        let hash = sha(b"verified");
+        let job = Job { url: "", dest: &dest, size: 8, sha256: &hash };
+        let part = part_path(&dest, &hash);
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::write(&part, b"verified").unwrap();
+        let time = part.metadata().unwrap().modified().unwrap();
+        let tried = Cell::new(false);
+        let result = fetch(&job, &AtomicBool::new(false), &|s| {
+            if s == Step::Checking(8, 8) && !tried.replace(true) {
+                if part.exists() && std::fs::rename(&part, d.join("saved")).is_err() {
+                    return;
+                }
+                let mut other = File::create_new(&part).unwrap();
+                other.write_all(b"switched").unwrap();
+                other.set_modified(time).unwrap();
+            }
+        });
+        assert!(tried.get());
+        drop(result.unwrap());
+        assert_eq!(std::fs::read(dest).unwrap(), b"verified");
+        if part.exists() {
+            assert_eq!(std::fs::read(part).unwrap(), b"switched");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn failed_publication_keeps_the_verified_part_for_retry() {
+        let d = dir("publish-retry");
+        let dest = d.join("f.bin");
+        let hash = sha(b"verified");
+        let job = Job { url: "", dest: &dest, size: 8, sha256: &hash };
+        let part = part_path(&dest, &hash);
+        let cancel = AtomicBool::new(false);
+        std::fs::write(&part, b"verified").unwrap();
+        let result = fetch(&job, &cancel, &|s| {
+            if s == Step::Checking(8, 8) {
+                std::fs::create_dir(&dest).unwrap();
+            }
+        });
+        assert!(matches!(result, Err(Error::Failed(_))));
+        assert_eq!(std::fs::read(&part).unwrap(), b"verified");
+        std::fs::remove_dir(&dest).unwrap();
+        fetch(&job, &cancel, &|_| {}).unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), b"verified");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

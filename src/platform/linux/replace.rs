@@ -29,6 +29,60 @@ fn same(dir: &File, name: &CStr, expected: &Metadata) -> io::Result<bool> {
     Ok(m.dev() == expected.dev() && m.ino() == expected.ino())
 }
 
+/// Isolate the completed part before hashing. A new entry at the public part
+/// name cannot be published, discarded or overwritten by rollback.
+pub fn publish_download<E: From<io::Error>>(
+    part: &Path, dest: &Path, verify: impl FnOnce(&File) -> Result<bool, E>,
+) -> Result<bool, E> {
+    let dest = std::path::absolute(dest)?;
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    let name = |p: &Path| CString::new(p.file_name().ok_or_else(invalid)?.as_bytes()).map_err(io::Error::from);
+    let dir = super::open_parent(&dest.parent().ok_or_else(invalid)?.canonicalize()?)?;
+    let source = name(part)?;
+    let target = name(&dest)?;
+    let file = open_at(&dir, &source, libc::O_RDONLY | libc::O_NONBLOCK)?;
+    let original = file.metadata()?;
+    check(original.is_file() && original.nlink() == 1)?;
+    let temp = CString::new(super::super::staging_name()).map_err(io::Error::from)?;
+    syscall(unsafe { libc::mkdirat(dir.as_raw_fd(), temp.as_ptr(), 0o700) })?;
+    let stage = open_at(&dir, &temp, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let private = stage.metadata()?;
+    check(private.uid() == unsafe { libc::geteuid() } && private.mode() & 0o777 == 0o700)?;
+    let move_entry = |from: &File, old: &CStr, to: &File, new: &CStr, flags| {
+        syscall(unsafe { libc::renameat2(from.as_raw_fd(), old.as_ptr(), to.as_raw_fd(), new.as_ptr(), flags) })
+    };
+    let entry = c"entry";
+    let publish = || -> Result<bool, E> {
+        check(same(&stage, entry, &original)?)?;
+        let before = file.metadata()?;
+        let valid = verify(&file)?;
+        let after = file.metadata()?;
+        check(after.nlink() == 1 && before.len() == after.len()
+            && before.ctime() == after.ctime() && before.ctime_nsec() == after.ctime_nsec()
+            && before.modified()? == after.modified()? && same(&stage, entry, &original)?)?;
+        if valid {
+            move_entry(&stage, entry, &dir, &target, 0)?;
+        } else {
+            syscall(unsafe { libc::unlinkat(stage.as_raw_fd(), entry.as_ptr(), 0) })?;
+        }
+        Ok(valid)
+    };
+    let result = match move_entry(&dir, &source, &stage, entry, libc::RENAME_NOREPLACE) {
+        Ok(()) => {
+            let result = publish();
+            if result.is_err() {
+                let _ = move_entry(&stage, entry, &dir, &source, libc::RENAME_NOREPLACE);
+            }
+            result
+        }
+        Err(e) => Err(e.into()),
+    };
+    if same(&dir, &temp, &private).unwrap_or(false) {
+        unsafe { libc::unlinkat(dir.as_raw_fd(), temp.as_ptr(), libc::AT_REMOVEDIR); }
+    }
+    result
+}
+
 fn exchange(dir: &File, name: &CStr, stage: &File) -> io::Result<()> {
     syscall(unsafe {
         libc::renameat2(dir.as_raw_fd(), name.as_ptr(), stage.as_raw_fd(), c"entry".as_ptr(), libc::RENAME_EXCHANGE)
