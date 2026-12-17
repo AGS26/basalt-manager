@@ -499,9 +499,11 @@ impl Env {
     }
 
     /// Only the creator may mark a new directory. Check before entering any cleanup path, including on failure.
-    pub(crate) fn writable(&self) -> Result<(), Failure> {
+    pub(crate) fn writable(&self) -> Result<std::fs::File, Failure> {
         self.ensure_root()?;
-        self.validate()
+        let parent = platform::open_parent(&self.root).map_err(|e| Failure::Other(e.to_string()))?;
+        self.validate()?;
+        Ok(parent)
     }
 
     fn ensure_root(&self) -> Result<(), Failure> {
@@ -566,11 +568,6 @@ impl Env {
     /// Unfinished downloads are kept here.
     fn downloads(&self) -> PathBuf {
         self.root.join("downloads")
-    }
-
-    /// Staging for version removal. Installations use their own scratch directories.
-    fn tmp(&self) -> PathBuf {
-        self.root.join("tmp")
     }
 
     /// The environment for the packages a version asks for. None if it does not say which ones.
@@ -1312,21 +1309,24 @@ pub fn delete(cfg: &Config, dir: &Path) -> Result<(), Failure> {
 }
 
 fn delete_locked(cfg: &Config, dir: &Path, _guard: &download::Guard) -> Result<(), Failure> {
-    if dir == Path::new(cfg.basalt_dir.trim()) || !has_exe(dir) {
+    let failed = |e: std::io::Error| Failure::Delete(e.to_string());
+    if dir == Path::new(cfg.basalt_dir.trim()) {
+        return Err(Failure::Delete("in use".into()));
+    }
+    let version = platform::open_version(dir).map_err(failed)?;
+    if !has_exe(dir) {
         return Err(Failure::Delete("in use".into()));
     }
     if let Some(what) = belongings(cfg, dir) {
         return Err(Failure::Belongings(what));
     }
-    // with something of it open this fails at once, and nothing is left half deleted
-    let failed = |e: std::io::Error| Failure::Delete(e.to_string());
     let env = Env::of(cfg);
-    env.writable()?;
-    let gone = env.tmp().join("deleted");
-    clear(&gone).map_err(failed)?;
-    gone.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(failed)?;
-    std::fs::rename(dir, &gone).map_err(failed)?;
-    clear(&gone).map_err(failed)
+    let parent = env.writable()?;
+    let gone = platform::InstallDir::stage_version(&env.root, parent, dir, version).map_err(failed)?;
+    if !owned(&env.root) {
+        return Err(Failure::Delete("unverified runtime folder".into()));
+    }
+    gone.clean().map_err(failed)
 }
 
 /// Takes away every version in the folder of `cfg` and what they share: for an installation that is cancelled. `cfg` is
@@ -1568,7 +1568,7 @@ pub mod tests {
         let other = version(&h, "0.7.3", "");
         let env = Env::of(&cfg);
         env.writable().unwrap();
-        let pending = env.tmp().join("deleted/pending");
+        let pending = env.root.join("tmp/deleted/pending");
         touch(&pending, "installing");
 
         let guard = download::lock(&h.join(".magma-install")).unwrap();
@@ -1581,8 +1581,45 @@ pub mod tests {
 
         delete(&cfg, &old).unwrap();
         assert!(!old.exists() && has_exe(&other));
+        assert_eq!(std::fs::read_to_string(&pending).unwrap(), "installing");
         delete_all(&cfg).unwrap();
         assert!(!other.exists() && !env.root.exists());
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn version_removal_checks_the_source_and_staged_directory() {
+        let h = home("version-swap");
+        let cfg = Config { basalt_dir: h.join("unused").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        let old = version(&h, "0.7.2", "original");
+        let moved = h.join("moved");
+        let parent = env.writable().unwrap();
+        let source = platform::open_version(&old).unwrap();
+        if std::fs::rename(&old, &moved).is_ok() {
+            touch(&old.join("personal"), "keep");
+            assert!(platform::InstallDir::stage_version(&env.root, parent, &old, source).is_err());
+            assert_eq!(std::fs::read(old.join("personal")).unwrap(), b"keep");
+            std::fs::rename(&old, h.join("replacement")).unwrap();
+            std::fs::rename(&moved, &old).unwrap();
+        } else {
+            drop((parent, source));
+        }
+
+        let staged = platform::InstallDir::stage_version(
+            &env.root, env.writable().unwrap(), &old, platform::open_version(&old).unwrap(),
+        ).unwrap();
+        let path = staged.path.clone();
+        assert!(!old.exists());
+        if std::fs::rename(&path, &moved).is_ok() {
+            touch(&path.join("personal"), "keep");
+            assert!(staged.clean().is_err());
+            assert_eq!(std::fs::read(path.join("personal")).unwrap(), b"keep");
+            assert_eq!(std::fs::read(moved.join("requirements.txt")).unwrap(), b"original");
+        } else {
+            staged.clean().unwrap();
+            assert!(!path.exists());
+        }
         let _ = std::fs::remove_dir_all(h);
     }
 
@@ -1688,7 +1725,7 @@ pub mod tests {
         };
         let env = Env::of(&cfg);
         env.writable().unwrap();
-        link(&env.tmp());
+        link(&env.root.join("tmp"));
         let old = version(&h, "0.7.2", "");
         assert!(delete(&cfg, &old).is_err() && old.exists());
         assert!(outside.join("deleted/user").is_file());

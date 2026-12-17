@@ -8,7 +8,7 @@ use crate::platform::Publication;
 use std::path::Path;
 use windows_sys::Win32::Storage::FileSystem::*;
 
-fn rename(file: &File, dir: &File, name: &OsStr) -> io::Result<()> {
+pub(super) fn rename(file: &File, dir: &File, name: &OsStr) -> io::Result<()> {
     rename_handle(file, dir, name, false)
 }
 

@@ -15,6 +15,9 @@ pub use self::linux::*;
 // The updater also prepares a command from this same checked file.
 pub use CheckedDownload as UpdateProbe;
 
+#[cfg(target_os = "linux")]
+pub use open_parent as open_version;
+
 /// The name is never reused. Each backend also requires exclusive creation.
 fn staging_name() -> String {
     use std::hash::BuildHasher;
@@ -27,7 +30,7 @@ pub struct InstallDir {
     pub path: std::path::PathBuf,
     dir: std::fs::File,
     parent: std::fs::File,
-    scratch: bool,
+    recursive: bool,
 }
 
 impl InstallDir {
@@ -35,7 +38,34 @@ impl InstallDir {
         let parent = open_parent(root)?;
         let name = staging_name();
         let dir = create_child(&parent, name.as_ref(), true)?;
-        Ok(Self { path: root.join(name), dir, parent, scratch: true })
+        Ok(Self { path: root.join(name), dir, parent, recursive: true })
+    }
+
+    /// Move only to a fresh name. Keep the original open through cleanup.
+    pub fn stage_version(
+        root: &std::path::Path, parent: std::fs::File, source: &std::path::Path, dir: std::fs::File,
+    ) -> std::io::Result<Self> {
+        if backup_id(&open_parent(root)?)? != backup_id(&parent)? {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let name = staging_name();
+        #[cfg(windows)]
+        {
+            windows::check_path(dir.try_clone()?, source)?;
+            windows::move_version(&dir, &parent, name.as_ref())?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            if backup_id(&open_parent(source)?)? != backup_id(&dir)? {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            let target = std::path::PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(&name);
+            rename_new(source, &target)?;
+        }
+        let staged = Self { path: root.join(name), dir, parent, recursive: true };
+        staged.check()?;
+        Ok(staged)
     }
 
     /// Downloads can survive a failed attempt. Pin them before validation.
@@ -46,12 +76,18 @@ impl InstallDir {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_child(&parent, "downloads".as_ref(), true)?,
             other => other?,
         };
-        Ok(Self { path, dir, parent, scratch: false })
+        Ok(Self { path, dir, parent, recursive: false })
     }
 
     pub fn check(&self) -> std::io::Result<()> {
-        if backup_id(&open_parent(self.path.parent().unwrap())?)? != backup_id(&self.parent)?
-            || backup_id(&open_parent(&self.path)?)? != backup_id(&self.dir)? {
+        if backup_id(&open_parent(self.path.parent().unwrap())?)? != backup_id(&self.parent)? {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        // The Windows version handle has DELETE access and excludes other delete opens.
+        #[cfg(windows)]
+        windows::check_path(self.dir.try_clone()?, &self.path)?;
+        #[cfg(target_os = "linux")]
+        if backup_id(&open_parent(&self.path)?)? != backup_id(&self.dir)? {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         Ok(())
@@ -69,7 +105,7 @@ impl InstallDir {
         for entry in fs::read_dir(base)? {
             let entry = entry?;
             let kind = entry.file_type()?;
-            if !self.scratch && !kind.is_file() {
+            if !self.recursive && !kind.is_file() {
                 return Err(std::io::ErrorKind::PermissionDenied.into());
             }
             if kind.is_dir() {

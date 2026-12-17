@@ -35,6 +35,15 @@ pub fn open_parent(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     open_directory(path, windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE)
 }
 
+pub fn open_version(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_TRAVERSE};
+    open_directory(path, FILE_TRAVERSE | DELETE)
+}
+
+pub(super) fn move_version(dir: &std::fs::File, parent: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    replace::rename(dir, parent, name)
+}
+
 fn open_directory(path: &std::path::Path, access: u32) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::*;
@@ -95,7 +104,7 @@ pub fn list_resolved(path: &std::path::Path, limit: usize) -> std::io::Result<Ve
     Ok(entries)
 }
 
-fn check_path(file: std::fs::File, path: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub(super) fn check_path(file: std::fs::File, path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     // Backup paths can use ordinary drive or UNC spelling. Normalize the spelling
     // without resolving links again. GetFinalPathNameByHandleW uses verbatim paths.
