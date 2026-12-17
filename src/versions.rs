@@ -1305,10 +1305,10 @@ fn with_downloads<T>(env: &Env, install: impl FnOnce() -> Result<T, Stop>) -> Re
 
 pub fn delete(cfg: &Config, dir: &Path) -> Result<(), Failure> {
     let guard = download::lock(&cfg.basalt_home().join(".magma-install")).map_err(Failure::Other)?;
-    delete_locked(cfg, dir, &guard)
+    delete_locked(cfg, dir, &guard, None)
 }
 
-fn delete_locked(cfg: &Config, dir: &Path, _guard: &download::Guard) -> Result<(), Failure> {
+fn delete_locked(cfg: &Config, dir: &Path, _guard: &download::Guard, runtime: Option<&platform::InstallDir>) -> Result<(), Failure> {
     let failed = |e: std::io::Error| Failure::Delete(e.to_string());
     if dir == Path::new(cfg.basalt_dir.trim()) {
         return Err(Failure::Delete("in use".into()));
@@ -1320,10 +1320,18 @@ fn delete_locked(cfg: &Config, dir: &Path, _guard: &download::Guard) -> Result<(
     if let Some(what) = belongings(cfg, dir) {
         return Err(Failure::Belongings(what));
     }
-    let env = Env::of(cfg);
-    let parent = env.writable()?;
-    let gone = platform::InstallDir::stage_version(&env.root, parent, dir, version).map_err(failed)?;
-    if !owned(&env.root) {
+    let (root, parent) = if let Some(runtime) = runtime {
+        if !owned(&runtime.path) {
+            return Err(Failure::Delete("unverified runtime folder".into()));
+        }
+        (runtime.path.clone(), runtime.checked_handle().map_err(failed)?)
+    } else {
+        let env = Env::of(cfg);
+        let parent = env.writable()?;
+        (env.root, parent)
+    };
+    let gone = platform::InstallDir::stage_version(&root, parent, dir, version).map_err(failed)?;
+    if !owned(&root) {
         return Err(Failure::Delete("unverified runtime folder".into()));
     }
     gone.clean().map_err(failed)
@@ -1332,18 +1340,39 @@ fn delete_locked(cfg: &Config, dir: &Path, _guard: &download::Guard) -> Result<(
 /// Takes away every version in the folder of `cfg` and what they share: for an installation that is cancelled. `cfg` is
 /// no longer using any of them.
 pub fn delete_all(cfg: &Config) -> Result<(), Failure> {
+    delete_all_with(cfg, || {})
+}
+
+fn delete_all_with(cfg: &Config, before_cleanup: impl FnOnce()) -> Result<(), Failure> {
     if !cfg.basalt_home().try_exists().map_err(|e| Failure::Other(e.to_string()))? {
         return Ok(());
     }
     let guard = download::lock(&cfg.basalt_home().join(".magma-install")).map_err(Failure::Other)?;
-    for (_, dir) in folders(&cfg.basalt_home(), Path::new("")) {
-        delete_locked(cfg, &dir, &guard)?;
-    }
     let env = Env::of(cfg);
-    if owned(&env.root) {
-        clear(&env.root).map_err(|e| Failure::Delete(e.to_string()))?;
+    let failed = |e: std::io::Error| Failure::Delete(e.to_string());
+    let existing = platform::InstallDir::runtime(&env.root, None);
+    let versions = folders(&cfg.basalt_home(), Path::new(""));
+    let runtime = match existing {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if versions.is_empty() {
+                return Ok(());
+            }
+            platform::InstallDir::runtime(&env.root, Some(OWNER)).map_err(failed)?
+        }
+        result => result.map_err(failed)?,
+    };
+    runtime.check().map_err(failed)?;
+    if versions.is_empty() && !owned(&env.root) {
+        return Ok(());
     }
-    Ok(())
+    env.validate()?;
+    for (_, dir) in versions {
+        delete_locked(cfg, &dir, &guard, Some(&runtime))?;
+    }
+    before_cleanup();
+    runtime.check().map_err(failed)?;
+    env.validate()?;
+    runtime.clean().map_err(failed)
 }
 
 /// Bytes of everything `delete_all` deletes.
@@ -1584,6 +1613,60 @@ pub mod tests {
         assert_eq!(std::fs::read_to_string(&pending).unwrap(), "installing");
         delete_all(&cfg).unwrap();
         assert!(!other.exists() && !env.root.exists());
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn bulk_removal_requires_the_runtime_marker_through_cleanup() {
+        let h = home("bulk-marker");
+        let cfg = Config { basalt_dir: h.join("unused").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        delete_all(&cfg).unwrap();
+        assert!(!env.root.exists());
+        let old = version(&h, "0.7.2", "");
+        delete_all(&cfg).unwrap();
+        assert!(!old.exists() && !env.root.exists());
+        env.writable().unwrap();
+        assert!(platform::InstallDir::runtime(&env.root, Some(OWNER)).is_err());
+        let file = env.root.join("cuda/library");
+        touch(&file, "keep");
+        let marker = env.root.join(OWNER);
+        let saved = h.join("marker");
+        let result = delete_all_with(&cfg, || std::fs::rename(&marker, &saved).unwrap());
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        delete_all(&cfg).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        std::fs::rename(saved, marker).unwrap();
+        delete_all(&cfg).unwrap();
+        assert!(!env.root.exists());
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn bulk_removal_preserves_a_substituted_runtime() {
+        let h = home("bulk-swap");
+        let cfg = Config { basalt_dir: h.join("unused").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        let old = version(&h, "0.7.2", "");
+        let moved = h.join("moved");
+        touch(&env.root.join("cuda/original"), "original");
+        let result = delete_all_with(&cfg, || {
+            assert!(!old.exists());
+            if std::fs::rename(&env.root, &moved).is_ok() {
+                touch(&env.root.join(OWNER), "");
+                touch(&env.root.join("personal"), "keep");
+            }
+        });
+        if moved.exists() {
+            assert_eq!(std::fs::read(env.root.join("personal")).unwrap(), b"keep");
+            assert_eq!(std::fs::read(moved.join("cuda/original")).unwrap(), b"original");
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+            assert!(!env.root.exists());
+        }
         let _ = std::fs::remove_dir_all(h);
     }
 

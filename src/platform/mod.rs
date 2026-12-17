@@ -34,6 +34,26 @@ pub struct InstallDir {
 }
 
 impl InstallDir {
+    /// Keep the same runtime for every version and for the final cleanup.
+    pub fn runtime(path: &std::path::Path, create_with_marker: Option<&str>) -> std::io::Result<Self> {
+        let parent = open_parent(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+        let dir = if let Some(marker) = create_with_marker {
+            // Never adopt a directory that appeared during the version scan.
+            let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+            let dir = create_child(&parent, name, true)?;
+            create_child(&dir, marker.as_ref(), false)?;
+            dir
+        } else {
+            open_parent(path)?
+        };
+        Ok(Self { path: path.to_owned(), dir, parent, recursive: true })
+    }
+
+    pub fn checked_handle(&self) -> std::io::Result<std::fs::File> {
+        self.check()?;
+        self.dir.try_clone()
+    }
+
     pub fn scratch(root: &std::path::Path) -> std::io::Result<Self> {
         let parent = open_parent(root)?;
         let name = staging_name();
