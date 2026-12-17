@@ -265,6 +265,16 @@ impl UpdateProbe {
         if !original.is_file() || !single_link(&file)? {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
+        // A read lease refuses existing writers and delays new ones until
+        // close or the kernel's lease break timeout.
+        // Request the normally ignored SIGURG instead of the fatal default SIGIO
+        // for this descriptor only. libc omits F_SETSIG on Linux x86-64.
+        const F_SETSIG: libc::c_int = 10;
+        let fd = file.as_raw_fd();
+        if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) } < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         Ok(Self { file, path: path.into(), original })
     }
 
@@ -276,8 +286,19 @@ impl UpdateProbe {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
         self.file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
-        // exec resolves this descriptor before close-on-exec takes effect.
-        Ok(Command::new(format!("/proc/self/fd/{}", self.file.as_raw_fd())))
+        // Keep the descriptor alive in the command. A writer can request a
+        // lease break, so check again in the child immediately before exec.
+        let file = self.file.try_clone()?;
+        let mut cmd = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(file.as_raw_fd(), libc::F_GETLEASE) != libc::F_RDLCK {
+                    return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+                }
+                Ok(())
+            });
+        }
+        Ok(cmd)
     }
 
     pub fn still_present(&self) -> std::io::Result<bool> {
@@ -768,6 +789,29 @@ fn entry(exe: &Path, icon: &Path, place: super::Shortcut) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_probe_blocks_writes_after_verification() {
+        use std::fs::{self, File};
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(super::super::staging_name());
+        File::create_new(&path).unwrap().write_all(b"verified").unwrap();
+        let writer = || File::options().write(true).custom_flags(libc::O_NONBLOCK).open(&path);
+        let probe = UpdateProbe::open(&path).unwrap();
+        let hash = crate::download::sha256_open(&probe.file).unwrap();
+        let mut cmd = probe.command().unwrap();
+        assert_eq!(writer().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(fs::read(cmd.get_program()).unwrap(), b"verified");
+        assert_eq!(crate::download::sha256_file(&path).unwrap(), hash);
+        assert_eq!(cmd.spawn().unwrap_err().raw_os_error(), Some(libc::EBUSY));
+        drop(cmd);
+        drop(probe);
+        let held = writer().unwrap();
+        assert!(UpdateProbe::open(&path).is_err());
+        drop(held);
+        assert!(UpdateProbe::open(&path).is_ok());
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn font_survives_file_changes() {

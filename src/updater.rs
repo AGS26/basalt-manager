@@ -420,6 +420,39 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires a trusted MAGMA_TEST_APPIMAGE, its SHA256 and version"]
+    fn real_appimage_version_and_restart_command() {
+        let source = std::env::var_os("MAGMA_TEST_APPIMAGE").unwrap();
+        let version = std::env::var("MAGMA_TEST_APPIMAGE_VERSION").unwrap();
+        assert!(parse_version(&version).is_some());
+        let hash = std::env::var("MAGMA_TEST_APPIMAGE_SHA256").unwrap();
+        let mut r = parse_release(&release("v9.0.0"), "0.1.0").unwrap().unwrap();
+        r.version = version.clone();
+        r.file.sha256 = hash.clone();
+        let dir = std::env::temp_dir().join(format!("magma-test-image-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("Magma.AppImage");
+        let new = sibling(&exe, "new");
+        let old = backup(&exe, 123, 456);
+        std::fs::write(&exe, "original").unwrap();
+        let original = download::sha256_file(&exe).unwrap();
+        r.file.size = std::fs::copy(source, &new).unwrap();
+        let run = |cmd| crate::probe::run_capture(cmd, Duration::from_secs(30));
+        check_version(&new, &r, &AtomicBool::new(false), run).unwrap();
+        // Only exercise the runtime and version output, never open the GUI.
+        replace_and_start(&exe, &new, &old, &hash, &original, |mut cmd| {
+            cmd.arg("--version");
+            platform::detach(&mut cmd);
+            assert_eq!(parse_version(&run(cmd).unwrap()), parse_version(&version));
+            Ok(())
+        }).unwrap();
+        assert_eq!(download::sha256_file(&exe).unwrap(), hash);
+        assert_eq!(std::fs::read(old).unwrap(), b"original");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn update_probe_can_start_a_local_binary() {
         let d = std::env::temp_dir().join(format!("magma-test-probe-binary-{}", std::process::id()));
         std::fs::create_dir(&d).unwrap();
