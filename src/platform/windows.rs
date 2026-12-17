@@ -455,6 +455,14 @@ impl StopTarget {
 
 /// PID listening on the TCP port (IPv4).
 pub fn listener_pid(port: u16) -> Option<u32> {
+    find_listener(port, None)
+}
+
+pub fn local_listener(port: u16, address: std::net::Ipv4Addr) -> Option<u32> {
+    find_listener(port, Some(address))
+}
+
+fn find_listener(port: u16, address: Option<std::net::Ipv4Addr>) -> Option<u32> {
     unsafe {
         let mut size = 0u32;
         let af = windows_sys::Win32::Networking::WinSock::AF_INET as u32;
@@ -484,9 +492,14 @@ pub fn listener_pid(port: u16) -> Option<u32> {
         }
         let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
         let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-        rows.iter()
-            .find(|r| u16::from_be((r.dwLocalPort & 0xffff) as u16) == port)
-            .map(|r| r.dwOwningPid)
+        let mut matching = rows.iter().filter(|r| u16::from_be((r.dwLocalPort & 0xffff) as u16) == port);
+        let row = matching.next()?;
+        if let Some(addr) = address {
+            if matching.next().is_some() || (row.dwLocalAddr != 0 && row.dwLocalAddr.to_ne_bytes() != addr.octets()) {
+                return None;
+            }
+        }
+        Some(row.dwOwningPid)
     }
 }
 

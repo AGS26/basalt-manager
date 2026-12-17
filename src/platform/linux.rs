@@ -382,6 +382,14 @@ impl StopTarget {
 
 /// PID listening on the port: socket inode from /proc/net/tcp{,6}, then a search in /proc/*/fd.
 pub fn listener_pid(port: u16) -> Option<u32> {
+    find_listener(port, None)
+}
+
+pub fn local_listener(port: u16, address: std::net::Ipv4Addr) -> Option<u32> {
+    find_listener(port, Some(address))
+}
+
+fn find_listener(port: u16, address: Option<std::net::Ipv4Addr>) -> Option<u32> {
     let mut inodes = vec![];
     for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let Ok(text) = std::fs::read_to_string(file) else {
@@ -397,6 +405,17 @@ pub fn listener_pid(port: u16) -> Option<u32> {
                 .next()
                 .and_then(|h| u16::from_str_radix(h, 16).ok());
             if p == Some(port) {
+                if let Some(addr) = address {
+                    // Require one IPv4 socket bound to this address or all interfaces.
+                    let (ip, _) = cols[1].split_once(':')?;
+                    if !inodes.is_empty() || ip.len() != 8 {
+                        return None;
+                    }
+                    let bound = u32::from_str_radix(ip, 16).ok()?;
+                    if bound != 0 && bound.to_ne_bytes() != addr.octets() {
+                        return None;
+                    }
+                }
                 inodes.push(format!("socket:[{}]", cols[9]));
             }
         }
@@ -404,6 +423,7 @@ pub fn listener_pid(port: u16) -> Option<u32> {
     if inodes.is_empty() {
         return None;
     }
+    let mut owner = None;
     for e in std::fs::read_dir("/proc").ok()?.flatten() {
         let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
             continue;
@@ -415,12 +435,19 @@ pub fn listener_pid(port: u16) -> Option<u32> {
         {
             if let Ok(target) = std::fs::read_link(fd.path()) {
                 if inodes.iter().any(|i| target.to_string_lossy() == *i) {
-                    return Some(pid);
+                    if address.is_none() {
+                        return Some(pid);
+                    }
+                    if owner.is_some_and(|other| other != pid) {
+                        return None;
+                    }
+                    owner = Some(pid);
+                    break;
                 }
             }
         }
     }
-    None
+    owner
 }
 
 pub fn local_timestamp() -> (String, String) {

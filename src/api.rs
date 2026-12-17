@@ -83,12 +83,32 @@ pub fn from_health_json(v: &Value) -> Health {
     }
 }
 
+/// Read the key only once so a changing key file cannot bypass the ownership check.
+fn automatic_get(cfg: &Config, timeout: Duration) -> Option<impl Fn(&str) -> Option<Value> + '_> {
+    let auth = match cfg.api_key() {
+        Some(key) => Some((key, crate::launcher::authenticated_listener(cfg)?)),
+        None => None,
+    };
+    let a = if auth.is_some() {
+        ureq::AgentBuilder::new().timeout(timeout).redirects(0).build()
+    } else {
+        agent(timeout)
+    };
+    Some(move |path: &str| {
+        let mut request = a.get(&format!("{}{path}", cfg.base_url()));
+        if let Some((k, listening)) = &auth {
+            request = request.set("Authorization", &format!("Bearer {k}"));
+            if !listening() {
+                return None;
+            }
+        }
+        let response = request.call().ok()?;
+        (200..300).contains(&response.status()).then(|| body_json(response))
+    })
+}
+
 pub fn status(cfg: &Config) -> Option<Value> {
-    let a = agent(Duration::from_millis(2000));
-    with_key(cfg, a.get(&format!("{}/v1/status", cfg.base_url())))
-        .call()
-        .ok()
-        .map(body_json)
+    automatic_get(cfg, Duration::from_secs(2))?("/v1/status")
 }
 
 /// Tokens that some messages (whether it is of the user, and its text) take with the loaded model.
@@ -117,8 +137,7 @@ pub struct Abilities {
 }
 
 pub fn abilities(cfg: &Config, model: &str) -> Option<Abilities> {
-    let a = agent(Duration::from_secs(5));
-    let get = |path: &str| with_key(cfg, a.get(&format!("{}{path}", cfg.base_url()))).call().ok().map(body_json);
+    let get = automatic_get(cfg, Duration::from_secs(5))?;
     Some(read_abilities(&get("/v1/models")?, &get("/props").unwrap_or_default(), model))
 }
 
@@ -476,8 +495,9 @@ mod tests {
     fn discovery_keeps_the_key_for_authenticated_requests() {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
         let mut cfg = Config::default();
-        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = listener.local_addr().unwrap().port().to_string();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = addr.port().to_string();
         cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
         let server = std::thread::spawn(move || {
             let mut requests = Vec::new();
@@ -485,6 +505,7 @@ mod tests {
                 ("200 OK", "{}"),
                 ("401 Unauthorized", ""),
                 ("200 OK", r#"{"loaded":true}"#),
+                ("200 OK", "{}"),
                 ("200 OK", r#"{"data":[]}"#),
                 ("200 OK", "{}"),
             ] {
@@ -492,21 +513,77 @@ mod tests {
                 let mut headers = String::new();
                 let mut reader = BufReader::new(&stream);
                 while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+                if headers.is_empty() {
+                    break;
+                }
                 requests.push(headers.to_ascii_lowercase());
                 write!(stream, "HTTP/1.1 {code}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
             }
-            requests
+            (requests, listener)
         });
         let unknown = health(&cfg);
         assert!(unknown.reachable && !unknown.is_basalt());
         assert_eq!(unknown.loaded, None);
         assert_eq!(health(&cfg).loaded, Some(true));
-        assert!(abilities(&cfg, "model").is_some());
-        let requests = server.join().unwrap();
+        cfg.executable = "missing-test-engine".into();
+        let foreign_status = status(&cfg);
+        let foreign_abilities = abilities(&cfg, "model");
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+        let trusted_status = status(&cfg);
+        let trusted_abilities = abilities(&cfg, "model");
+        let _ = std::net::TcpStream::connect(addr);
+        let (requests, _) = server.join().unwrap();
+        assert!(foreign_status.is_none() && foreign_abilities.is_none());
+        assert!(trusted_status.is_some() && trusted_abilities.is_some());
         assert!(requests[1].starts_with("get /v1/models "));
         assert!(requests[..3].iter().all(|r| !r.contains("authorization:")));
-        assert!(requests[3].starts_with("get /v1/models "));
+        assert!(requests[3].starts_with("get /v1/status "));
+        assert!(requests[4].starts_with("get /v1/models "));
+        assert!(requests[5].starts_with("get /props "));
         assert!(requests[3..].iter().all(|r| r.contains("authorization: bearer dummy\r\n")));
+    }
+
+    #[test]
+    fn authenticated_queries_require_an_unambiguous_local_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port.to_string();
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+        cfg.host = "127.0.0.2".into();
+        assert!(automatic_get(&cfg, Duration::from_secs(1)).is_some());
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+        assert!(automatic_get(&cfg, Duration::from_secs(1)).is_none());
+        cfg.host = "127.0.0.1".into();
+        let verified = crate::launcher::authenticated_listener(&cfg).unwrap();
+        assert!(verified());
+        let _other = std::net::TcpListener::bind(("127.0.0.2", port)).unwrap();
+        assert!(!verified());
+        assert!(automatic_get(&cfg, Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn no_props_after_the_listener_disappears_even_on_keep_alive() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = addr.port().to_string();
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drop(listener);
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut headers = String::new();
+            while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+            assert!(headers.starts_with("GET /v1/models "));
+            write!(&stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        });
+        assert!(abilities(&cfg, "model").is_some());
+        server.join().unwrap();
     }
 
     #[test]

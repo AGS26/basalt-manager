@@ -98,6 +98,22 @@ fn is_engine(pid: u32, exe: Option<&Path>) -> bool {
     platform::exe_path(pid).and_then(|p| p.canonicalize().ok()).as_deref() == Some(exe)
 }
 
+/// Keep the same process pinned across automatic authenticated requests.
+pub fn authenticated_listener(cfg: &Config) -> Option<impl Fn() -> bool> {
+    let address = cfg.host().parse::<std::net::Ipv4Addr>().ok()?;
+    if !address.is_loopback() {
+        return None;
+    }
+    let port = cfg.port();
+    let pid = platform::local_listener(port, address)?;
+    let target = platform::StopTarget::open(pid)?;
+    let exe = cfg.executable().and_then(|p| p.canonicalize().ok());
+    let dir = Path::new(cfg.basalt_dir.trim());
+    platform::basalt_root(Some(pid), None, &platform::processes(),
+        &|p| is_engine(p, exe.as_deref()), &|p| platform::python_server(p, dir))?;
+    Some(move || platform::local_listener(port, address) == Some(pid) && target.alive())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StopStage {
     /// Generating a reply: Basalt does not unload until it ends.
