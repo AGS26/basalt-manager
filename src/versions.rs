@@ -16,7 +16,7 @@ use crate::probe::{self, parse_version};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -814,21 +814,51 @@ struct Work<'a> {
     report: &'a dyn Fn(Stage, u64),
 }
 
+struct Archive {
+    checked: platform::CheckedDownload,
+    _guard: download::Guard,
+    #[cfg(target_os = "linux")]
+    wheel: bool,
+}
+
+/// Prefer the Windows system tar because other versions on PATH may not read zip files.
+fn tar() -> Command {
+    let system = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("tar.exe"));
+    Command::new(system.filter(|t| t.is_file()).unwrap_or_else(|| "tar".into()))
+}
+
 impl Work<'_> {
-    fn fetch(&self, name: &str, url: &str, size: u64, sha256: &str, stage: &dyn Fn(Step) -> (Stage, u64)) -> Result<PathBuf, Stop> {
+    fn fetch(&self, name: &str, url: &str, size: u64, sha256: &str, stage: &dyn Fn(Step) -> (Stage, u64)) -> Result<Archive, Stop> {
         std::fs::create_dir_all(self.env.downloads())?;
         let dest = self.env.downloads().join(name);
-        download::fetch(&Job { url, dest: &dest, size, sha256 }, self.cancel, &|step| {
+        let job = Job { url, dest: &dest, size, sha256 };
+        let guard = download::fetch(&job, self.cancel, &|step| {
             let (stage, size) = stage(step);
             (self.report)(stage, size)
         })?;
-        Ok(dest)
+        // The lock coordinates Magma instances. Verify the exact handle that
+        // the extractor will read, even when fetch reused an existing file.
+        let mut checked = platform::CheckedDownload::open(&dest)?;
+        if !download::matches_download(&checked.file, &job, self.cancel, &|_| {})? {
+            return Err(Stop::Failed(Failure::Other("SHA-256 mismatch".into())));
+        }
+        checked.file.rewind()?;
+        Ok(Archive {
+            checked,
+            _guard: guard,
+            #[cfg(target_os = "linux")]
+            wheel: name.ends_with(".whl"),
+        })
     }
 
     /// Runs a program to its end. Its error is the line that says it.
-    fn run(&self, mut cmd: Command, timeout: Duration) -> Result<(), Stop> {
+    fn run(&self, cmd: Command, timeout: Duration) -> Result<(), Stop> {
+        self.run_with_input(cmd, timeout, Stdio::null())
+    }
+
+    fn run_with_input(&self, mut cmd: Command, timeout: Duration, input: Stdio) -> Result<(), Stop> {
         platform::no_window(&mut cmd);
-        let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+        let mut child = cmd.stdin(input).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
         let mut err = child.stderr.take();
         let reader = std::thread::spawn(move || {
             let mut bytes = vec![];
@@ -852,21 +882,32 @@ impl Work<'_> {
         if status.success() { Ok(()) } else { Err(Stop::Failed(Failure::Other(error_line(&text)))) }
     }
 
-    /// Unpacks a zip with the `tar` of Windows (10 1803 and later), not the first one of the PATH: others cannot. The one of
-    /// Linux cannot either, but there only the packages of Python are a zip.
-    fn unpack(&self, zip: &Path, to: &Path) -> Result<(), Stop> {
+    fn unpack(&self, archive: Archive, to: &Path) -> Result<(), Stop> {
+        let check = || -> Result<(), Stop> {
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(Stop::Cancelled);
+            }
+            if !archive.checked.still_present()? {
+                return Err(Stop::Failed(Failure::Other("invalid download file".into())));
+            }
+            Ok(())
+        };
+        check()?;
         std::fs::create_dir_all(to)?;
+        let input = archive.checked.file.try_clone()?;
         #[cfg(target_os = "linux")]
-        if zip.extension().is_some_and(|e| e == "whl") {
-            return crate::wheel::unpack(zip, to, self.cancel).map_err(|e| match e.kind() {
+        if archive.wheel {
+            crate::wheel::unpack(input, to, self.cancel).map_err(|e| match e.kind() {
                 std::io::ErrorKind::Interrupted => Stop::Cancelled,
                 _ => e.into(),
-            });
+            })?;
+            return check();
         }
-        let system = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("tar.exe"));
-        let mut cmd = Command::new(system.filter(|t| t.is_file()).unwrap_or_else(|| "tar".into()));
-        cmd.arg("-xf").arg(zip).arg("-C").arg(to);
-        self.run(cmd, Duration::from_secs(600))
+        // Windows tar reads zip and wheel files. Linux tar needs explicit gzip on stdin.
+        let mut cmd = tar();
+        cmd.arg(if ARCHIVE == ".tar.gz" { "-xzf" } else { "-xf" }).arg("-").arg("-C").arg(to);
+        self.run_with_input(cmd, Duration::from_secs(600), input.into())?;
+        check()
     }
 
     fn install(&self, target: &Target) -> Result<(PathBuf, HashSet<String>), Stop> {
@@ -892,7 +933,7 @@ impl Work<'_> {
                 }
                 let zip = self.fetch(&format!("{}{ARCHIVE}", r.folder), &r.url, r.size, &r.sha256, &|s| (Stage::Basalt(s), r.size))?;
                 (self.report)(Stage::Unpack, 0);
-                self.unpack(&zip, &tmp)?;
+                self.unpack(zip, &tmp)?;
                 let new = tmp.join(&r.folder);
                 self.prepare(&new)?;
                 let flags = self.check(&new, r.version)?;
@@ -917,7 +958,7 @@ impl Work<'_> {
             (self.report)(Stage::Msvc, 0);
             let wheel = self.fetch(MSVC.name, MSVC.url, MSVC.size, MSVC.sha256, &|_| (Stage::Msvc, 0))?;
             let to = self.env.tmp().join("msvc");
-            self.unpack(&wheel, &to)?;
+            self.unpack(wheel, &to)?;
             clear(&self.env.msvc())?;
             rename(&MSVC_IN_WHEEL.iter().fold(to, |d, p| d.join(p)), &self.env.msvc())?;
         }
@@ -933,7 +974,7 @@ impl Work<'_> {
         if !self.env.uv().is_file() {
             let zip = self.fetch(UV.name, UV.url, UV.size, UV.sha256, &|_| (Stage::Python, 0))?;
             let to = self.env.tmp().join("uv");
-            self.unpack(&zip, &to)?;
+            self.unpack(zip, &to)?;
             rename(&to.join(UV_INSIDE), &self.env.uv())?;
         }
         clear(&packages.dir)?; // one that was not finished
@@ -990,7 +1031,7 @@ impl Work<'_> {
                 Step::Downloading(n) => Step::Downloading(before + n),
             };
             let wheel = self.fetch(f.name, f.url, f.size, f.sha256, &|s| (Stage::Cuda(add(s)), total))?;
-            self.unpack(&wheel, &to)?;
+            self.unpack(wheel, &to)?;
             before += f.size;
         }
         let libraries = cuda_in(&to);
@@ -1635,6 +1676,67 @@ pub mod tests {
         assert!(Env::of(&cfg).writable().is_err());
         assert!(delete_all(&cfg).is_err() && outside.join("deleted/user").is_file());
         let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn unpack_uses_the_verified_archive() {
+        let h = home("archive");
+        let archive = |text: &str| {
+            touch(&h.join("message"), text);
+            let path = h.join(format!("{text}{ARCHIVE}"));
+            let mut cmd = tar();
+            platform::no_window(&mut cmd);
+            assert!(cmd.current_dir(&h).arg("-acf").arg(&path).arg("message").status().unwrap().success());
+            std::fs::read(path).unwrap()
+        };
+        check_archive(&h, &format!("package{ARCHIVE}"), archive("verified"), archive("switched"));
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unpack_uses_the_verified_wheel() {
+        let h = home("wheel");
+        let wheel = |text: &[u8]| crate::wheel::tests::zip(&[("message", text, true)]);
+        check_archive(&h, "package.whl", wheel(b"verified"), wheel(b"switched"));
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    fn check_archive(h: &Path, name: &str, body: Vec<u8>, other: Vec<u8>) {
+        let cfg = Config { basalt_dir: h.join("current").to_string_lossy().into(), ..Config::default() };
+        let cancel = AtomicBool::new(false);
+        let work = Work { cfg: &cfg, env: Env::of(&cfg), cancel: &cancel, report: &|_, _| {} };
+        work.env.writable().unwrap();
+        let dest = work.env.downloads().join(name);
+        let hash = format!("{:x}", Sha256::digest(&body));
+        let (url, asked) = download::tests::serve(body.clone(), &[]);
+        let fetch = || work.fetch(name, &url, body.len() as u64, &hash, &|s| (Stage::Basalt(s), 0)).unwrap();
+        for case in ["fresh", "cached"] {
+            let zip = fetch();
+            assert!(download::lock(&dest).is_err());
+            let replacement = h.join("replacement");
+            std::fs::write(&replacement, &other).unwrap();
+            let replaced = std::fs::rename(&replacement, &dest).is_ok();
+            let to = h.join(case);
+            let result = work.unpack(zip, &to);
+            if replaced {
+                assert_eq!(result, Err(Stop::Failed(Failure::Other("invalid download file".into()))));
+                assert!(!to.exists());
+                assert_eq!(std::fs::read(&dest).unwrap(), other);
+                std::fs::write(&dest, &body).unwrap();
+            } else {
+                result.unwrap();
+                assert_eq!(std::fs::read(to.join("message")).unwrap(), b"verified");
+            }
+        }
+        let zip = fetch();
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(work.unpack(zip, &h.join("cancelled")), Err(Stop::Cancelled));
+        assert!(!h.join("cancelled").exists());
+        cancel.store(false, Ordering::SeqCst);
+        work.unpack(fetch(), &h.join("normal")).unwrap();
+        assert_eq!(std::fs::read(h.join("normal/message")).unwrap(), b"verified");
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [0]);
     }
 
     /// Whatever goes wrong, there is no new version and nothing is left but what can be resumed.
