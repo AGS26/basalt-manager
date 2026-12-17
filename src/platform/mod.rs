@@ -22,27 +22,44 @@ fn staging_name() -> String {
     format!(".magma-{:016x}.tmp", random.hash_one(()))
 }
 
-/// A fresh installation directory. Never recursively remove its public name.
-pub struct InstallScratch {
+/// Never recursively remove the public name of an installation directory.
+pub struct InstallDir {
     pub path: std::path::PathBuf,
     dir: std::fs::File,
-    _parent: std::fs::File,
+    parent: std::fs::File,
+    scratch: bool,
 }
 
-impl InstallScratch {
-    pub fn new(root: &std::path::Path) -> std::io::Result<Self> {
+impl InstallDir {
+    pub fn scratch(root: &std::path::Path) -> std::io::Result<Self> {
         let parent = open_parent(root)?;
         let name = staging_name();
         let dir = create_child(&parent, name.as_ref(), true)?;
-        Ok(Self { path: root.join(name), dir, _parent: parent })
+        Ok(Self { path: root.join(name), dir, parent, scratch: true })
+    }
+
+    /// Downloads can survive a failed attempt. Pin them before validation.
+    pub fn downloads(root: &std::path::Path) -> std::io::Result<Self> {
+        let parent = open_parent(root)?;
+        let path = root.join("downloads");
+        let dir = match open_parent(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_child(&parent, "downloads".as_ref(), true)?,
+            other => other?,
+        };
+        Ok(Self { path, dir, parent, scratch: false })
+    }
+
+    pub fn check(&self) -> std::io::Result<()> {
+        if backup_id(&open_parent(self.path.parent().unwrap())?)? != backup_id(&self.parent)?
+            || backup_id(&open_parent(&self.path)?)? != backup_id(&self.dir)? {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
     }
 
     pub fn clean(self) -> std::io::Result<()> {
         use std::fs;
-        let id = backup_id(&self.dir)?;
-        if backup_id(&open_parent(&self.path)?)? != id {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
+        self.check()?;
         // Windows holds both directories without delete sharing. Linux can
         // rename either, so enumerate and remove children through the fd.
         #[cfg(windows)]
@@ -51,15 +68,17 @@ impl InstallScratch {
         let base = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&self.dir));
         for entry in fs::read_dir(base)? {
             let entry = entry?;
-            if entry.file_type()?.is_dir() {
+            let kind = entry.file_type()?;
+            if !self.scratch && !kind.is_file() {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            if kind.is_dir() {
                 fs::remove_dir_all(entry.path())?;
             } else {
                 fs::remove_file(entry.path())?;
             }
         }
-        if backup_id(&open_parent(&self.path)?)? != id {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
+        self.check()?;
         // Only an empty directory can be removed at this last lookup.
         #[cfg(windows)]
         {
@@ -69,7 +88,7 @@ impl InstallScratch {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            let parent = std::path::PathBuf::from(format!("/proc/self/fd/{}", self._parent.as_raw_fd()));
+            let parent = std::path::PathBuf::from(format!("/proc/self/fd/{}", self.parent.as_raw_fd()));
             fs::remove_dir(parent.join(self.path.file_name().unwrap()))
         }
     }

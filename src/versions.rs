@@ -500,6 +500,11 @@ impl Env {
 
     /// Only the creator may mark a new directory. Check before entering any cleanup path, including on failure.
     pub(crate) fn writable(&self) -> Result<(), Failure> {
+        self.ensure_root()?;
+        self.validate()
+    }
+
+    fn ensure_root(&self) -> Result<(), Failure> {
         let failed = |e: std::io::Error| Failure::Other(e.to_string());
         if let Some(home) = self.root.parent() {
             std::fs::create_dir_all(home).map_err(failed)?;
@@ -511,6 +516,14 @@ impl Env {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(failed(e)),
         }
+        if !owned(&self.root) {
+            return Err(Failure::Other("unverified runtime folder".into()));
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), Failure> {
+        let failed = |e: std::io::Error| Failure::Other(e.to_string());
         let unsafe_path = || Failure::Other("unverified runtime folder".into());
         if !owned(&self.root) {
             return Err(unsafe_path());
@@ -941,7 +954,6 @@ impl Work<'_> {
                 (place, flags)
             }
         };
-        let _ = clear(&self.env.downloads());
         Ok(checked)
     }
 
@@ -1272,15 +1284,26 @@ pub fn install(cfg: &Config, target: &Target, cancel: &AtomicBool, progress: &dy
     // Installations share the runtime and clear all downloads on success.
     let _guard = download::lock(&home.join(".magma-install")).map_err(|e| Some(Failure::Other(e)))?;
     let env = Env::of(cfg);
-    env.writable().map_err(Some)?;
-    let scratch = platform::InstallScratch::new(&env.root).map_err(|e| Some(Failure::Other(e.to_string())))?;
+    env.ensure_root().map_err(Some)?;
+    let scratch = platform::InstallDir::scratch(&env.root).map_err(|e| Some(Failure::Other(e.to_string())))?;
     let work = Work { cfg, env, tmp: &scratch.path, cancel, report: &report };
-    let result = work.install(target);
+    let result = with_downloads(&work.env, || work.install(target));
     let _ = scratch.clean();
     result.map_err(|e| match e {
         Stop::Cancelled => None,
         Stop::Failed(f) => Some(f),
     })
+}
+
+fn with_downloads<T>(env: &Env, install: impl FnOnce() -> Result<T, Stop>) -> Result<T, Stop> {
+    let downloads = platform::InstallDir::downloads(&env.root)?;
+    env.validate().map_err(Stop::Failed)?;
+    downloads.check()?;
+    let result = install()?;
+    if owned(&env.root) {
+        let _ = downloads.clean();
+    }
+    Ok(result)
 }
 
 pub fn delete(cfg: &Config, dir: &Path) -> Result<(), Failure> {
@@ -1735,6 +1758,62 @@ pub mod tests {
         work.unpack(fetch(), &h.join("normal")).unwrap();
         assert_eq!(std::fs::read(h.join("normal/message")).unwrap(), b"verified");
         assert_eq!(asked.try_iter().collect::<Vec<_>>(), [0]);
+    }
+
+    #[test]
+    fn download_cleanup_requires_success_and_a_managed_folder() {
+        let h = home("download-cleanup");
+        let cfg = Config { basalt_dir: h.join("current").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        let downloads = env.downloads();
+        let partial = downloads.join("partial");
+        let personal = downloads.join("nested/personal");
+        let cancelled = with_downloads(&env, || {
+            touch(&partial, "resume");
+            Err::<(), _>(Stop::Cancelled)
+        });
+        assert_eq!(cancelled, Err(Stop::Cancelled));
+        assert_eq!(std::fs::read(&partial).unwrap(), b"resume");
+        with_downloads(&env, || Ok(())).unwrap();
+        assert!(!downloads.exists());
+        with_downloads(&env, || {
+            touch(&partial, "keep");
+            std::fs::rename(env.root.join(OWNER), h.join("marker")).unwrap();
+            Ok(())
+        }).unwrap();
+        assert_eq!(std::fs::read(&partial).unwrap(), b"keep");
+        std::fs::rename(h.join("marker"), env.root.join(OWNER)).unwrap();
+        with_downloads(&env, || {
+            touch(&personal, "keep");
+            Ok(())
+        }).unwrap();
+        assert_eq!(std::fs::read(personal).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn successful_install_preserves_substituted_downloads() {
+        let h = home("download-swap");
+        let cfg = Config { basalt_dir: h.join("current").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        let downloads = env.downloads();
+        let moved = h.join("moved");
+        touch(&downloads.join("partial"), "resume");
+        with_downloads(&env, || {
+            if std::fs::rename(&downloads, &moved).is_ok() {
+                touch(&downloads.join("personal"), "keep");
+            }
+            Ok(())
+        }).unwrap();
+        if moved.exists() {
+            assert_eq!(std::fs::read(downloads.join("personal")).unwrap(), b"keep");
+            assert_eq!(std::fs::read(moved.join("partial")).unwrap(), b"resume");
+        } else {
+            assert!(!downloads.exists());
+        }
+        let _ = std::fs::remove_dir_all(h);
     }
 
     #[test]
