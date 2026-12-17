@@ -6,13 +6,35 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 use ureq_proto::client::{Call, RecvResponseResult, SendRequestResult};
-use ureq_proto::http::{header, Request};
+use ureq_proto::http::{header, Request, StatusCode};
 use ureq_proto::BodyMode;
 
 const HEADER_LIMIT: usize = 32 * 1024;
 const COUNT_LIMIT: usize = 64 * 1024;
-// Preserve the previous ureq into_string limit for server metadata.
-const METADATA_LIMIT: usize = 10 * 1024 * 1024;
+// Preserve the previous ureq into_string limit for metadata and benchmark responses.
+const JSON_LIMIT: usize = 10 * 1024 * 1024;
+const ERROR_LIMIT: usize = 64 * 1024;
+
+enum Operation<'a> {
+    Count(&'a [u8]),
+    Metadata(&'static str),
+    Speed(&'a [u8]),
+}
+
+struct Response {
+    status: StatusCode,
+    elapsed: Duration,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn json(self) -> Option<serde_json::Value> {
+        if !self.status.is_success() {
+            return None;
+        }
+        serde_json::from_slice(&self.body).ok()
+    }
+}
 
 struct Connection<'a> {
     socket: TcpStream,
@@ -59,13 +81,31 @@ impl<'a> Connection<'a> {
         Some(n)
     }
 
-    fn exchange(mut self, request: Request<()>, data: Option<&[u8]>, limit: usize) -> Option<Vec<u8>> {
-        let mut head = Call::new(request).ok()?.proceed();
+    fn exchange(mut self, operation: Operation<'_>, key: Option<&str>) -> Option<Response> {
+        let addr = self.socket.peer_addr().ok()?;
+        let (path, data) = match operation {
+            Operation::Count(body) => ("/v1/messages/count_tokens", Some(body)),
+            Operation::Speed(body) => ("/v1/chat/completions", Some(body)),
+            Operation::Metadata(path) => (path, None),
+        };
+        let url = format!("http://{addr}{path}");
+        let mut request = match data {
+            Some(body) => Request::post(url)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, body.len()),
+            None => Request::get(url),
+        }.header(header::CONNECTION, "close");
+        if let Some(key) = key {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let mut head = Call::new(request.body(()).ok()?).ok()?.proceed();
         let mut buf = vec![0; HEADER_LIMIT];
         let n = head.write(&mut buf).ok()?;
         if !head.can_proceed() {
             return None;
         }
+        // The benchmark fallback times the request through the response headers, excluding verification.
+        let start = Instant::now();
         let mut response = match (head.proceed().ok()??, data) {
             (SendRequestResult::RecvResponse(response), None) => {
                 self.send(&buf[..n])?;
@@ -88,7 +128,7 @@ impl<'a> Connection<'a> {
 
         let mut pending = Vec::new();
         let mut header_bytes = 0;
-        loop {
+        let status = loop {
             let (used, parsed) = response.try_response(&pending, false).ok()?;
             header_bytes += used;
             if header_bytes > HEADER_LIMIT {
@@ -101,21 +141,32 @@ impl<'a> Connection<'a> {
                 let mut encodings = headers.get_all(header::TRANSFER_ENCODING).iter();
                 let length = lengths.next();
                 let encoding = encodings.next();
-                if !res.status().is_success()
+                if res.status().is_redirection()
                     || lengths.next().is_some() || encodings.next().is_some()
                     || (length.is_some() && encoding.is_some())
                     || encoding.is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"chunked"))
                 {
                     return None;
                 }
-                break;
+                break res.status();
             }
             if used == 0 && (header_bytes + pending.len() >= HEADER_LIMIT || self.fill(&mut pending)? == 0) {
                 return None;
             }
-        }
+        };
+        let elapsed = start.elapsed();
+        let limit = match operation {
+            Operation::Speed(_) if !status.is_success() => ERROR_LIMIT,
+            _ if !status.is_success() => return None,
+            Operation::Count(_) => COUNT_LIMIT,
+            _ => JSON_LIMIT,
+        };
 
-        let RecvResponseResult::RecvBody(mut incoming) = response.proceed()? else { return None };
+        let mut incoming = match response.proceed()? {
+            RecvResponseResult::RecvBody(body) => body,
+            RecvResponseResult::Cleanup(_) => return Some(Response { status, elapsed, body: Vec::new() }),
+            _ => return None,
+        };
         let close = matches!(incoming.body_mode(), BodyMode::CloseDelimited);
         if matches!(incoming.body_mode(), BodyMode::LengthDelimited(n) if n > limit as u64) {
             return None;
@@ -129,41 +180,47 @@ impl<'a> Connection<'a> {
             }
             result.extend_from_slice(&buf[..n]);
             if !close && incoming.can_proceed() {
-                return Some(result);
+                break;
             }
             if used == 0 && n == 0 {
                 if pending.len() >= HEADER_LIMIT {
                     return None;
                 }
                 if self.fill(&mut pending)? == 0 {
-                    return close.then_some(result);
+                    if !close {
+                        return None;
+                    }
+                    break;
                 }
             }
         }
+        Some(Response { status, elapsed, body: result })
     }
 }
 
 pub(super) fn token_count(listener: &PinnedListener, key: Option<String>, body: &[u8]) -> Option<serde_json::Value> {
     let connection = Connection::open(listener, Duration::from_secs(20), &|| false)?;
-    let addr = connection.socket.peer_addr().ok()?;
-    let mut request = Request::post(format!("http://{addr}/v1/messages/count_tokens"))
-        .header(header::CONNECTION, "close")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CONTENT_LENGTH, body.len());
-    if let Some(key) = key {
-        request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
-    }
-    let data = connection.exchange(request.body(()).ok()?, Some(body), COUNT_LIMIT)?;
-    serde_json::from_slice(&data).ok()
+    connection.exchange(Operation::Count(body), key.as_deref())?.json()
 }
 
 pub(super) fn metadata(listener: &PinnedListener, key: &str, path: &'static str, timeout: Duration) -> Option<serde_json::Value> {
     let connection = Connection::open(listener, timeout, &|| false)?;
-    let addr = connection.socket.peer_addr().ok()?;
-    let request = Request::get(format!("http://{addr}{path}"))
-        .header(header::CONNECTION, "close")
-        .header(header::AUTHORIZATION, format!("Bearer {key}"))
-        .body(()).ok()?;
-    let data = connection.exchange(request, None, METADATA_LIMIT)?;
-    serde_json::from_slice(&data).ok()
+    connection.exchange(Operation::Metadata(path), Some(key))?.json()
+}
+
+pub(super) fn speed(listener: &PinnedListener, key: Option<&str>, body: &[u8], cancelled: &dyn Fn() -> bool)
+    -> Result<(serde_json::Value, Duration), super::SpeedError>
+{
+    use super::SpeedError;
+    let connection = Connection::open(listener, Duration::from_secs(300), cancelled).ok_or(SpeedError::Unverified)?;
+    let deadline = connection.deadline;
+    let response = connection.exchange(Operation::Speed(body), key).ok_or_else(|| {
+        if Instant::now() >= deadline { SpeedError::Timeout } else { SpeedError::NoReply }
+    })?;
+    if !response.status.is_success() {
+        let message = super::error_text(&String::from_utf8_lossy(&response.body));
+        return Err(if super::is_low_ram(&message) { SpeedError::LowRam } else { SpeedError::Http(response.status.as_u16()) });
+    }
+    let elapsed = response.elapsed;
+    Ok((response.json().ok_or(SpeedError::NoReply)?, elapsed))
 }

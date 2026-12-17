@@ -105,9 +105,8 @@ pub fn authenticated_listener(cfg: &Config) -> Option<impl Fn() -> bool> {
 }
 
 /// A benchmark must measure the child it started, including when Python owns the socket.
-pub fn benchmark_listener(cfg: &Config, child: u32) -> Option<impl Fn() -> bool> {
-    let listener = verified_listener(cfg, Some(child))?;
-    Some(move || listener.current())
+pub fn benchmark_listener(cfg: &Config, child: u32) -> Option<PinnedListener> {
+    verified_listener(cfg, Some(child))
 }
 
 fn loopback_address(cfg: &Config) -> Option<std::net::Ipv4Addr> {
@@ -130,7 +129,7 @@ impl PinnedListener {
         self.target.alive() && self.launcher.as_ref().is_none_or(platform::StopTarget::alive)
     }
 
-    fn current(&self) -> bool {
+    pub fn current(&self) -> bool {
         platform::local_listener(self.address.port(), *self.address.ip()) == Some(self.pid) && self.alive()
     }
 
