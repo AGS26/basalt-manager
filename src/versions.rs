@@ -817,6 +817,47 @@ enum CudaSource {
     Version(PathBuf),
 }
 
+/// The package hash is only known after extraction. Pin existing candidates
+/// before any progress callback, then clean only the one actually needed.
+struct Components {
+    root: platform::InstallDir,
+    dirs: Vec<platform::InstallDir>,
+}
+
+impl Components {
+    fn pin(env: &Env) -> std::io::Result<Self> {
+        let root = platform::InstallDir::runtime(&env.root, None)?;
+        let mut dirs = Vec::new();
+        for entry in std::fs::read_dir(&env.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let packages = name.strip_prefix("packages-").is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+            if (matches!(name, "cuda" | "msvc") || packages) && entry.file_type()?.is_dir() {
+                dirs.push(platform::InstallDir::runtime(&entry.path(), None)?);
+            }
+        }
+        root.check()?;
+        Ok(Self { root, dirs })
+    }
+
+    fn clear(&mut self, path: &Path) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        self.root.check()?;
+        if !owned(&self.root.path) || path.parent() != Some(self.root.path.as_path()) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if let Some(i) = self.dirs.iter().position(|d| d.path == path) {
+            self.dirs.swap_remove(i).clean()?;
+        }
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        }
+    }
+}
+
 struct Work<'a> {
     cfg: &'a Config,
     env: Env,
@@ -921,7 +962,7 @@ impl Work<'_> {
         check()
     }
 
-    fn install(&self, target: &Target) -> Result<(PathBuf, HashSet<String>), Stop> {
+    fn install(&self, target: &Target, mut components: Components) -> Result<(PathBuf, HashSet<String>), Stop> {
         let needs = needs(self.cfg, target);
         let tmp = self.tmp;
         // what an earlier download left is already counted as taken
@@ -932,7 +973,7 @@ impl Work<'_> {
         }
         let checked = match target {
             Target::Folder(_, dir) => {
-                self.prepare(dir)?;
+                self.prepare(dir, &mut components)?;
                 (dir.clone(), self.check(dir, target.version())?)
             }
             Target::Release(r) => {
@@ -944,7 +985,7 @@ impl Work<'_> {
                 (self.report)(Stage::Unpack, 0);
                 self.unpack(zip, tmp)?;
                 let new = tmp.join(&r.folder);
-                self.prepare(&new)?;
+                self.prepare(&new, &mut components)?;
                 let flags = self.check(&new, r.version)?;
                 // its place at the end: what is there always works
                 rename(&new, &place)?;
@@ -955,18 +996,29 @@ impl Work<'_> {
     }
 
     /// Makes sure that the Python and the CUDA a version needs are there.
-    fn prepare(&self, version: &Path) -> Result<(), Stop> {
-        match cuda_source(self.cfg, &self.env) {
-            Some(CudaSource::Ready) => {}
-            Some(CudaSource::Version(from)) => share_cuda(&from, &self.env.cuda())?,
-            None => self.download_cuda()?,
+    fn prepare(&self, version: &Path, components: &mut Components) -> Result<(), Stop> {
+        let libraries = match cuda_source(self.cfg, &self.env) {
+            Some(CudaSource::Ready) => None,
+            Some(CudaSource::Version(from)) => {
+                let to = self.tmp.join("cuda");
+                share_cuda(&from, &to)?;
+                Some(to)
+            }
+            None => Some(self.download_cuda()?),
+        };
+        if let Some(libraries) = libraries {
+            if !has_cuda(&libraries) {
+                return Err(Stop::Failed(Failure::Other("the CUDA packages do not have the libraries".into())));
+            }
+            components.clear(&self.env.cuda())?;
+            rename(&libraries, &self.env.cuda())?;
         }
         if !system_msvc() && self.env.ready_dir("msvc", has_msvc).is_none() {
             (self.report)(Stage::Msvc, 0);
             let wheel = self.fetch(MSVC.name, MSVC.url, MSVC.size, MSVC.sha256, &|_| (Stage::Msvc, 0))?;
             let to = self.tmp.join("msvc");
             self.unpack(wheel, &to)?;
-            clear(&self.env.msvc())?;
+            components.clear(&self.env.msvc())?;
             rename(&MSVC_IN_WHEEL.iter().fold(to, |d, p| d.join(p)), &self.env.msvc())?;
         }
         if venv_python(&version.join(".venv")).is_file() {
@@ -984,7 +1036,7 @@ impl Work<'_> {
             self.unpack(zip, &to)?;
             rename(&to.join(UV_INSIDE), &self.env.uv())?;
         }
-        clear(&packages.dir)?; // one that was not finished
+        components.clear(&packages.dir)?; // one that was not finished
         let python = format!("{}.{}", packages.python.0, packages.python.1);
         let limit = Duration::from_secs(1800);
         if packages.locked {
@@ -1027,7 +1079,7 @@ impl Work<'_> {
         cmd
     }
 
-    fn download_cuda(&self) -> Result<(), Stop> {
+    fn download_cuda(&self) -> Result<PathBuf, Stop> {
         let total: u64 = CUDA.iter().map(|f| f.size).sum();
         let to = self.tmp.join("cuda");
         let mut before = 0;
@@ -1041,12 +1093,7 @@ impl Work<'_> {
             self.unpack(wheel, &to)?;
             before += f.size;
         }
-        let libraries = cuda_in(&to);
-        if !has_cuda(&libraries) {
-            return Err(Stop::Failed(Failure::Other("the CUDA packages do not have the libraries".into())));
-        }
-        clear(&self.env.cuda())?;
-        rename(&libraries, &self.env.cuda())
+        Ok(cuda_in(&to))
     }
 
     /// Does it run here? `serve --help` is answered by its server, so it tries Python and its packages too.
@@ -1075,37 +1122,26 @@ fn error_line(text: &str) -> String {
 /// Puts the libraries of a version in `to`. On the same disk they are the same file with two names: no time, no room, and
 /// they stay when that version is deleted.
 fn share_cuda(from: &Path, to: &Path) -> Result<(), Stop> {
-    let half = to.with_extension("new");
-    clear(&half)?;
-    std::fs::create_dir_all(&half)?;
+    std::fs::create_dir(to)?;
     for e in std::fs::read_dir(from)?.flatten() {
         let p = e.path();
         // ("libcublas.so.13" has its version after)
         if e.file_name().to_string_lossy().to_lowercase().contains(LIBRARY) {
-            let dest = half.join(e.file_name());
+            let dest = to.join(e.file_name());
             if std::fs::hard_link(&p, &dest).is_err() {
                 std::fs::copy(&p, &dest)?;
             }
         }
     }
-    clear(to)?;
-    rename(&half, to)
-}
-
-/// Deletes a folder, if it is there.
-fn clear(dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 /// The antivirus can have something just written open for a moment.
 fn rename(from: &Path, to: &Path) -> Result<(), Stop> {
     let mut tries = 0;
     loop {
-        match std::fs::rename(from, to) {
-            Err(e) if tries >= 40 || e.kind() == std::io::ErrorKind::NotFound => return Err(e.into()),
+        match platform::rename_new(from, to) {
+            Err(e) if tries >= 40 || matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists) => return Err(e.into()),
             Err(_) => tries += 1,
             Ok(()) => return Ok(()),
         }
@@ -1282,9 +1318,10 @@ pub fn install(cfg: &Config, target: &Target, cancel: &AtomicBool, progress: &dy
     let _guard = download::lock(&home.join(".magma-install")).map_err(|e| Some(Failure::Other(e)))?;
     let env = Env::of(cfg);
     env.ensure_root().map_err(Some)?;
+    let components = Components::pin(&env).map_err(|e| Some(Failure::Other(e.to_string())))?;
     let scratch = platform::InstallDir::scratch(&env.root).map_err(|e| Some(Failure::Other(e.to_string())))?;
     let work = Work { cfg, env, tmp: &scratch.path, cancel, report: &report };
-    let result = with_downloads(&work.env, || work.install(target));
+    let result = with_downloads(&work.env, || work.install(target, components));
     let _ = scratch.clean();
     result.map_err(|e| match e {
         Stop::Cancelled => None,
@@ -1551,7 +1588,17 @@ pub mod tests {
         // nothing to download for CUDA: the ones of the old version are shared
         let target = Target::Folder((0, 8, 0), new.clone());
         assert_eq!((needs(&cfg, &target).cuda, needs(&cfg, &target).basalt), (0, 0));
-        share_cuda(&inside, &env.cuda()).unwrap();
+        let prior = env.root.join("cuda.new/personal");
+        touch(&prior, "keep");
+        let scratch = platform::InstallDir::scratch(&env.root).unwrap();
+        let staged = scratch.path.join("cuda");
+        share_cuda(&inside, &staged).unwrap();
+        std::fs::create_dir(env.cuda()).unwrap();
+        assert!(rename(&staged, &env.cuda()).is_err());
+        std::fs::remove_dir(env.cuda()).unwrap();
+        rename(&staged, &env.cuda()).unwrap();
+        scratch.clean().unwrap();
+        assert_eq!(std::fs::read(prior).unwrap(), b"keep");
         let packages = env.packages(&new).unwrap();
         // A runtime created before ownership markers must still work without being adopted.
         let env = Env::of(&cfg);
@@ -1878,6 +1925,60 @@ pub mod tests {
         work.unpack(fetch(), &h.join("normal")).unwrap();
         assert_eq!(std::fs::read(h.join("normal/message")).unwrap(), b"verified");
         assert_eq!(asked.try_iter().collect::<Vec<_>>(), [0]);
+    }
+
+    #[test]
+    fn shared_components_require_the_original_directory_and_marker() {
+        let h = home("components");
+        let cfg = Config { basalt_dir: h.join("current").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        let packages = env.root.join("packages-0123abcd");
+        for path in [env.cuda(), env.msvc(), packages.clone()] {
+            touch(&path.join("partial"), "unfinished");
+        }
+        let mut components = Components::pin(&env).unwrap();
+        let moved = h.join("moved");
+        if std::fs::rename(env.cuda(), &moved).is_ok() {
+            touch(&env.cuda().join("personal"), "keep");
+            assert!(components.clear(&env.cuda()).is_err());
+            assert_eq!(std::fs::read(env.cuda().join("personal")).unwrap(), b"keep");
+            assert_eq!(std::fs::read(moved.join("partial")).unwrap(), b"unfinished");
+        } else {
+            components.clear(&env.cuda()).unwrap();
+            assert!(!env.cuda().exists());
+        }
+        let marker = env.root.join(OWNER);
+        std::fs::rename(&marker, h.join("marker")).unwrap();
+        assert!(components.clear(&env.msvc()).is_err());
+        assert_eq!(std::fs::read(env.msvc().join("partial")).unwrap(), b"unfinished");
+        std::fs::rename(h.join("marker"), marker).unwrap();
+        components.clear(&env.msvc()).unwrap();
+        components.clear(&packages).unwrap();
+        assert!(!env.msvc().exists() && !packages.exists());
+        drop(components);
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn preparation_preserves_packages_that_appear_after_validation() {
+        let h = home("late-packages");
+        let dir = version(&h, "0.7.3", "numpy==1");
+        let cfg = Config { basalt_dir: dir.to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        libraries(&env.cuda());
+        MSVC_FILES.iter().for_each(|f| touch(&env.msvc().join(f), ""));
+        touch(&env.uv(), "not an executable");
+        let personal = env.packages(&dir).unwrap().dir.join("personal");
+        let result = install(&cfg, &Target::Folder((0, 7, 3), dir), &AtomicBool::new(false), &|active| {
+            if active.stage == Stage::Python {
+                touch(&personal, "keep");
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(personal).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(h);
     }
 
     #[test]
