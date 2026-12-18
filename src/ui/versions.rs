@@ -415,7 +415,10 @@ impl BasaltApp {
         let closed = ui
             .horizontal(|ui| {
                 ui.label(RichText::new(t(lang, "ver_title")).font(semibold(18.0)).color(fg()));
-                help_button(ui, "versions", t(lang, "ver_title"), t(lang, "ver_help"), HELP_W);
+                help_button(ui, "versions", t(lang, "ver_title"), || {
+                    let update = if updater::supported() { "ver_help_auto" } else { "ver_help_manual" };
+                    format!("{}\n{}", t(lang, update), t(lang, "ver_help"))
+                }, HELP_W);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| window_button(ui, WinButton::Close).clicked()).inner
             })
             .inner;

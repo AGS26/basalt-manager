@@ -327,7 +327,7 @@ impl BasaltApp {
             .collect();
         ui.horizontal(|ui| {
             ui.label(RichText::new(t(lang, "extra_args")).font(semibold(13.5)).color(fg()));
-            help_button(ui, "extra_args", t(lang, "extra_args"), t(lang, "extra_args_note"), 290.0);
+            help_button(ui, "extra_args", t(lang, "extra_args"), || t(lang, if warnings.is_empty() { "extra_args_note" } else { "extra_args_warning" }), 290.0);
         });
         let font = egui::FontId::monospace(12.0);
         let line = ui.fonts(|f| f.row_height(&font));
@@ -377,7 +377,7 @@ impl BasaltApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     check(ui, &mut app.cfg.ui.color_blind, "set_color_blind");
-                    help_button(ui, "color_blind", t(lang, "set_color_blind"), t(lang, "set_color_blind_note"), 290.0);
+                    help_button(ui, "color_blind", t(lang, "set_color_blind"), || t(lang, if app.cfg.ui.color_blind { "set_color_blind_active" } else { "set_color_blind_note" }), 290.0);
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -487,7 +487,8 @@ impl BasaltApp {
                 ui.add_space(GAP);
             },
         );
-        // the title in one column and its values in the other
+        let usual = crate::git::usual_branch().unwrap_or_default();
+        let now = if self.cfg.ui.git_branch.trim().is_empty() { usual.to_string() } else { self.cfg.ui.git_branch.clone() };
         self.halves(
             ui,
             Guide::Left,
@@ -495,12 +496,12 @@ impl BasaltApp {
                 ui.horizontal(|ui| {
                     ui.set_min_height(26.0);
                     ui.label(RichText::new(t(lang, "sec_git_branch")).font(semibold(13.5)).color(fg()));
-                    help_button(ui, "git_branch", t(lang, "sec_git_branch"), t(lang, "set_git_branch_note"), 290.0);
+                    help_button(ui, "git_branch", t(lang, "sec_git_branch"), || {
+                        if now.is_empty() { t(lang, "set_git_branch_note").into() } else { t(lang, "set_git_branch_current").replace("{}", &now) }
+                    }, 290.0);
                 });
             },
             |app, ui| {
-                let usual = crate::git::usual_branch().unwrap_or_default();
-                let now = if app.cfg.ui.git_branch.trim().is_empty() { usual.to_string() } else { app.cfg.ui.git_branch.clone() };
                 ui.horizontal_wrapped(|ui| {
                     // (and any other that git or the user has set)
                     let mut names = vec!["main", "master"];
@@ -522,7 +523,7 @@ impl BasaltApp {
         ui.add_space(GAP);
         ui.horizontal(|ui| {
             ui.label(RichText::new(t(lang, "sec_chat_instructions")).font(semibold(13.5)).color(fg()));
-            help_button(ui, "chat_instructions", t(lang, "sec_chat_instructions"), t(lang, "set_instructions_note"), 290.0);
+            help_button(ui, "chat_instructions", t(lang, "sec_chat_instructions"), || t(lang, if self.cfg.ui.chat_instructions.trim().is_empty() { "set_instructions_empty" } else { "set_instructions_note" }), 290.0);
         });
         let edit = egui::TextEdit::multiline(&mut self.cfg.ui.chat_instructions)
             .hint_text(RichText::new(t(lang, "set_instructions_hint")).size(12.5).color(fg3()))
@@ -541,7 +542,7 @@ impl BasaltApp {
         let title = crate::i18n::standard_label(KEY).map(|l| pick(lang, l)).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.label(RichText::new(&title).font(semibold(13.5)).color(fg()));
-            help_button(ui, KEY, &title, crate::i18n::option_help(lang, KEY), 290.0);
+            help_button(ui, KEY, &title, || crate::i18n::close_help(lang), 290.0);
         });
         ui.horizontal_wrapped(|ui| {
             // (without a tray, what chose it only quits)

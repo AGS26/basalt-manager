@@ -345,7 +345,13 @@ impl BasaltApp {
         let closed = ui
             .horizontal(|ui| {
                 ui.label(RichText::new(t(lang, "setup_title")).font(semibold(18.0)).color(fg()));
-                help_button(ui, "setup", t(lang, "setup_title"), t(lang, "setup_help"), HELP_W);
+                help_button(ui, "setup", t(lang, "setup_title"), || t(lang, match view.page {
+                    Page::Computer => "setup_help",
+                    Page::Model => "setup_help_model",
+                    Page::Mode => "setup_help_mode",
+                    Page::Shortcuts => "setup_help_shortcuts",
+                    Page::Install => "setup_help_install",
+                }), HELP_W);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| window_button(ui, WinButton::Close).clicked()).inner
             })
             .inner;

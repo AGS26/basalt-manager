@@ -17,168 +17,229 @@ impl Lang {
     }
 }
 
-/// Built-in explanation of the known options ("?" button). An option in the JSON with its own `help` replaces it.
-/// Format: paragraphs and lines "• value: explanation".
-pub fn option_help(lang: Lang, key: &str) -> &'static str {
-    let es = lang == Lang::Es;
-    match (key, es) {
-        ("context", true) => "Máximo de tokens que caben en una conversación: lo que envías (mensajes, código, documentos) más la respuesta.\n\
-            La memoria de la conversación (caché KV) crece con el contexto y sale de la misma VRAM que usan los expertos del modelo: un contexto más grande permite textos más largos, pero puede dejar menos expertos en la GPU y bajar la velocidad.\n\
-            \n\
-            • 32K: chat normal y preguntas cortas; deja la mayor parte de la VRAM al modelo.\n\
-            • 64K: código y documentos medianos.\n\
-            • 128K: proyectos grandes, agentes de código, PDFs largos.\n\
-            • 256K o más: solo si de verdad lo necesitas y tu GPU va sobrada.\n\
-            \n\
-            Elige el menor que cubra tu uso habitual.",
-        ("context", false) => "Most tokens a conversation can hold: what you send (messages, code, documents) plus the reply.\n\
-            The conversation memory (KV cache) grows with the context and comes from the same VRAM the model's experts use: a bigger context allows longer texts but can leave fewer experts on the GPU and lower the speed.\n\
-            \n\
-            • 32K: normal chat and short questions; leaves most VRAM to the model.\n\
-            • 64K: code and medium documents.\n\
-            • 128K: big projects, coding agents, long PDFs.\n\
-            • 256K or more: only if you really need it and your GPU has room to spare.\n\
-            \n\
-            Pick the smallest that covers your usual work.",
-        ("kv", true) => "Formato en que se guarda la memoria de la conversación (caché KV). Menos bits = menos memoria, y esa memoria queda para el modelo o para más contexto.\n\
-            \n\
-            • int8: el que recomienda Basalt; buen equilibrio entre precisión y memoria.\n\
-            • nvfp4: unos 40 % menos de memoria que int8, con una pérdida de precisión pequeña. Útil en GPUs con poca VRAM o con contextos largos.\n\
-            • k8v4: claves en 8 bits y valores en 4; no está medido en todos los modelos.\n\
-            • fp16: máxima precisión, el doble de memoria que int8.",
-        ("kv", false) => "How the conversation memory (KV cache) is stored. Fewer bits = less memory, left for the model or for more context.\n\
-            \n\
-            • int8: Basalt's recommendation; a good balance of precision and memory.\n\
-            • nvfp4: about 40 % less memory than int8 with a small precision loss. Useful on GPUs with little VRAM or with long contexts.\n\
-            • k8v4: 8-bit keys and 4-bit values; not measured on every model.\n\
-            • fp16: full precision, twice the memory of int8.",
-        ("drafter", true) => "Decodificación especulativa: un modelo pequeño propone varios tokens y el modelo grande los comprueba de una vez. La respuesta es la misma; solo cambia la velocidad.\n\
-            \n\
-            • DFlash 2: el de serie; propone bloques largos y suele ser el más rápido si sobra VRAM.\n\
-            • MTP: más ligero (aprox. medio GiB menos de VRAM). En GPUs justas de memoria deja más expertos en la GPU y puede salir más rápido.\n\
-            • Sin drafter: sin especulación; solo para comparar o depurar.\n\
-            \n\
-            Muchos modelos traen uno solo: se usa ese o ninguno. Si hay dos y dudas, prueba los dos y quédate con el que dé más tok/s.",
-        ("drafter", false) => "Speculative decoding: a small model proposes several tokens and the big model checks them at once. The answer is the same; only the speed changes.\n\
-            \n\
-            • DFlash 2: the default; drafts long blocks and is usually fastest when VRAM is plentiful.\n\
-            • MTP: lighter (about half a GiB less VRAM). On GPUs short of memory it leaves more experts on the GPU and can end up faster.\n\
-            • No drafter: no speculation; only to compare or debug.\n\
-            \n\
-            Many models have just one: it is that one or none. With two, if unsure, try both and keep the one with more tok/s.",
-        ("port", true) => "Puerto TCP local en el que escucha Basalt (http://127.0.0.1:PUERTO).\n\
-            Cámbialo solo si otro programa ya usa ese puerto. Los clientes (Claude Code, Open WebUI, scripts…) tienen que apuntar al mismo puerto.",
-        ("port", false) => "Local TCP port Basalt listens on (http://127.0.0.1:PORT).\n\
-            Change it only if another program already uses that port. Clients (Claude Code, Open WebUI, scripts…) must point to the same port.",
-        ("vision", true) => "Entrada de imágenes (y de PDFs escaneados) para los modelos que la admiten.\n\
-            \n\
-            • dynamic: el lector de imágenes toma VRAM solo mientras lee una imagen; sin coste el resto del tiempo. La opción normal.\n\
-            • off: sin imágenes; no gasta nada.\n\
-            • cpu: sin VRAM, pero mucho más lento.",
-        ("vision", false) => "Image input (and scanned PDFs) for models that support it.\n\
-            \n\
-            • dynamic: the image reader borrows VRAM only while it reads an image; no cost the rest of the time. The usual choice.\n\
-            • off: no images; costs nothing.\n\
-            • cpu: no VRAM, but much slower.",
-        ("ple_io", true) => "Dónde se lee la tabla de n-gramas, en los modelos que la tienen (Qwen4-35B: unos 11 GB).\n\
-            \n\
-            • direct: del SSD, sin gastar RAM. Lo normal con un SSD.\n\
-            • ram: entera en RAM; algo más rápido si te sobra memoria. Necesario con un disco mecánico.",
-        ("ple_io", false) => "Where the n-gram table is read from, on models that have one (Qwen4-35B: about 11 GB).\n\
-            \n\
-            • direct: from the SSD, using no RAM. The usual choice with an SSD.\n\
-            • ram: all of it in RAM; a bit faster if you have memory to spare. Needed with a hard disk.",
-        ("vram_reserve", true) => "MiB de VRAM que se dejan libres en la GPU para trabajo temporal y otros programas.\n\
-            Menos reserva deja sitio para más expertos, pero si te quedas corto el driver pagina la memoria de la GPU y todo va más lento. Mínimo: 256 en Windows y 128 en Linux.",
-        ("vram_reserve", false) => "MiB of VRAM left free on the GPU for scratch work and other programs.\n\
-            A smaller reserve makes room for more experts, but if it is too tight the driver pages GPU memory and everything slows down. Minimum: 256 on Windows and 128 on Linux.",
-        ("ram_reserve", true) => "MiB de RAM que Basalt deja libres para el resto del sistema.\n\
-            Súbelo si el equipo se queda sin memoria con otros programas abiertos; más expertos pasarán al SSD.",
-        ("ram_reserve", false) => "MiB of RAM Basalt leaves free for the rest of the system.\n\
-            Raise it if the computer runs out of memory with other programs open; more experts will move to the SSD.",
-        ("resident_budget", true) => "Máximo de GiB de expertos en RAM. En auto, los que quepan; si la RAM va justa, los que dejan margen para responder.\n\
-            Sirve para limitar lo que ocupa Basalt; los que no entren se leen del SSD, más lento.",
-        ("resident_budget", false) => "Most GiB of experts kept in RAM. On auto, as many as fit; when RAM is tight, the ones that leave room to answer.\n\
-            Use it to cap what Basalt takes; the ones left out are read from the SSD, which is slower.",
-        ("checkpoint_pool", true) => "MiB de RAM para los puntos de control de las conversaciones, que evitan releer un texto ya leído.\n\
-            En Windows esta memoria cuenta para el límite de memoria comprometida: 1024 ayuda si Basalt falla por falta de memoria.",
-        ("checkpoint_pool", false) => "MiB of RAM for conversation checkpoints, which avoid reading again a text already read.\n\
-            On Windows this memory counts towards the commit limit: 1024 helps if Basalt fails for lack of memory.",
-        ("kv_resident", true) => "Tokens de la conversación que se quedan en la VRAM; el resto va a la RAM. Lo normal es todo en la VRAM (a la derecha del todo). Mínimo: 20K.\n\
-            Permite contextos muy largos en GPUs pequeñas, algo más lento. No funciona con k8v4.",
-        ("kv_resident", false) => "Conversation tokens that stay in VRAM; the rest go to RAM. Usually all of them stay in VRAM (the right end). Minimum: 20K.\n\
-            Allows very long contexts on small GPUs, a bit slower. Does not work with k8v4.",
-        ("profile_save", true) => "Fichero donde Basalt guarda qué expertos usas más, para colocarlos en la GPU desde el principio la próxima vez.\n\
-            Se guarda al detenerlo y cada 10 minutos. Vacío: no se guarda y se usa el perfil de serie.",
-        ("profile_save", false) => "File where Basalt saves which experts you use most, to place them on the GPU from the start next time.\n\
-            Saved when stopping and every 10 minutes. Empty: not saved, and the built-in profile is used.",
-        ("max_running", true) => "Peticiones que se atienden a la vez (1 a 64); las demás esperan su turno.\n\
-            Más de 1 ayuda con varios clientes o agentes en paralelo, pero reserva más memoria al arrancar.",
-        ("max_running", false) => "Requests served at the same time (1 to 64); the rest wait their turn.\n\
-            More than 1 helps with several clients or parallel agents, but sets aside more memory at the start.",
-        ("conv_ram", true) => "MiB de RAM para guardar conversaciones que no están en uso y retomarlas sin volver a leerlas. 0: desactivado.\n\
-            Útil si alternas entre varios chats largos y te sobra RAM.",
-        ("conv_ram", false) => "MiB of RAM to keep conversations that are not in use and resume them without reading them again. 0: off.\n\
-            Useful if you switch between several long chats and have RAM to spare.",
-        ("conv_disk", true) => "MiB de disco para guardar conversaciones de 8192 tokens o más, también después de reiniciar Basalt. 0: desactivado.\n\
-            Las conversaciones quedan escritas en la carpeta de caché de Basalt.",
-        ("conv_disk", false) => "MiB of disk to keep conversations of 8192 tokens or more, also after restarting Basalt. 0: off.\n\
-            The conversations are written to Basalt's cache folder.",
-        ("alias", true) => "Nombre del modelo que ven los clientes en la API. Vacío: el que trae el fichero.",
-        ("alias", false) => "Model name clients see in the API. Empty: the one stored in the file.",
-        ("listen", true) => "Quién puede conectarse a Basalt.\n\
-            \n\
-            • Solo este equipo: lo normal y lo más seguro.\n\
-            • Red local: también otros dispositivos de tu red. Pon antes una clave de API: sin ella, cualquiera de la red puede usarlo.\n\
-            \n\
-            En los otros dispositivos se usa la dirección que sale a la izquierda, no 127.0.0.1. La primera vez, Windows puede pedir permiso para Python: es el servidor de Basalt.",
-        ("listen", false) => "Who can connect to Basalt.\n\
-            \n\
-            • This PC only: the usual and safest choice.\n\
-            • Local network: other devices on your network too. Set an API key first: without one, anyone on the network can use it.\n\
-            \n\
-            Other devices use the address shown on the left, not 127.0.0.1. The first time, Windows may ask for permission for Python: it is the server of Basalt.",
-        ("api_key_file", true) => "Fichero de texto cuya primera línea es la clave que deben enviar los clientes. Vacío: sin clave.\n\
-            Esta app la lee de ahí para hablar con Basalt; no la guarda en su configuración.",
-        ("api_key_file", false) => "Text file whose first line is the key clients must send. Empty: no key.\n\
-            This app reads it from there to talk to Basalt; it does not store it in its settings.",
-        ("idle_unload", true) => "Saca el modelo de la memoria cuando pasa ese tiempo sin peticiones y libera la VRAM y la RAM. El servidor sigue en marcha.\n\
-            La siguiente petición lo vuelve a cargar, lo que puede tardar medio minuto o más. Útil si dejas Basalt abierto y usas el equipo para otras cosas.",
-        ("idle_unload", false) => "Unloads the model after that long without requests, releasing the VRAM and the RAM. The server stays up.\n\
-            The next request loads it again, which can take half a minute or more. Useful if you leave Basalt open and use the computer for other things.",
-        ("close_action", true) if !crate::platform::has_tray() => "Qué hace la X de la ventana mientras Basalt está en marcha. Con Basalt detenido, siempre cierra la app.\n\
+/// Use the same labels in the menu and its help, including custom labels from the settings file.
+pub fn choice_label(lang: Lang, key: &str, c: &crate::config::Choice) -> String {
+    let shown = if c.label.is_empty() { &c.value } else { &c.label };
+    if let Some((es, en)) = standard_choice_label(key, &c.value) {
+        if (shown == &c.value && c.value != "off") || shown == es || shown == en {
+            return if lang == Lang::Es { es } else { en }.into();
+        }
+    }
+    shown.clone()
+}
+
+fn choice_help(lang: Lang, key: &str, value: &str, family: Option<&crate::family::Family>) -> &'static str {
+    let (es, en) = match (key, value) {
+        ("drafter", "Assistant") => ("El modelo auxiliar de Google usa el contexto de Gemma para anticipar los siguientes tokens.", "Google’s companion model uses Gemma’s context to predict the next tokens."),
+        ("drafter", "DSpark") => ("Propone un bloque de tokens en una sola pasada. El modelo principal comprueba el bloque.", "Predicts a block of tokens in one pass for the main model to check."),
+        ("drafter", "DFly2") => ("El predictor de Hy4 propone varios tokens juntos a partir del texto ya procesado.", "Hy4’s predictor uses the text processed so far to propose several tokens together."),
+        ("drafter", "DFlash 2" | "dflash2") => ("Propone bloques de tokens en paralelo. Puede acelerar la generación si hay suficiente VRAM.", "Predicts blocks of tokens in parallel. It can speed up generation when VRAM is available."),
+        ("drafter", "mtp") if family.is_some_and(|f| f.drafter.is_empty()) =>
+            ("Usa capas del modelo para anticipar tokens. Suele dejar más VRAM libre que DFlash 2.", "Uses the model’s own layers to predict tokens. Usually leaves more VRAM free than DFlash 2."),
+        ("drafter", "MTP" | "mtp") => ("Usa capas del propio modelo para anticipar tokens.", "Uses the model’s own layers to predict tokens."),
+        ("drafter", "off") => ("Solo genera el modelo principal. Prueba esta opción para comparar la velocidad.", "Only the main model generates tokens. Try this to compare speed."),
+        ("kv", "int8") => ("Guarda datos como enteros de 8 bits para ahorrar memoria.", "Stores data as 8-bit integers to save memory."),
+        ("kv", "fp8") => ("Usa números de 8 bits con coma flotante para reducir el consumo de memoria.", "Uses 8-bit floating point numbers to reduce memory use."),
+        ("kv", "fp16") => ("Conserva más precisión y ocupa más memoria por token.", "Retains more precision and uses more memory per token."),
+        ("kv", "nvfp4" | "q4_0") => ("Comprime a 4 bits. Permite más contexto a costa de precisión.", "Compresses to 4 bits. Makes room for more context at the cost of precision."),
+        ("kv", "k8v4") => ("Claves de 8 bits y valores de 4. Mantén toda la caché en la GPU.", "8-bit keys and 4-bit values. Keep the whole cache on the GPU."),
+        ("kv", "k8v5") => ("Claves de 8 bits y valores de 5. Formato experimental.", "8-bit keys and 5-bit values. Experimental format."),
+        ("vision", "off") => ("Desactiva la lectura de imágenes y páginas escaneadas.", "Disables image and scanned page input."),
+        ("vision", "dynamic") => ("Usa temporalmente la GPU para leer imágenes. Puede reservar RAM para el lector.", "Temporarily uses the GPU to read images. May reserve RAM for the encoder."),
+        ("vision", "cpu") => ("Lee las imágenes con el procesador. Ahorra VRAM, pero tarda más.", "Reads images on the CPU. Saves VRAM but takes longer."),
+        ("vision", v) if v.parse::<u32>().is_ok() => ("Usa esa GPU para leer imágenes.", "Uses that GPU to read images."),
+        ("ple_io", "direct") => ("Lee la tabla del disco cuando hace falta. Conviene con un SSD y poca RAM.", "Reads the table from disk on demand. Useful with an SSD and limited RAM."),
+        ("ple_io", "ram") => ("Carga toda la tabla en RAM. Evita accesos al disco si hay memoria suficiente.", "Loads the whole table into RAM to avoid disk reads when memory permits."),
+        ("gpu_mode", "") => ("Usa una sola GPU.", "Use a single GPU."),
+        ("gpu_mode", "peer" | "split") if family.is_some_and(|f| !f.shared_gpu_mode(value)) =>
+            ("Este modelo no admite ese reparto en Basalt 0.9.0.", "This model does not support this layout in Basalt 0.9.0."),
+        ("gpu_mode", "peer") if family.is_some_and(|f| f.dense()) =>
+            ("Una segunda tarjeta ayuda con la lectura de textos largos si el modelo lo admite.", "A second card helps process long prompts if the model supports it."),
+        ("gpu_mode", "peer") => ("La GPU principal ejecuta el modelo y las demás ayudan con los expertos.", "The main GPU runs the model and the others help with experts."),
+        ("gpu_mode", "split") => ("Distribuye las capas entre tarjetas compatibles.", "Divides layers between compatible cards."),
+        ("gpu_mode", "tensor") => ("Divide cada capa entre tarjetas. Basalt 0.9.0 no admite este modo.", "Divides each layer across cards. Basalt 0.9.0 does not support this mode."),
+        ("gpu_mode", "pool") => ("Carga una copia por tarjeta para repartir las peticiones.", "Loads a copy on each card to share requests."),
+        ("listen", "127.0.0.1") => ("Solo las aplicaciones de este equipo pueden conectarse.", "Only applications on this computer can connect."),
+        ("listen", "0.0.0.0") => ("Escucha en todas las interfaces. Configura una clave de API antes de permitir conexiones externas.", "Listens on all interfaces. Set an API key before allowing external connections."),
+        ("idle_unload", "") => ("Mantiene el modelo en memoria aunque no reciba peticiones.", "Keeps the model in memory even when idle."),
+        ("idle_unload", "300") => ("Libera memoria pronto para otras aplicaciones.", "Free memory soon for other applications."),
+        ("idle_unload", "900") => ("Permite pausas cortas entre consultas.", "Allow short breaks between requests."),
+        ("idle_unload", "1800") => ("Mantiene el modelo listo mientras revisas una respuesta larga.", "Keep the model ready while reviewing a long reply."),
+        ("idle_unload", "3600") => ("Evita recargas si vuelves al chat de vez en cuando.", "Avoid frequent reloads if you return to chat occasionally."),
+        ("idle_unload", _) => ("Libera la memoria tras ese tiempo de inactividad.", "Frees memory after this much idle time."),
+        (_, "") => ("Basalt elige el valor al arrancar.", "Basalt chooses the value at startup."),
+        _ => ("Valor personalizado. Comprueba que tu versión de Basalt lo admite.", "Custom value. Check that your Basalt version supports it."),
+    };
+    if lang == Lang::Es { es } else { en }
+}
+
+/// Describe the options actually presented by Config::choices_for, including single-drafter defaults.
+pub fn launch_help(
+    lang: Lang,
+    o: &crate::config::LaunchOption,
+    choices: &[crate::config::Choice],
+    family: Option<&crate::family::Family>,
+    limits: &crate::config::Limits,
+) -> String {
+    if !o.help.trim().is_empty() {
+        return o.help.clone();
+    }
+    let tr = |es: &'static str, en: &'static str| if lang == Lang::Es { es } else { en };
+    let key = o.key.as_str();
+    if family.is_some_and(|f| f.ignores(key)) {
+        return match key {
+            "ple_io" => tr("Este modelo no usa una tabla de n-gramas. No tienes que elegir entre disco y RAM.", "This model uses no n-gram table. There is no need to choose between disk and RAM."),
+            "kv_resident" => tr("Este modelo no permite trasladar parte de la caché a la RAM. Reduce el contexto si falta VRAM.", "This model cannot move part of the cache to RAM. Reduce context if VRAM is tight."),
+            _ => tr("Este modelo no admite guardar un perfil de uso de expertos.", "This model cannot save an expert usage profile."),
+        }.into();
+    }
+    let nano = family.is_some_and(|f| f.is_mistral_nano());
+    let mut text = match key {
+        "context" => tr("Los mensajes, los archivos y la respuesta comparten este límite de tokens. Un contexto más largo necesita más memoria.", "Messages, files and the reply share this token limit. Longer contexts need more memory."),
+        "drafter" => tr("El drafter anticipa tokens y el modelo principal los comprueba juntos. La velocidad depende del texto y de la memoria disponible.", "The drafter predicts tokens and the main model checks them together. Speed depends on the text and available memory."),
+        "kv" if nano => tr("La caché guarda el contexto. En Mistral 5 Nano ambos formatos ocupan lo mismo. Basalt usa fp8 de forma predeterminada.", "The cache stores context. Both formats use the same space on Mistral 5 Nano. Basalt defaults to fp8."),
+        "kv" => tr("La caché KV guarda información del texto ya leído. Si falta memoria, prueba un formato más compacto o acorta el contexto.", "The KV cache stores information from text already read. If memory is tight, try a smaller format or shorten the context."),
+        "vision" if family.is_some_and(|f| !f.accepts("vision", "dynamic")) => tr("Este modelo solo admite texto. Para leer imágenes, elige un modelo con visión.", "This model only accepts text. Choose a vision model to read images."),
+        "vision" => tr("Elige cómo leer imágenes y páginas escaneadas.", "Choose how to read images and scanned pages."),
+        "ple_io" => tr("La tabla de n-gramas contiene información sobre secuencias de tokens. Elige dónde consultarla.", "The n-gram table stores information about token sequences. Choose where to read it from."),
+        "vram_reserve" => tr("Deja memoria libre en la GPU para cálculos temporales y otros programas. Si el controlador empieza a mover datos a la RAM, aumenta la reserva.", "Leave GPU memory free for temporary work and other programs. Increase the reserve if the driver starts moving data to RAM."),
+        "ram_reserve" => tr("Memoria que Basalt deja libre para el sistema. Auméntala si necesitas usar otras aplicaciones. Si falta memoria para el modelo, la carga puede fallar.", "Memory Basalt leaves for the system. Raise it to run other apps alongside Basalt. The model may fail to load if too little memory remains."),
+        "resident_budget" if nano => return tr("Mistral 5 Nano mantiene todos los expertos en RAM, incluso los que copia a la GPU. Bajar este límite no reduce la memoria que necesita.", "Mistral 5 Nano keeps every expert in RAM, including those copied to the GPU. Lowering this limit cannot reduce that requirement.").into(),
+        "resident_budget" if family.is_some_and(|f| f.dense()) => return tr("Este modelo es denso. No tiene expertos que repartir entre la GPU y la RAM.", "This is a dense model. There are no experts to distribute between GPU and RAM.").into(),
+        "resident_budget" if family.is_some_and(|f| !f.experts_outside) => return tr("Los expertos de este modelo deben caber en la GPU. Reservar más RAM no permite trasladarlos.", "This model’s experts must fit on the GPU. Reserving more RAM cannot move them there.").into(),
+        "resident_budget" => tr("Limita la RAM dedicada a expertos. En automático, Basalt calcula cuánto cabe. Un límite bajo puede aumentar las lecturas del disco o impedir la carga.", "Limits RAM used for experts. On auto, Basalt calculates how much fits. A low limit may increase disk reads or prevent loading."),
+        "checkpoint_pool" => tr("Reserva RAM para retomar una conversación sin procesar todo el texto de nuevo. Reduce el valor si queda poca memoria.", "Sets aside RAM to resume conversations without processing all the text again. Lower it if memory is tight."),
+        "kv_resident" => tr("Elige cuántos tokens quedan en la GPU. El resto usa RAM y puede ralentizar la respuesta. Al extremo derecho, toda la caché queda en la GPU.", "Choose how many tokens stay on the GPU. The rest use RAM and may slow replies. At the right end, all tokens stay on the GPU."),
+        "profile_save" if o.value.trim().is_empty() => tr("Sin archivo, Basalt usa el perfil de serie. Elige dónde guardar qué expertos usas más para darles prioridad en la GPU al volver a arrancar.", "With no file, Basalt uses the built-in profile. Choose a file to remember frequently used experts and give them priority on the GPU at the next start."),
+        "profile_save" => tr("Basalt guarda en el archivo elegido qué expertos usas más. Al volver a arrancar, los coloca primero en la GPU. Borra la ruta para volver al perfil de serie.", "Basalt saves frequently used experts in the selected file and puts them on the GPU first at the next start. Clear the path to use the built-in profile."),
+        "max_running" if family.is_some_and(|f| f.single_slot()) => tr("ERNIE procesa una petición por turno. Deja el valor predeterminado para que Basalt acepte el arranque.", "ERNIE processes one request at a time. Leave the default so Basalt can start."),
+        "max_running" => tr("Peticiones simultáneas, de 1 a 64 según el modelo. Las demás esperan. Deja 1 para un solo chat. Aumentarlo reserva más memoria al arrancar.", "Concurrent requests, from 1 to 64 depending on the model. Others wait. Leave at 1 for a single chat. Higher values reserve more memory at startup."),
+        "conv_ram" => tr("Conserva en RAM el estado de conversaciones inactivas para retomarlas antes. Usa 0 para desactivarlo.", "Keeps idle conversation state in RAM for faster resumption. Set to 0 to disable."),
+        "conv_disk" => tr("Guarda el estado de conversaciones largas en la caché de Basalt para reutilizarlo tras reiniciar. Usa 0 para desactivar la escritura en disco.", "Saves long conversation state in Basalt’s cache for reuse after restart. Set to 0 to disable disk storage."),
+        "alias" if o.value.trim().is_empty() => tr("Los clientes ven el nombre incluido en el modelo. Escribe un alias para usar otro nombre en la API.", "Clients see the name stored in the model. Enter an alias to use another name in the API."),
+        "alias" => tr("Usa este alias al pedir el modelo desde otro programa. Deja el campo vacío para recuperar el nombre original.", "Use this alias when requesting the model from another app. Clear it to restore the original name."),
+        "port" => tr("Los clientes deben usar el mismo puerto que Basalt. Si ya está ocupado, elige uno libre y actualiza la dirección de tus clientes.", "Clients must use the same port as Basalt. If it is busy, choose a free port and update your clients’ addresses."),
+        "listen" => tr("Elige quién puede conectarse a Basalt.", "Choose who can connect to Basalt."),
+        "api_key_file" if o.value.trim().is_empty() => tr("Sin archivo, Basalt no exige clave de API. Para compartirlo en red, elige un archivo de texto con la clave en la primera línea.", "Without a file, Basalt requires no API key. Before sharing over a network, choose a text file with the key on its first line."),
+        "api_key_file" => tr("Magma lee la primera línea del archivo para conectarse. Los demás clientes deben enviar la misma clave. Magma guarda solo la ruta.", "Magma reads the first line of the file to connect. Other clients must send the same key. Magma saves only the path."),
+        "idle_unload" => tr("El servidor sigue activo. Tras liberar la RAM y la VRAM, la siguiente petición vuelve a cargar el modelo y puede tardar más.", "The server stays active. After RAM and VRAM are freed, the next request reloads the model and may take longer."),
+        "gpu" => tr("Usa los números de nvidia-smi. Por ejemplo, 0 para una tarjeta, 0,1 para dos o all para todas. La primera es la principal. Con varias, elige también un modo.", "Use nvidia-smi numbers. Enter 0 for one card, 0,1 for two or all for every card. The first is primary. With several cards, choose a mode as well."),
+        "gpu_mode" => tr("Con una sola tarjeta deja el valor por defecto. Con varias, elige cómo repartir el trabajo.", "With one card, leave the default. With several, choose how to share the work."),
+        _ => return String::new(),
+    }.to_owned();
+    let tokens = |n: u64| crate::config::format_amount(&n.to_string(), "tokens");
+    if key == "context" {
+        if let Some(f) = family {
+            text.push_str(&format!("\n{} {} tokens.", tr("El modelo admite hasta", "The model supports up to"), tokens(f.max_context)));
+        }
+        if o.widget == "slider" {
+            let stops: Vec<_> = o.slider_stops().into_iter().filter(|n| family.is_none_or(|f| *n <= f.max_context)).map(tokens).collect();
+            if !stops.is_empty() {
+                text.push_str(&format!("\n{} {}.", tr("Marcas del control", "Slider stops"), stops.join(", ")));
+            }
+            return text;
+        }
+    } else if o.widget == "range" {
+        let amount = |n: u64| crate::config::format_amount(&n.to_string(), &o.range.unit);
+        text.push_str(&format!("\n{}–{}", amount(o.range.min), amount(o.range.top(limits))));
+    } else if key == "port" {
+        if let Ok(port) = o.value.parse::<u16>() {
+            text.push_str(&format!("\nhttp://127.0.0.1:{port}/v1"));
+        }
+    }
+    for choice in choices {
+        let label = choice_label(lang, key, choice);
+        let value = if key == "drafter" && choice.value.is_empty() {
+            family.map_or("", |f| f.drafter)
+        } else {
+            &choice.value
+        };
+        let explanation = choice_help(lang, key, value, family);
+        text.push_str(&format!("\n• {label}: {explanation}"));
+    }
+    text
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+    use crate::config::{Config, Limits};
+
+    fn help(c: &Config, key: &str, lang: Lang) -> String {
+        let o = c.option(key).unwrap();
+        launch_help(lang, o, &c.choices_for(o), c.family(), &Limits::default())
+    }
+
+    #[test]
+    fn explanations_follow_the_menu_on_model_and_language_changes() {
+        let mut c = Config::default();
+        for (model, expected) in [
+            ("Gemma-4-26B", "Assistant"), ("Gemma-4-12B", "Assistant"), ("Gemma-4-31B", "Assistant"),
+            ("DeepSeek-V4.1", "DSpark"), ("Inkling-2-Mini", "DSpark"), ("ERNIE-5.5", "DSpark"),
+            ("Hy4-flash", "DFly2"), ("Mistral-5-Nano", "MTP"), ("Qwen3.6-35B", "MTP"),
+            ("Qwen3.8-FN", "MTP"), ("Qwen3.8-Flash-Next", "MTP"), ("Qwen3.8-27B", "DFlash 2"),
+            ("Qwen4-35B", "DFlash 2"), ("custom", "DFlash 2"), ("Gemma-4-26B", "Assistant"),
+        ] {
+            c.use_model(&format!("{model}.basalt"));
+            for lang in [Lang::Es, Lang::En] {
+                let draft = help(&c, "drafter", lang);
+                assert!(draft.contains(expected), "{model}: {draft}");
+                assert!(draft.contains(if lang == Lang::Es { "Sin drafter" } else { "No drafter" }));
+                for o in &c.options {
+                    let text = help(&c, &o.key, lang);
+                    assert!(!text.is_empty() && !text.contains("Valor personalizado") && !text.contains("Custom value"), "{model} {}: {text}", o.key);
+                    if o.widget == "slider" || c.family().is_some_and(|f| f.ignores(&o.key)) {
+                        continue;
+                    }
+                    let choices = c.choices_for(o);
+                    let labels: Vec<_> = choices.iter().map(|ch| choice_label(lang, &o.key, ch)).collect();
+                    let bullets: Vec<_> = text.lines().filter_map(|s| s.strip_prefix("• ")?.split_once(':').map(|p| p.0)).collect();
+                    assert_eq!(bullets, labels, "{model} {}", o.key);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_features_limits_and_custom_help() {
+        let mut c = Config::default();
+        c.use_model("Gemma-4-12B.basalt");
+        assert!(!help(&c, "vision", Lang::Es).contains("dynamic"));
+        assert!(!help(&c, "drafter", Lang::Es).contains("DFlash"));
+        assert!(!help(&c, "kv", Lang::En).contains("int8"));
+        assert!(help(&c, "context", Lang::Es).contains("256K"));
+        c.use_model("Mistral-5-Nano.basalt");
+        assert!(!help(&c, "gpu_mode", Lang::Es).contains("split"));
+        assert!(help(&c, "vision", Lang::En).contains("dynamic"));
+        assert!(!help(&c, "vision", Lang::En).contains("cpu"));
+        let o = c.option("ram_reserve").unwrap();
+        let limits = Limits { ram_mib: Some(8192), ..Default::default() };
+        assert!(launch_help(Lang::Es, o, &[], c.family(), &limits).contains("4096 MB"));
+        c.options.iter_mut().find(|o| o.key == "drafter").unwrap().help = "Custom help".into();
+        assert_eq!(help(&c, "drafter", Lang::En), "Custom help");
+    }
+}
+
+pub fn close_help(lang: Lang) -> &'static str {
+    match (lang, crate::platform::has_tray()) {
+        (Lang::Es, false) => "Qué hace la X de la ventana mientras Basalt está en marcha. Con Basalt detenido, siempre cierra la app.\n\
             \n\
             • Detenerlo y salir: libera el modelo, guarda el perfil de expertos, detiene Basalt y cierra la app.\n\
             • Salir sin detenerlo: cierra la app y deja Basalt sirviendo, para liberar la memoria de la app. Para detenerlo, vuelve a abrirla.",
-        ("close_action", true) => "Qué hace la X de la ventana mientras Basalt está en marcha. Con Basalt detenido, siempre cierra la app.\n\
+        (Lang::Es, true) => "Qué hace la X de la ventana mientras Basalt está en marcha. Con Basalt detenido, siempre cierra la app.\n\
             \n\
             • A la bandeja: la app sigue junto al reloj; clic en su icono para volver. Basalt sigue en marcha.\n\
             • Detenerlo y salir: libera el modelo, guarda el perfil de expertos, detiene Basalt y cierra la app.\n\
             • Salir sin detenerlo: cierra la app y deja Basalt sirviendo, para liberar la memoria de la app. Para detenerlo, vuelve a abrirla.",
-        ("close_action", false) if !crate::platform::has_tray() => "What the window's X does while Basalt runs. With Basalt stopped, it always closes the app.\n\
+        (Lang::En, false) => "What the window's X does while Basalt runs. With Basalt stopped, it always closes the app.\n\
             \n\
             • Stop it and quit: unloads the model, saves the expert profile, stops Basalt and quits the app.\n\
             • Quit, leave it on: quits the app and leaves Basalt serving, to free the app's memory. To stop it, open the app again.",
-        ("close_action", false) => "What the window's X does while Basalt runs. With Basalt stopped, it always closes the app.\n\
+        (Lang::En, true) => "What the window's X does while Basalt runs. With Basalt stopped, it always closes the app.\n\
             \n\
             • To the tray: the app stays by the clock; click its icon to come back. Basalt keeps running.\n\
             • Stop it and quit: unloads the model, saves the expert profile, stops Basalt and quits the app.\n\
             • Quit, leave it on: quits the app and leaves Basalt serving, to free the app's memory. To stop it, open the app again.",
-        ("gpu", true) => "Tarjetas que se usan, con los números de nvidia-smi: 0, 0,1 o all. La primera es la principal. Con dos o más hay que elegir también el modo.",
-        ("gpu", false) => "Cards to use, as nvidia-smi numbers them: 0, 0,1 or all. The first is the main one. With two or more you must also choose the mode.",
-        ("gpu_mode", true) => "Qué hacen juntas dos o más tarjetas.\n\
-            \n\
-            • peer: la principal ejecuta todas las capas y las demás ayudan con los expertos.\n\
-            • split: las capas se reparten entre ellas.\n\
-            • tensor: cada capa se reparte; no todos los modelos lo admiten.\n\
-            • pool: una copia del modelo en cada tarjeta.",
-        ("gpu_mode", false) => "What two or more cards do together.\n\
-            \n\
-            • peer: the main card runs every layer and the others help with the experts.\n\
-            • split: the layers are divided among them.\n\
-            • tensor: each layer is divided; not every model supports it.\n\
-            • pool: one copy of the model on each card.",
-        _ => "",
     }
 }
 
@@ -738,6 +799,10 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "by_default" => s!("por defecto", "default"),
         "extra_args" => s!("Argumentos extra", "Extra arguments"),
         "extra_args_hint" => s!("Cualquier otra opción de Basalt, como se escribe en la consola", "Any other Basalt option, as typed in the console"),
+        "extra_args_warning" => s!("Revisa los avisos antes de arrancar. Quita las opciones repetidas y comprueba que las demás existen en tu versión de Basalt.", "Check the warnings before starting. Remove duplicate options and check that your version of Basalt recognises the others."),
+        "set_color_blind_active" => s!("Ya estás usando la paleta adaptada. Las muestras de abajo indican los colores actuales. Desmarca la casilla para recuperar la paleta original.", "The adapted palette is active. The samples below show the current colors. Clear the checkbox to restore the original palette."),
+        "set_instructions_empty" => s!("No hay instrucciones personalizadas. Puedes indicar, por ejemplo, en qué idioma prefieres las respuestas. También se enviarán en los chats de incógnito y ocuparán contexto.", "No custom instructions are set. You can specify a preferred reply language, for example. They will also be sent in incognito chats and use context."),
+        "set_git_branch_current" => s!("Los nuevos repositorios que inicies desde el chat empezarán en «{}». Cambiar la selección no modifica repositorios existentes ni los ajustes de Git de tu equipo.", "New repositories you start from chat will begin on “{}”. Changing this selection leaves existing repositories and your computer’s Git settings untouched."),
         "extra_args_note" => s!(
             "Cualquier otra opción de Basalt, tal como se escribe en la consola. Comillas para las rutas con espacios. Se aplican al próximo inicio.",
             "Any other Basalt option, as typed in the console. Use quotes for paths with spaces. Applied on next start."
@@ -806,27 +871,25 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         // models to download
         "models_open" => s!("Descargar modelos…", "Download models…"),
         "models_title" => s!("Modelos", "Models"),
+        "models_help_all" => s!("Ves todos los modelos, incluidos los que superan la memoria disponible.", "You see all models, including those that exceed available memory."),
+        "models_help_filtered" => s!("Se ocultan los que no caben salvo los locales, el elegido y las descargas en curso.", "Models that do not fit are hidden unless local, selected or downloading."),
         "models_help" => s!(
-            "Modelos de Basalt publicados en Hugging Face. Pulsa en el nombre para ver su página, con la descripción y la licencia.\n\
-            \n\
-            • Encaja: el modelo va a la GPU y a la RAM. La tabla que traen algunos se consulta en el SSD: no ocupa memoria.\n\
-            • Justo: funciona, pero lee una parte del SSD, que es más lento, o necesita un contexto más corto.\n\
-            • No cabe: falta VRAM o RAM para lo que no puede leerse del SSD, o más de la mitad se leería de él.\n\
-            • MoE: en cada token solo trabaja una parte del modelo, los parámetros activos (en miles de millones, B): cuantos menos, más rápido. Lo que no cabe en la GPU puede ir a la RAM.\n\
-            • Denso: trabaja el modelo entero y tiene que caber en la GPU.\n\
-            • Comunidad: no lo publica el autor de Basalt, pero su documentación lo enlaza.\n\
-            \n\
-            Es una estimación con la memoria libre de ahora y tus ajustes. Cada fichero se comprueba al terminar, y puedes pausar y seguir otro día.",
-            "Basalt models published on Hugging Face. Click a name to see its page, with the description and the license.\n\
-            \n\
-            • Fits: the model goes on the GPU and in RAM. The table some have is looked up on the SSD: it takes no memory.\n\
-            • Tight: it works, but part of it is read from the SSD, which is slower, or it needs a shorter context.\n\
-            • Too big: there is not enough VRAM or RAM for what cannot be read from the SSD, or more than half would be read from it.\n\
-            • MoE: only part of the model works on each token, the active parameters (in billions, B): the fewer, the faster. What does not fit on the GPU can go in RAM.\n\
-            • Dense: the whole model works, and it has to fit on the GPU.\n\
-            • Community: not published by Basalt's author, but its documentation links to it.\n\
-            \n\
-            It is an estimate based on the memory free right now and your settings. Every file is verified at the end, and you can pause and continue another day."
+            "El ajuste depende de la memoria libre y de tu configuración. Pulsa un nombre para ver la licencia en Hugging Face.\n\
+            • Encaja: cabe en la GPU y la RAM.\n\
+            • Justo: puede necesitar el SSD o un contexto menor.\n\
+            • No cabe: falta memoria o habría que leer demasiado del disco.\n\
+            • MoE: solo parte de los parámetros trabaja en cada token. B indica miles de millones.\n\
+            • Denso: todos los parámetros trabajan en cada token.\n\
+            • Comunidad: lo publica un tercero y lo enlaza la documentación de Basalt.\n\
+            Puedes pausar y reanudar las descargas. Magma verifica cada archivo al terminar.",
+            "Fit depends on free memory and your settings. Select a name to see its license on Hugging Face.\n\
+            • Fits: fits in GPU and system memory.\n\
+            • Tight: may need SSD reads or a shorter context.\n\
+            • Too big: too little memory or too much data would need to come from disk.\n\
+            • MoE: only some parameters work on each token. B stands for billions.\n\
+            • Dense: all parameters work on every token.\n\
+            • Community: published by a third party and linked from Basalt’s documentation.\n\
+            You can pause and resume downloads. Magma verifies each file when it finishes."
         ),
         "models_community" => s!("comunidad", "community"),
         "models_loading" => s!("Buscando modelos en Hugging Face…", "Looking for models on Hugging Face…"),
@@ -904,25 +967,17 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "ver_open" => s!("Versiones y actualizaciones…", "Versions and updates…"),
         "ver_open_hint" => s!("Busca versiones nuevas de Magma y de Basalt", "Looks for new versions of Magma and Basalt"),
         "ver_title" => s!("Versiones y actualizaciones", "Versions and updates"),
+        "ver_help_auto" => s!("Al actualizar Magma, la aplicación se reinicia y Basalt sigue en marcha.", "Updating Magma restarts the app and leaves Basalt running."),
+        "ver_help_manual" => s!("Esta copia de Magma se actualiza manualmente. Las versiones de Basalt se gestionan aquí.", "Update this copy of Magma manually. Manage Basalt versions here."),
         "ver_help" => s!(
-            "Magma se descarga y, al pulsar «Actualizar», se reinicia con la versión nueva; si Basalt está en marcha, sigue en marcha.\n\
-            \n\
-            Las versiones de Basalt se instalan una al lado de otra, y puedes volver a una anterior cuando quieras: tus ajustes no cambian.\n\
-            \n\
-            • Instalar: descarga esa versión y, si faltan, el Python y las librerías de CUDA que necesita. Se comprueba que arranca antes de darla por instalada. Puedes hacerlo con Basalt en marcha.\n\
-            • Usar: pasa a ser la versión de Basalt. Si está en marcha, se reinicia con ella.\n\
-            • Borrar: solo la carpeta de esa versión; nunca la que se usa, ni una que tenga dentro tus modelos.\n\
-            \n\
-            Python y CUDA se guardan una sola vez para todas, en la carpeta «env», sin instalar nada en el sistema.",
-            "Magma is downloaded and, when you click \"Update\", it restarts with the new version; Basalt keeps running if it is running.\n\
-            \n\
-            Versions of Basalt are installed side by side, and you can go back to an earlier one at any time: your settings do not change.\n\
-            \n\
-            • Install: downloads that version and, if they are missing, the Python and the CUDA libraries it needs. It is checked to start before it counts as installed. You can do it while Basalt runs.\n\
-            • Use: it becomes your Basalt version. If Basalt is running, it restarts with it.\n\
-            • Delete: only the folder of that version; never the one in use, nor one with your models inside.\n\
-            \n\
-            Python and CUDA are stored only once for all of them, in the \"env\" folder, without installing anything in the system."
+            "Las versiones de Basalt se instalan en carpetas separadas y comparten Python y CUDA en la carpeta env.\n\
+            • Instalar: descarga y comprueba la versión sin cambiar la que usas. Puedes hacerlo con Basalt en marcha.\n\
+            • Usar: cambia de versión y conserva los ajustes. Si Basalt está en marcha, se reinicia.\n\
+            • Borrar: elimina solo esa versión. La versión elegida y las carpetas con modelos están protegidas.",
+            "Basalt versions live in separate folders and share Python and CUDA in the env folder.\n\
+            • Install: download and check a version without switching. You can do this while Basalt runs.\n\
+            • Use: switch versions and keep your settings. Basalt restarts if running.\n\
+            • Delete: remove only that version. The selected version and folders containing models are protected."
         ),
         "ver_installing" => s!("Instalando Basalt", "Installing Basalt"),
         "ver_installing_short" => s!("Instalando", "Installing"),
@@ -958,24 +1013,11 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "sec_setup" => s!("Instalación inicial", "First installation"),
         "setup_open" => s!("Abrir asistente…", "Open setup…"),
         "setup_open_hint" => s!("Instala Basalt y un modelo paso a paso", "Installs Basalt and a model step by step"),
-        "setup_help" => s!(
-            "Deja Basalt funcionando desde cero, sin permisos de administrador y sin instalar nada en el sistema: todo va a la carpeta que elijas.\n\
-            \n\
-            • Basalt: la última versión, de su página de GitHub.\n\
-            • Python y CUDA: los que Basalt necesita, solo para él. Las librerías de CUDA se descargan de NVIDIA en PyPI, con su licencia.\n\
-            • Modelo: de Hugging Face. Se propone el que mejor va en este equipo; luego puedes descargar más.\n\
-            • Ajustes: los que pondría «Ajuste automático» para ese modelo.\n\
-            \n\
-            Puedes pausarla o cerrar cuando quieras: al volver sigue donde se quedó. Cancelar borra lo que haya descargado.",
-            "Gets Basalt running from scratch, without administrator rights and without installing anything in the system: everything goes to the folder you choose.\n\
-            \n\
-            • Basalt: the latest version, from its GitHub page.\n\
-            • Python and CUDA: the ones Basalt needs, used only by it. The CUDA libraries are downloaded from NVIDIA on PyPI, with their license.\n\
-            • Model: from Hugging Face. The one that best suits this computer is suggested; you can download more later.\n\
-            • Settings: the ones \"Automatic settings\" would choose for that model.\n\
-            \n\
-            You can pause or close it at any time: when you come back, it continues where it left off. Canceling deletes what it has downloaded."
-        ),
+        "setup_help_model" => s!("Magma recomienda un modelo según la memoria disponible. Compara el espacio de descarga y la memoria necesaria antes de elegir. Podrás añadir otros modelos después.", "Magma recommends a model based on available memory. Compare download size and memory requirements before choosing. You can add other models later."),
+        "setup_help_mode" => s!("El modo sencillo muestra los controles principales. El detallado permite ajustar la memoria y los parámetros de arranque. Puedes cambiar de modo en Ajustes → Aplicación.", "Simple mode shows the main controls. Detailed mode lets you tune memory and launch settings. Switch modes later in Settings → Application."),
+        "setup_help_shortcuts" => s!("Marca solo los accesos que quieras crear al terminar la instalación. Si dejas todas las casillas vacías, podrás seguir abriendo Magma desde su carpeta.", "Select the shortcuts to create when setup finishes. If you leave them all unchecked, you can still open Magma from its folder."),
+        "setup_help_install" => s!("Magma prepara las dependencias, comprueba los archivos y prueba el arranque con el modelo elegido. Puedes pausar o cerrar y continuar más tarde. Cancelar elimina las descargas de la instalación.", "Magma prepares dependencies, checks files and tests startup with the selected model. Pause or close to resume later. Cancelling removes setup downloads."),
+        "setup_help" => s!("Elige una carpeta donde puedas escribir y con espacio para Basalt y los modelos. Magma descarga Basalt de GitHub, prepara Python y obtiene las bibliotecas de CUDA de NVIDIA en PyPI. No necesitas permisos de administrador.", "Choose a writable folder with room for Basalt and the models. Magma downloads Basalt from GitHub, prepares Python and gets NVIDIA’s CUDA libraries from PyPI. You do not need administrator rights."),
         "setup_1" => s!("Paso 1 de 5: qué tiene este equipo y dónde se instala", "Step 1 of 5: what this computer has and where to install"),
         "setup_2" => s!("Paso 2 de 5: con qué modelo empezar", "Step 2 of 5: which model to start with"),
         "setup_3" => s!("Paso 3 de 5: cómo quieres usar Magma", "Step 3 of 5: how you want to use Magma"),

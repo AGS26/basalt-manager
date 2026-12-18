@@ -21,7 +21,7 @@ use crate::api;
 use crate::catalog::Catalog;
 use crate::config::{self, Config};
 use crate::controller::{Cmd, Controller, Phase, Snapshot};
-use crate::i18n::{t, Lang};
+use crate::i18n::{choice_label, t, Lang};
 use crate::launcher;
 use crate::platform;
 use crate::updater::{self, Updater};
@@ -512,17 +512,6 @@ fn option_label(lang: Lang, o: &crate::config::LaunchOption) -> String {
     }
 }
 
-/// Label of a choice, translated when it is a standard one (e.g. "Sin drafter" / "No drafter").
-fn choice_label(lang: Lang, key: &str, c: &crate::config::Choice) -> String {
-    let shown = if c.label.is_empty() { c.value.clone() } else { c.label.clone() };
-    match crate::i18n::standard_choice_label(key, &c.value) {
-        // "off" also belongs to other options, so there it is only translated if it was labelled "No drafter"
-        Some(names) if shown == c.value && c.value != "off" => pick(lang, names),
-        Some((es, en)) if shown == es || shown == en => pick(lang, (es, en)),
-        _ => shown,
-    }
-}
-
 /// Label of a status field, translated when it is a standard one.
 fn field_label(lang: Lang, f: &crate::config::StatusField) -> String {
     match crate::i18n::standard_field_label(&f.path) {
@@ -994,7 +983,7 @@ fn question_mark(ui: &egui::Ui, rect: egui::Rect, active: bool) {
 
 /// "?" button that opens an explanation of the setting. Lines starting with "• " are shown as bullets, with the part
 /// before ":" highlighted (the value) and the rest as the explanation.
-fn help_button(ui: &mut egui::Ui, key: &str, title: &str, text: &str, width: f32) {
+fn help_button<S: AsRef<str>>(ui: &mut egui::Ui, key: &str, title: &str, text: impl FnOnce() -> S, width: f32) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
     let hover = resp.hovered();
     let id = ui.make_persistent_id(("help", key));
@@ -1013,7 +1002,7 @@ fn help_button(ui: &mut egui::Ui, key: &str, title: &str, text: &str, width: f32
             ui.set_width(width);
             // left-aligned: the justified popup layout stretches the spaces between words
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                help_body(ui, title, text)
+                help_body(ui, title, text().as_ref())
             });
             ui.min_rect()
         },
@@ -1360,7 +1349,7 @@ const LABEL_GAP: f32 = 12.0;
 
 /// Label, control and side column of one option (see `option_rows`). Returns whether it changed.
 /// `choices`: the ones of the option that can be used with the current model.
-fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption, choices: &[config::Choice], label_w: f32, locked: bool, limits: &config::Limits) -> bool {
+fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption, choices: &[config::Choice], label_w: f32, locked: bool, limits: &config::Limits, family: Option<&crate::family::Family>) -> bool {
     const SIDE: f32 = 32.0;
     const BOX: f32 = 84.0;
     // (as tall as the tallest of them, a list: so the rows of two columns stay in line)
@@ -1475,16 +1464,13 @@ fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption
             let (side, _) = ui.allocate_exact_size(Vec2::new(SIDE, ROW_H), Sense::hover());
             let side_center = side.center() + Vec2::new(CARD_MARGIN / 2.0, 0.0);
             // help can be opened even while the settings are locked
-            let help = if o.help.trim().is_empty() {
-                crate::i18n::option_help(lang, &o.key).to_string()
-            } else {
-                o.help.clone()
-            };
-            if !help.is_empty() && !o.hide_help {
+            if !o.hide_help && (!o.help.trim().is_empty() || crate::i18n::standard_label(&o.key).is_some()) {
                 let mut c = ui.new_child(
                     egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(side_center, Vec2::splat(20.0))),
                 );
-                help_button(&mut c, &o.key, &option_label(lang, o), &help, 290.0);
+                help_button(&mut c, &o.key, &option_label(lang, o), || {
+                    crate::i18n::launch_help(lang, o, choices, family, limits)
+                }, 290.0);
             }
         });
     changed
@@ -2706,10 +2692,11 @@ impl BasaltApp {
             } else {
                 (!o.note.is_empty()).then(|| (o.note.clone(), fg3()))
             };
+            let family = self.cfg.family();
             let choices = self.cfg.choices_for(o);
             // nothing to choose with this model
-            let locked = locked || self.cfg.family().is_some_and(|f| f.ignores(&o.key));
-            if option_row(ui, lang, &mut self.cfg.options[*i], &choices, label_w, locked, &limits) {
+            let locked = locked || family.is_some_and(|f| f.ignores(&o.key));
+            if option_row(ui, lang, &mut self.cfg.options[*i], &choices, label_w, locked, &limits, family) {
                 changed = true;
                 if self.cfg.options[*i].key == "context" {
                     self.cfg.remember_context();
@@ -2934,6 +2921,30 @@ mod tests {
     use crate::config::{LaunchOption, Limits};
     use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 
+    #[test]
+    fn launch_help_fits_in_a_popup() {
+        let ctx = egui::Context::default();
+        load_fonts(&ctx, 0);
+        let mut cfg = Config::default();
+        for model in ["Qwen4-35B", "Gemma-4-26B", "Mistral-5-Nano", "custom"] {
+            cfg.use_model(&format!("{model}.basalt"));
+            for lang in [Lang::Es, Lang::En] {
+                for o in &cfg.options {
+                    let help = crate::i18n::launch_help(lang, o, &cfg.choices_for(o), cfg.family(), &Limits::default());
+                    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let rect = ui.scope(|ui| {
+                                ui.set_width(290.0);
+                                help_body(ui, &option_label(lang, o), &help);
+                            }).response.rect;
+                            assert!(rect.width() <= 291.0 && rect.height() < 360.0, "{model} {} {lang:?}: {rect:?}", o.key);
+                        });
+                    });
+                }
+            }
+        }
+    }
+
     /// One option row in a window without a screen, driven with mouse and keyboard events.
     struct Row {
         ctx: egui::Context,
@@ -2968,7 +2979,7 @@ mod tests {
             let _ = self.ctx.run(input, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                     let choices = option.choices.clone();
-                    *saves += option_row(ui, Lang::En, option, &choices, 60.0, false, &limits) as u32;
+                    *saves += option_row(ui, Lang::En, option, &choices, 60.0, false, &limits, None) as u32;
                 });
             });
         }

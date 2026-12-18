@@ -94,6 +94,23 @@ pub fn params(file: &str) -> Option<Params> {
 }
 
 impl Family {
+    pub fn dense(&self) -> bool {
+        self.params.dense()
+    }
+
+    pub fn single_slot(&self) -> bool {
+        self.prefix == "ernie-5.5"
+    }
+
+    /// Basalt 0.9 model matrix. A server pool runs independent copies.
+    pub fn shared_gpu_mode(&self, mode: &str) -> bool {
+        match mode {
+            "peer" => !self.prefix.starts_with("gemma-") && self.prefix != "qwen3.6-35b",
+            "split" => self.prefix.starts_with("qwen3.8-") || matches!(self.prefix, "qwen4-35b" | "inkling-2-mini"),
+            _ => false,
+        }
+    }
+
     /// Can this option take this value? An empty one is Basalt's default: always valid.
     pub fn accepts(&self, key: &str, value: &str) -> bool {
         let v = value.trim();

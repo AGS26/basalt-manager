@@ -21,6 +21,11 @@ const ANSWER_W: f32 = 95.0;
 /// Wide, so that the explanation fits in the window even when the list is short.
 const HELP_W: f32 = 700.0;
 
+fn models_help(lang: Lang, all: bool) -> String {
+    let filter = if all { "models_help_all" } else { "models_help_filtered" };
+    format!("{}\n{}", t(lang, filter), t(lang, "models_help"))
+}
+
 pub(super) struct ModelsView {
     window: OwnWindow,
     /// Also the ones that do not fit.
@@ -236,7 +241,7 @@ impl BasaltApp {
         let closed = ui
             .horizontal(|ui| {
                 ui.label(RichText::new(t(lang, "models_title")).font(semibold(18.0)).color(fg()));
-                help_button(ui, "models", t(lang, "models_title"), t(lang, "models_help"), HELP_W);
+                help_button(ui, "models", t(lang, "models_title"), || models_help(lang, view.all), HELP_W);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| window_button(ui, WinButton::Close).clicked()).inner
             })
             .inner;
@@ -691,7 +696,7 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let body = |ui: &mut egui::Ui| {
                             ui.set_width(HELP_W);
-                            help_body(ui, t(lang, "models_title"), t(lang, "models_help"));
+                            help_body(ui, t(lang, "models_title"), &models_help(lang, false));
                         };
                         height = ui.scope(body).response.rect.height();
                     });
