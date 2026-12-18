@@ -331,6 +331,8 @@ mod tests {
 
     #[test]
     fn speed_requests_stay_with_the_started_process() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
         use std::cell::RefCell;
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::{TcpListener, TcpStream};

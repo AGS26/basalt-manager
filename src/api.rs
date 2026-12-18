@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 mod local;
+pub(crate) use local::{answer_now, chat_stream, unload};
 
 #[derive(Clone, Debug, Default)]
 pub struct Health {
@@ -29,14 +30,6 @@ impl Health {
 
 fn agent(timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(timeout).build()
-}
-
-/// Adds the API key when one is configured (with a key, Basalt refuses /v1/* requests without it).
-pub fn with_key(cfg: &Config, req: ureq::Request) -> ureq::Request {
-    match cfg.api_key() {
-        Some(k) => req.set("Authorization", &format!("Bearer {k}")),
-        None => req,
-    }
 }
 
 fn body_json(resp: ureq::Response) -> Value {
@@ -171,39 +164,7 @@ pub enum Unload {
     Done,
     Busy,
     NotFound,
-    Failed(String),
-}
-
-fn post_unload(cfg: &Config, url: &str, body: &str, listening: &impl Fn() -> bool) -> Unload {
-    // Each POST needs its own check, including the fallback. Never follow a redirect.
-    let a = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).redirects(0).build();
-    let request = with_key(cfg, a.post(url)).set("Content-Type", "application/json");
-    if !listening() {
-        return Unload::Unverified;
-    }
-    match request.send_string(body) {
-        Ok(r) if (200..300).contains(&r.status()) => Unload::Done,
-        Ok(r) => Unload::Failed(format!("HTTP {}", r.status())),
-        Err(ureq::Error::Status(409, _)) => Unload::Busy,
-        Err(ureq::Error::Status(404, _)) | Err(ureq::Error::Status(405, _)) => Unload::NotFound,
-        Err(ureq::Error::Status(code, r)) => Unload::Failed(format!(
-            "HTTP {code}: {}",
-            r.into_string().unwrap_or_default()
-        )),
-        Err(e) => Unload::Failed(e.to_string()),
-    }
-}
-
-/// Unloads the model (the engine saves its profile). /unload and, if missing, /v1/unload (the one Basalt's web UI uses).
-pub fn unload(cfg: &Config, model: Option<&str>, listening: impl Fn() -> bool) -> Unload {
-    let base = cfg.base_url();
-    match post_unload(cfg, &format!("{base}/unload"), "{}", &listening) {
-        Unload::NotFound => {
-            let body = serde_json::json!({ "model": model.unwrap_or("") }).to_string();
-            post_unload(cfg, &format!("{base}/v1/unload"), &body, &listening)
-        }
-        other => other,
-    }
+    Failed,
 }
 
 pub enum SpeedError {
@@ -486,6 +447,9 @@ mod tests {
                 ("get /v1/status", r#"{"free":23}"#),
                 ("get /v1/models", r#"{"data":[{"id":"model","architecture":{"input_modalities":["image"]}}]}"#),
                 ("get /props", r#"{"basalt":{"capabilities":["documents"]}}"#),
+                ("post /unload", "{}"),
+                ("post /v1/chat/completions", "data: [DONE]\n\n"),
+                ("post /v1/answer_now", "{}"),
             ] {
                 let mut stream = accept_local(&listener);
                 let (headers, bytes) = read_local_request(&stream).unwrap();
@@ -515,14 +479,23 @@ mod tests {
         let count = count_tokens(&cfg, "model", &[(true, "test")]);
         let metadata = status(&cfg);
         let can = abilities(&cfg, "model");
+        let unloaded = unload(&listener, Some("dummy"), Some("model"));
+        let mut event = String::new();
+        let stream = chat_stream(&listener, Some("dummy"), b"{}", &|| false).unwrap();
+        BufReader::new(stream).read_line(&mut event).unwrap();
+        answer_now(&listener, Some("dummy"), "test-id", &|| false);
         assert!(child.wait().unwrap().success());
         assert_eq!(count, Some(37));
         assert_eq!(metadata.unwrap()["free"], 23);
         assert!(can.is_some_and(|a| a.images && a.documents));
+        assert_eq!(unloaded, Unload::Done);
+        assert_eq!(event, "data: [DONE]\n");
     }
 
     #[test]
     fn token_count_framing_and_limits() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
         use std::io::Write;
         let json = r#"{"input_tokens":42}"#;
         let chunk = format!("{:x}\r\n{json}\r\n", json.len());
@@ -554,6 +527,8 @@ mod tests {
 
     #[test]
     fn token_counts_only_send_imported_messages_to_the_configured_server() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
         use std::io::Write;
         for keyed in [true, false] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -598,51 +573,53 @@ mod tests {
 
     #[test]
     fn unload_rechecks_the_original_listener_before_fallback() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::sync::atomic::{AtomicBool, Ordering};
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        use std::io::Write;
+        use std::net::TcpListener;
 
-        for (initial, after, code, expected) in [
-            (false, false, "404 Not Found", 0),
-            (true, false, "404 Not Found", 1),
-            (true, true, "302 Found", 1),
-            (true, true, "405 Method Not Allowed", 2),
+        for (conflict, code, expected, result) in [
+            (Some(0), "404 Not Found", 0, Unload::Unverified),
+            (Some(1), "404 Not Found", 1, Unload::Unverified),
+            (None, "302 Found", 1, Unload::Failed),
+            (None, "409 Conflict", 1, Unload::Busy),
+            (None, "204 No Content", 1, Unload::Done),
+            (None, "405 Method Not Allowed", 2, Unload::Done),
         ] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = socket.local_addr().unwrap();
             let mut cfg = Config::default();
             cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = addr.port().to_string();
-            cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
-            let original = AtomicBool::new(initial);
+            cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+            let pinned = crate::launcher::pin_listener(&cfg).unwrap();
+            let second = || TcpListener::bind(("127.0.0.2", addr.port())).unwrap();
+            let _early = (conflict == Some(0)).then(second);
             std::thread::scope(|scope| {
                 let server = scope.spawn(|| {
                     let mut requests = Vec::new();
+                    let mut _late = None;
                     for status in [code, "200 OK"] {
-                        let (mut stream, _) = listener.accept().unwrap();
-                        let mut reader = BufReader::new(&stream);
-                        let mut headers = String::new();
-                        while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
-                        if headers.is_empty() {
-                            break; // The client finished without another request.
+                        let mut stream = accept_local(&socket);
+                        let Some(request) = read_local_request(&stream) else { break };
+                        requests.push(request);
+                        if conflict == Some(1) && requests.len() == 1 {
+                            _late = Some(second());
                         }
-                        let headers = headers.to_ascii_lowercase();
-                        let len = headers.lines().find_map(|s| s.strip_prefix("content-length: ")).unwrap_or("0");
-                        reader.read_exact(&mut vec![0; len.parse().unwrap()]).unwrap();
-                        requests.push(headers);
-                        original.store(after, Ordering::SeqCst);
                         let location = if status == "302 Found" { "Location: /other\r\n" } else { "" };
                         write!(stream, "HTTP/1.1 {status}\r\n{location}Connection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
                     }
                     requests
                 });
-                let result = unload(&cfg, Some("model"), || original.load(Ordering::SeqCst));
+                let actual = unload(&pinned, Some("dummy"), Some("model"));
                 drop(std::net::TcpStream::connect(addr).unwrap());
                 let requests = server.join().unwrap();
-                assert_eq!(requests.len(), expected, "initial={initial}, after={after}");
-                assert_eq!(result == Unload::Done, expected == 2);
-                assert_eq!(result == Unload::Unverified, !after);
-                for (request, path) in requests.iter().zip(["/unload", "/v1/unload"]) {
-                    assert!(request.starts_with(&format!("post {path} ")));
-                    assert!(request.contains("authorization: bearer dummy\r\n"));
+                assert_eq!(requests.len(), expected, "{code}");
+                assert_eq!(actual, result);
+                for ((headers, body), path) in requests.iter().zip(["/unload", "/v1/unload"]) {
+                    assert!(headers.starts_with(&format!("post {path} ")));
+                    assert!(headers.contains("authorization: bearer dummy\r\n"));
+                    assert!(headers.contains("connection: close\r\n"));
+                    assert_eq!(body.as_slice(), if path == "/unload" { b"{}".as_slice() } else { br#"{"model":"model"}"# });
                 }
             });
         }
@@ -650,6 +627,8 @@ mod tests {
 
     #[test]
     fn discovery_keeps_the_key_for_authenticated_requests() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -704,6 +683,8 @@ mod tests {
 
     #[test]
     fn authenticated_queries_require_an_unambiguous_local_address() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut cfg = Config::default();
@@ -714,15 +695,17 @@ mod tests {
         cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
         assert!(automatic_get(&cfg, Duration::from_secs(1)).is_none());
         cfg.host = "127.0.0.1".into();
-        let verified = crate::launcher::authenticated_listener(&cfg).unwrap();
-        assert!(verified());
+        let verified = crate::launcher::pin_listener(&cfg).unwrap();
+        assert!(verified.current());
         let _other = std::net::TcpListener::bind(("127.0.0.2", port)).unwrap();
-        assert!(!verified());
+        assert!(!verified.current());
         assert!(automatic_get(&cfg, Duration::from_secs(1)).is_none());
     }
 
     #[test]
     fn authenticated_status_rejects_redirects_and_incomplete_json_responses() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut cfg = Config::default();
@@ -747,6 +730,8 @@ mod tests {
 
     #[test]
     fn no_props_after_the_listener_disappears_even_on_keep_alive() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

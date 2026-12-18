@@ -5,7 +5,7 @@ use crate::launcher::PinnedListener;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
-use ureq_proto::client::{Call, RecvResponseResult, SendRequestResult};
+use ureq_proto::client::{state::RecvBody, Call, RecvResponseResult, SendRequestResult};
 use ureq_proto::http::{header, Request, StatusCode};
 use ureq_proto::BodyMode;
 
@@ -14,25 +14,70 @@ const COUNT_LIMIT: usize = 64 * 1024;
 // Preserve the previous ureq into_string limit for metadata and benchmark responses.
 const JSON_LIMIT: usize = 10 * 1024 * 1024;
 const ERROR_LIMIT: usize = 64 * 1024;
+const CHAT_IDLE: Duration = Duration::from_secs(180);
 
 enum Operation<'a> {
     Count(&'a [u8]),
     Metadata(&'static str),
     Speed(&'a [u8]),
+    Chat(&'a [u8]),
+    AnswerNow(&'a [u8]),
+    Unload,
+    UnloadModel(&'a [u8]),
 }
 
-struct Response {
+struct Incoming<'a> {
     status: StatusCode,
     elapsed: Duration,
-    body: Vec<u8>,
+    connection: Connection<'a>,
+    pending: Vec<u8>,
+    body: Option<Call<RecvBody>>,
+    streaming: bool,
 }
 
-impl Response {
-    fn json(self) -> Option<serde_json::Value> {
+impl Incoming<'_> {
+    fn bytes(self, limit: usize) -> Option<Vec<u8>> {
+        if self.body.as_ref().is_some_and(|body| matches!(body.body_mode(), BodyMode::LengthDelimited(n) if n > limit as u64)) {
+            return None;
+        }
+        let mut result = Vec::new();
+        self.take(limit as u64 + 1).read_to_end(&mut result).ok()?;
+        (result.len() <= limit).then_some(result)
+    }
+
+    fn json(self, limit: usize) -> Option<serde_json::Value> {
         if !self.status.is_success() {
             return None;
         }
-        serde_json::from_slice(&self.body).ok()
+        serde_json::from_slice(&self.bytes(limit)?).ok()
+    }
+}
+
+/// Decode HTTP framing incrementally. Never wait for another chunk before returning an event.
+impl Read for Incoming<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let Some(body) = &mut self.body else { return Ok(0) };
+        let close = matches!(body.body_mode(), BodyMode::CloseDelimited);
+        while !out.is_empty() && (close || !body.can_proceed()) {
+            let (used, n) = body.read(&self.pending, out).map_err(|_| io::ErrorKind::InvalidData)?;
+            self.pending.drain(..used);
+            if n > 0 {
+                return Ok(n);
+            }
+            if used > 0 {
+                continue;
+            }
+            if self.pending.len() >= HEADER_LIMIT {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if self.connection.fill(&mut self.pending).ok_or(io::ErrorKind::ConnectionAborted)? == 0 {
+                return if close { Ok(0) } else { Err(io::ErrorKind::UnexpectedEof.into()) };
+            }
+            if self.streaming {
+                self.connection.deadline = Instant::now() + CHAT_IDLE;
+            }
+        }
+        Ok(0)
     }
 }
 
@@ -81,11 +126,14 @@ impl<'a> Connection<'a> {
         Some(n)
     }
 
-    fn exchange(mut self, operation: Operation<'_>, key: Option<&str>) -> Option<Response> {
+    fn exchange(mut self, operation: Operation<'_>, key: Option<&str>) -> Option<Incoming<'a>> {
         let addr = self.socket.peer_addr().ok()?;
         let (path, data) = match operation {
             Operation::Count(body) => ("/v1/messages/count_tokens", Some(body)),
-            Operation::Speed(body) => ("/v1/chat/completions", Some(body)),
+            Operation::Speed(body) | Operation::Chat(body) => ("/v1/chat/completions", Some(body)),
+            Operation::AnswerNow(body) => ("/v1/answer_now", Some(body)),
+            Operation::Unload => ("/unload", Some(b"{}".as_slice())),
+            Operation::UnloadModel(body) => ("/v1/unload", Some(body)),
             Operation::Metadata(path) => (path, None),
         };
         let url = format!("http://{addr}{path}");
@@ -155,57 +203,27 @@ impl<'a> Connection<'a> {
             }
         };
         let elapsed = start.elapsed();
-        let limit = match operation {
-            Operation::Speed(_) if !status.is_success() => ERROR_LIMIT,
-            _ if !status.is_success() => return None,
-            Operation::Count(_) => COUNT_LIMIT,
-            _ => JSON_LIMIT,
-        };
-
-        let mut incoming = match response.proceed()? {
-            RecvResponseResult::RecvBody(body) => body,
-            RecvResponseResult::Cleanup(_) => return Some(Response { status, elapsed, body: Vec::new() }),
+        let body = match response.proceed()? {
+            RecvResponseResult::RecvBody(body) => Some(body),
+            RecvResponseResult::Cleanup(_) => None,
             _ => return None,
         };
-        let close = matches!(incoming.body_mode(), BodyMode::CloseDelimited);
-        if matches!(incoming.body_mode(), BodyMode::LengthDelimited(n) if n > limit as u64) {
-            return None;
+        let streaming = matches!(operation, Operation::Chat(_)) && status.is_success();
+        if streaming {
+            self.deadline = Instant::now() + CHAT_IDLE;
         }
-        let mut result = Vec::new();
-        loop {
-            let (used, n) = incoming.read(&pending, &mut buf).ok()?;
-            pending.drain(..used);
-            if result.len() + n > limit {
-                return None;
-            }
-            result.extend_from_slice(&buf[..n]);
-            if !close && incoming.can_proceed() {
-                break;
-            }
-            if used == 0 && n == 0 {
-                if pending.len() >= HEADER_LIMIT {
-                    return None;
-                }
-                if self.fill(&mut pending)? == 0 {
-                    if !close {
-                        return None;
-                    }
-                    break;
-                }
-            }
-        }
-        Some(Response { status, elapsed, body: result })
+        Some(Incoming { status, elapsed, connection: self, pending, body, streaming })
     }
 }
 
 pub(super) fn token_count(listener: &PinnedListener, key: Option<String>, body: &[u8]) -> Option<serde_json::Value> {
     let connection = Connection::open(listener, Duration::from_secs(20), &|| false)?;
-    connection.exchange(Operation::Count(body), key.as_deref())?.json()
+    connection.exchange(Operation::Count(body), key.as_deref())?.json(COUNT_LIMIT)
 }
 
 pub(super) fn metadata(listener: &PinnedListener, key: &str, path: &'static str, timeout: Duration) -> Option<serde_json::Value> {
     let connection = Connection::open(listener, timeout, &|| false)?;
-    connection.exchange(Operation::Metadata(path), Some(key))?.json()
+    connection.exchange(Operation::Metadata(path), Some(key))?.json(JSON_LIMIT)
 }
 
 pub(super) fn speed(listener: &PinnedListener, key: Option<&str>, body: &[u8], cancelled: &dyn Fn() -> bool)
@@ -214,13 +232,68 @@ pub(super) fn speed(listener: &PinnedListener, key: Option<&str>, body: &[u8], c
     use super::SpeedError;
     let connection = Connection::open(listener, Duration::from_secs(300), cancelled).ok_or(SpeedError::Unverified)?;
     let deadline = connection.deadline;
-    let response = connection.exchange(Operation::Speed(body), key).ok_or_else(|| {
+    let failed = || {
         if Instant::now() >= deadline { SpeedError::Timeout } else { SpeedError::NoReply }
-    })?;
+    };
+    let response = connection.exchange(Operation::Speed(body), key).ok_or_else(failed)?;
     if !response.status.is_success() {
-        let message = super::error_text(&String::from_utf8_lossy(&response.body));
-        return Err(if super::is_low_ram(&message) { SpeedError::LowRam } else { SpeedError::Http(response.status.as_u16()) });
+        let code = response.status.as_u16();
+        let message = super::error_text(&String::from_utf8_lossy(&response.bytes(ERROR_LIMIT).ok_or_else(failed)?));
+        return Err(if super::is_low_ram(&message) { SpeedError::LowRam } else { SpeedError::Http(code) });
     }
     let elapsed = response.elapsed;
-    Ok((response.json().ok_or(SpeedError::NoReply)?, elapsed))
+    Ok((response.json(JSON_LIMIT).ok_or_else(failed)?, elapsed))
+}
+
+pub(crate) fn unload(listener: &PinnedListener, key: Option<&str>, model: Option<&str>) -> super::Unload {
+    use super::Unload;
+    let post = |operation: Operation<'_>| {
+        let Some(connection) = Connection::open(listener, Duration::from_secs(120), &|| false) else {
+            return Unload::Unverified;
+        };
+        let Some(response) = connection.exchange(operation, key) else {
+            return if listener.current() { Unload::Failed } else { Unload::Unverified };
+        };
+        match response.status.as_u16() {
+            200..=299 => Unload::Done,
+            409 => Unload::Busy,
+            404 | 405 => Unload::NotFound,
+            _ => Unload::Failed,
+        }
+    };
+    match post(Operation::Unload) {
+        Unload::NotFound => {
+            let body = serde_json::json!({ "model": model.unwrap_or("") }).to_string();
+            post(Operation::UnloadModel(body.as_bytes()))
+        }
+        other => other,
+    }
+}
+
+pub(crate) fn answer_now(listener: &PinnedListener, key: Option<&str>, id: &str, cancelled: &dyn Fn() -> bool) {
+    let body = serde_json::json!({"request_id": id}).to_string();
+    if let Some(connection) = Connection::open(listener, Duration::from_secs(10), cancelled) {
+        let _ = connection.exchange(Operation::AnswerNow(body.as_bytes()), key);
+    }
+}
+
+pub(crate) fn chat_stream<'a>(
+    listener: &'a PinnedListener,
+    key: Option<&str>,
+    body: &[u8],
+    cancelled: &'a dyn Fn() -> bool,
+) -> Result<impl Read + 'a, crate::chat::Problem> {
+    use crate::chat::Problem;
+    let connection = Connection::open(listener, CHAT_IDLE, cancelled).ok_or_else(|| {
+        if listener.current() { Problem::Unreachable } else { Problem::Unverified }
+    })?;
+    let response = connection.exchange(Operation::Chat(body), key).ok_or(Problem::Cut)?;
+    match response.status.as_u16() {
+        200..=299 => Ok(response),
+        401 | 403 => Err(Problem::Key),
+        _ => {
+            let bytes = response.bytes(ERROR_LIMIT).ok_or(Problem::Cut)?;
+            Err(Problem::from_text(&super::error_text(&String::from_utf8_lossy(&bytes))))
+        }
+    }
 }

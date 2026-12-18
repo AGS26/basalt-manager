@@ -454,6 +454,25 @@ fn socket_owner(inodes: &[String], unique: bool) -> Option<u32> {
     owner
 }
 
+/// A parallel test can fork while a fixture owns a socket. Until exec, the child
+/// is a second owner and must cause the same refusal as any other process.
+#[cfg(test)]
+pub fn run_socket_test_in_child() -> bool {
+    const MARKER: &str = "MAGMA_ISOLATED_SOCKET_TEST";
+    let thread = std::thread::current();
+    let name = thread.name().expect("named test thread");
+    if std::env::var(MARKER).as_deref() == Ok(name) {
+        return false;
+    }
+    let output = Command::new(exe_path(std::process::id()).unwrap())
+        .args(["--exact", name])
+        .env(MARKER, name)
+        .output().unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && log.contains("1 passed"), "{log}{}", String::from_utf8_lossy(&output.stderr));
+    true
+}
+
 pub fn connection_peer(server: std::net::SocketAddrV4, client: std::net::SocketAddrV4) -> Option<super::Peer> {
     let endpoint = |addr: std::net::SocketAddrV4| {
         format!("{:08X}:{:04X}", u32::from_ne_bytes(addr.ip().octets()), addr.port())

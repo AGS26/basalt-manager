@@ -10,6 +10,7 @@ use crate::probe::{self, ProbeResult};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct Started {
@@ -98,12 +99,6 @@ fn is_engine(pid: u32, exe: Option<&Path>) -> bool {
     platform::exe_path(pid).and_then(|p| p.canonicalize().ok()).as_deref() == Some(exe)
 }
 
-/// Keep the same process pinned across automatic authenticated requests.
-pub fn authenticated_listener(cfg: &Config) -> Option<impl Fn() -> bool> {
-    let listener = pin_listener(cfg)?;
-    Some(move || listener.current())
-}
-
 /// A benchmark must measure the child it started, including when Python owns the socket.
 pub fn benchmark_listener(cfg: &Config, child: u32) -> Option<PinnedListener> {
     verified_listener(cfg, Some(child))
@@ -116,8 +111,8 @@ fn loopback_address(cfg: &Config) -> Option<std::net::Ipv4Addr> {
 pub struct PinnedListener {
     address: std::net::SocketAddrV4,
     pid: u32,
-    target: platform::StopTarget,
-    launcher: Option<platform::StopTarget>,
+    target: Arc<platform::StopTarget>,
+    launcher: Option<Arc<platform::StopTarget>>,
 }
 
 pub fn pin_listener(cfg: &Config) -> Option<PinnedListener> {
@@ -126,7 +121,7 @@ pub fn pin_listener(cfg: &Config) -> Option<PinnedListener> {
 
 impl PinnedListener {
     pub fn alive(&self) -> bool {
-        self.target.alive() && self.launcher.as_ref().is_none_or(platform::StopTarget::alive)
+        self.target.alive() && self.launcher.as_deref().is_none_or(platform::StopTarget::alive)
     }
 
     pub fn current(&self) -> bool {
@@ -166,10 +161,10 @@ fn verified_listener(cfg: &Config, child: Option<u32>) -> Option<PinnedListener>
         &|p| is_engine(p, exe.as_deref()), &|p| platform::python_server(p, dir))?;
     let launcher = match child {
         Some(expected) if expected != root => return None,
-        Some(_) if root != pid => Some(platform::StopTarget::open(root)?),
+        Some(_) if root != pid => Some(Arc::new(platform::StopTarget::open(root)?)),
         _ => None,
     };
-    Some(PinnedListener { address: std::net::SocketAddrV4::new(address, port), pid, target, launcher })
+    Some(PinnedListener { address: std::net::SocketAddrV4::new(address, port), pid, target: Arc::new(target), launcher })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -279,9 +274,17 @@ pub fn stop_benchmark(cfg: &Config, child: &mut Child) -> StopReport {
     }
 }
 
-fn unload_listener(cfg: &Config, pid: u32, top: u32, original: impl Fn(u32) -> bool) -> bool {
-    let owner = loopback_address(cfg).and_then(|a| platform::local_listener(cfg.port(), a));
-    owner == Some(pid) && original(pid) && (pid == top || original(top))
+/// Use the handles already selected for shutdown. Never reopen a PID for a retry.
+fn unload_listener(
+    cfg: &Config, pid: u32, top: u32, original: impl Fn(u32) -> Option<Arc<platform::StopTarget>>,
+) -> Option<PinnedListener> {
+    let listener = PinnedListener {
+        address: std::net::SocketAddrV4::new(loopback_address(cfg)?, cfg.port()),
+        pid,
+        target: original(pid)?,
+        launcher: if top == pid { None } else { Some(original(top)?) },
+    };
+    listener.current().then_some(listener)
 }
 
 fn stop_inner(
@@ -313,9 +316,9 @@ fn stop_inner(
     let expected = benchmark.map(|child| (child.id(), move || matches!(child.try_wait(), Ok(None))));
     let targets = stop_targets(top, &procs, |pid| {
         let target = platform::StopTarget::open(pid)?;
-        (owned(pid) && target.alive()).then_some(target)
+        (owned(pid) && target.alive()).then(|| Arc::new(target))
     }, expected);
-    let original = |pid| platform::original_target(&targets, pid, platform::StopTarget::alive);
+    let original = |pid| platform::original_target(&targets, pid, |target| target.alive());
     if original(listener.unwrap_or(top)).is_none() {
         r.foreign = true;
         return r;
@@ -323,16 +326,16 @@ fn stop_inner(
     r.was_running = true;
 
     if let Some(pid) = listener {
-        let listening = || unload_listener(cfg, pid, top, |p| original(p).is_some());
-        if !listening() {
+        let Some(pinned) = unload_listener(cfg, pid, top, |p| original(p).cloned()) else {
             r.foreign = true;
             return r;
-        }
+        };
+        let key = cfg.api_key();
         progress(StopStage::Unloading);
         let model = api::health(cfg).model;
         let start = Instant::now();
         loop {
-            if !listening() {
+            if !pinned.current() {
                 r.foreign = true;
                 return r;
             }
@@ -342,7 +345,7 @@ fn stop_inner(
                 r.loading = true;
                 break;
             }
-            match api::unload(cfg, model.as_deref(), &listening) {
+            match api::unload(&pinned, key.as_deref(), model.as_deref()) {
                 Unload::Unverified => {
                     r.foreign = true;
                     return r;
@@ -361,7 +364,7 @@ fn stop_inner(
         if r.unloaded {
             // the engine exits and saves its profile: wait until the model shows as unloaded
             let t0 = Instant::now();
-            while t0.elapsed() < Duration::from_secs(30) && listening() && api::health(cfg).loaded == Some(true) {
+            while t0.elapsed() < Duration::from_secs(30) && pinned.current() && api::health(cfg).loaded == Some(true) {
                 std::thread::sleep(Duration::from_millis(500));
             }
             std::thread::sleep(Duration::from_secs(1));
@@ -581,6 +584,8 @@ mod tests {
 
     #[test]
     fn manual_unload_requires_the_original_listener_at_the_configured_address() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
         use std::net::TcpListener;
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = socket.local_addr().unwrap().port();
@@ -588,16 +593,17 @@ mod tests {
         let top = pid + 1;
         let mut cfg = Config::default();
         cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port.to_string();
-        let verified = |cfg: &Config| unload_listener(cfg, pid, top, |_| true);
+        let target = Arc::new(platform::StopTarget::open(pid).unwrap());
+        let verified = |cfg: &Config| unload_listener(cfg, pid, top, |_| Some(target.clone())).is_some();
         assert!(verified(&cfg));
         for host in ["127.0.0.2", "localhost", "192.0.2.1", "0.0.0.0", "[::1]"] {
             cfg.host = host.into();
             assert!(!verified(&cfg), "accepted {host}");
         }
         cfg.host = "127.0.0.1".into();
-        assert!(!unload_listener(&cfg, pid, top, |p| p == pid));
-        assert!(!unload_listener(&cfg, pid, top, |p| p == top));
-        assert!(!unload_listener(&cfg, top, top, |_| true));
+        assert!(unload_listener(&cfg, pid, top, |p| (p == pid).then(|| target.clone())).is_none());
+        assert!(unload_listener(&cfg, pid, top, |p| (p == top).then(|| target.clone())).is_none());
+        assert!(unload_listener(&cfg, top, top, |_| Some(target.clone())).is_none());
         let conflict = TcpListener::bind(("127.0.0.2", port)).unwrap();
         assert!(!verified(&cfg));
         drop(conflict);
