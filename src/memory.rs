@@ -40,6 +40,9 @@ const RAM_TOP_UP: f64 = 1.3;
 
 /// Bytes per token of the KV cache, from Basalt's documentation.
 const KV_BYTES: &[(&str, &str, f64)] = &[
+    // Basalt 0.9, docs/models/mistral5.md: about 6.4 GiB at 1,048,576 positions in either format.
+    ("mistral-5-nano", "fp8", 6554.0),
+    ("mistral-5-nano", "int8", 6554.0),
     ("qwen4-35b", "int8", 12083.0),
     ("qwen3.6-35b", "int8", 10547.0),
     // with its drafter, from the sizes it gives when the context does not fit
@@ -80,6 +83,8 @@ struct Layout {
 }
 
 const LAYOUTS: &[Layout] = &[
+    // Nano keeps a RAM copy of every expert. Allow 201 MiB for one slot on top of generic overhead.
+    Layout { prefix: "mistral-5-nano", embedding: 0.0, beside: VRAM_OVERHEAD + VRAM_AFTER + 201.0 / 1024.0, staging: 0.0, ram: RAM_BASE, ssd: false },
     // from real starts on a card of 8 GB
     Layout { prefix: "gemma-4-26b", embedding: 1.38, beside: 2.6, staging: 0.0, ram: 0.5, ssd: true },
     Layout { prefix: "inkling-2-mini", embedding: 0.86, beside: 1.83, staging: 1.0, ram: 0.0, ssd: false },
@@ -157,7 +162,15 @@ pub fn read_pack(path: &Path) -> Option<Pack> {
 
 /// The same from the first `HEADER_BYTES` of a file that may be elsewhere.
 pub fn parse_pack(name: &str, head: &[u8]) -> Option<Pack> {
-    Some(Pack { name: name.to_string(), ..pack_from(&sections(head)?) })
+    let mut p = Pack { name: name.to_string(), ..pack_from(&sections(head)?) };
+    // The official Nano pack bundles the vision encoder in gguf. A text-only conversion is smaller.
+    if name.eq_ignore_ascii_case("Mistral-5-Nano-Preview-MXFP4.basalt") && p.vision == 0.0
+        && (p.weights + p.experts - 55.15).abs() < 0.1 && p.weights >= 3.1
+    {
+        p.vision = 3.1;
+        p.weights -= p.vision;
+    }
+    Some(p)
 }
 
 fn sections(head: &[u8]) -> Option<Vec<(String, u64)>> {
@@ -315,6 +328,10 @@ fn kv_per_token(p: &Pack, args: &[String], learned: &Learned) -> Option<f64> {
             .find(|(m, f, _)| name.starts_with(m) && *f == format)
             .map(|x| x.2)
     };
+    if name.starts_with("mistral-5-nano") {
+        let format = arg_value(args, "--kv").unwrap_or("fp8");
+        return documented(format).map(|bytes| learned.kv_bytes.unwrap_or(bytes));
+    }
     let format = arg_value(args, "--kv").unwrap_or(if documented("fp8").is_some() && documented("int8").is_none() { "fp8" } else { "fp16" });
     let int8 = learned.kv_bytes.or_else(|| documented("int8"));
     documented(format)
@@ -341,13 +358,15 @@ pub fn estimate(p: &Pack, args: &[String], m: &Machine, learned: Option<&Learned
     // VRAM: the fixed part first; the experts and the conversation share the rest
     let after = l.vram_after.unwrap_or(VRAM_AFTER);
     let own = layout(p);
-    let usual_reserve = if own.is_some() { LAYOUT_VRAM_RESERVE_MIB } else { VRAM_RESERVE_MIB };
+    let nano = own.is_some_and(|o| o.prefix == "mistral-5-nano");
+    let usual_reserve = if nano { 512.0 } else if own.is_some() { LAYOUT_VRAM_RESERVE_MIB } else { VRAM_RESERVE_MIB };
     let reserve = number(args, "--vram-reserve-mib").unwrap_or(usual_reserve).max(VRAM_RESERVE_FLOOR_MIB) / 1024.0;
     let vision_gpu = match arg_value(args, "--vision") {
         Some(v) if v.parse::<u32>().is_ok() => p.vision,
         _ => 0.0,
     };
-    let want = kv_per_token(p, args, l).unwrap_or(0.0) / GIB * context(args);
+    let context = if nano { number(args, "--max-context").unwrap_or(32768.0) } else { context(args) };
+    let want = kv_per_token(p, args, l).unwrap_or(0.0) / GIB * context;
     let fixed = match own {
         Some(o) => {
             let whole = p.weights - o.embedding + o.beside;
@@ -363,7 +382,6 @@ pub fn estimate(p: &Pack, args: &[String], m: &Machine, learned: Option<&Learned
     }
     let room = room.max(0.0);
 
-    let context = context(args);
     let per_token = kv_per_token(p, args, l).map(|b| b / GIB);
     u.kv_unknown = per_token.is_none();
     let per_token = per_token.unwrap_or(0.0);
@@ -393,7 +411,7 @@ pub fn estimate(p: &Pack, args: &[String], m: &Machine, learned: Option<&Learned
     let base = engine + vision_in_ram(p, args) + table;
     let streamed = resident.map_or(0.0, |_| per_token * context);
     let found = m.ram_free - base - streamed;
-    let outside = p.experts - u.experts_vram_empty;
+    let outside = if nano { p.experts } else { p.experts - u.experts_vram_empty };
     let ram_reserve = number(args, "--ram-reserve-mib").unwrap_or(RAM_RESERVE_MIB) / 1024.0;
     if let Some(o) = own.filter(|_| outside > 0.0) {
         let after = |later: f64| found - ram_reserve - RAM_SPARE - later;
@@ -780,6 +798,37 @@ pub mod tests {
     }
 
     /// With 512K, Basalt said that 266240 (int8) and 401408 (nvfp4) tokens fit.
+    #[test]
+    fn mistral_nano_memory() {
+        // Section sizes from the public MXFP4 pack. A conversion without vision has a smaller gguf.
+        let pack = |gguf: u64| {
+            let mut head = [0u8; 64 + 2 * 128];
+            head[..8].copy_from_slice(b"BASALTMF");
+            head[12..16].copy_from_slice(&2u32.to_le_bytes());
+            for (offset, name, size) in [(64, "experts", 49_627_004_928u64), (192, "gguf", gguf)] {
+                head[offset..offset + name.len()].copy_from_slice(name.as_bytes());
+                head[offset + 72..offset + 80].copy_from_slice(&size.to_le_bytes());
+            }
+            parse_pack("Mistral-5-Nano-Preview-MXFP4.basalt", &head).unwrap()
+        };
+        let p = pack(9_554_886_656);
+        assert_eq!(p.vision, 3.1);
+        assert_eq!(pack(6_226_000_000).vision, 0.0);
+        let mut m = Machine { vram_total: 32.0, vram_free: 32.0, ram_total: 64.0, ram_free: 60.0 };
+        let u = estimate(&p, &[], &m, None);
+        near(u.vram.kv, 0.2, 0.01);
+        near(u.ram.experts, p.experts, 0.01);
+        for kv in ["int8", "fp8"] {
+            let args = split_args(&format!("--kv {kv} --max-context 1048576 --vision dynamic"));
+            let full = estimate(&p, &args, &m, None);
+            near(full.vram.kv, 6.4, 0.01);
+            near(full.ram.fixed - u.ram.fixed, 3.1, 0.01);
+        }
+        m.ram_free = 32.0;
+        let short = estimate(&p, &[], &m, None);
+        assert!(short.missing_ram.is_some() && short.experts_ssd == 0.0);
+    }
+
     #[test]
     fn context_that_does_not_fit() {
         for (args, fits) in [

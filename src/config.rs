@@ -526,7 +526,7 @@ impl Default for Config {
             ],
             extra_args: vec![],
             status_fields: default_status_fields(),
-            tested_version: "0.8.0".into(),
+            tested_version: "0.9.0".into(),
             ui: UiPrefs::default(),
             autotest: AutotestCfg::default(),
             auto: None,
@@ -751,7 +751,7 @@ impl Config {
             new.value = self.take_extra(&new.flag).unwrap_or_default();
             self.options.push(new);
         }
-        self.offer_model_kv();
+        self.restore_model_options();
         self.tidy();
         self
     }
@@ -922,6 +922,7 @@ impl Config {
                 self.set(&key, value);
             }
             self.auto = saved.auto;
+            self.restore_model_options();
             return;
         }
         // the test measured the other model
@@ -953,6 +954,19 @@ impl Config {
             self.set("vision", "off".into());
             return;
         };
+        self.adapt_model_options(family);
+    }
+
+    fn restore_model_options(&mut self) {
+        // Older versions treated Nano as unknown and could save another model's drafter.
+        if let Some(family) = self.family().filter(|f| f.is_mistral_nano()) {
+            self.adapt_model_options(family);
+        } else {
+            self.offer_model_kv();
+        }
+    }
+
+    fn adapt_model_options(&mut self, family: &Family) {
         for key in PER_MODEL {
             let Some(value) = self.option(key).map(|o| o.value.clone()) else { continue };
             // (with several to choose from, "default" would be one of them under another name)
@@ -1107,9 +1121,15 @@ impl Config {
             None => true,
         };
         let mut skipped = vec![];
+        // Keep global GPU preferences intact when switching models.
+        let nano = self.family().filter(|f| f.is_mistral_nano());
         for opt in &self.options {
             let value = opt.value.trim();
             if value.is_empty() {
+                continue;
+            }
+            if nano.is_some_and(|f| !f.accepts(&opt.key, value)) {
+                skipped.push(opt.key.clone());
                 continue;
             }
             let piece: Vec<String> = match opt
@@ -1335,6 +1355,33 @@ mod tests {
     }
 
     /// Nothing of the previous model is left that would stop the new one from starting, and it all comes back with it.
+    #[test]
+    fn mistral_nano_settings() {
+        let old = Config { model: "Mistral-5-Nano-Preview-MXFP4.basalt".into(), ..Config::default() };
+        let restored = old.with_more_options();
+        assert_eq!(restored.option("drafter").unwrap().value, "");
+        assert_eq!(restored.choices_for(restored.option("drafter").unwrap())[0].label, "MTP");
+        let mut c = Config { model: "Qwen4-35B-A3B.basalt".into(), ..Config::default() };
+        for (key, value) in [("kv", "nvfp4"), ("vision", "cpu"), ("drafter", "dflash2"), ("gpu_mode", "split")] {
+            c.set(key, value.into());
+        }
+        c.use_model("Mistral-5-Nano-Preview-MXFP4.basalt");
+        let f = c.family().unwrap();
+        assert_eq!((f.max_context, f.drafter), (1_048_576, "MTP"));
+        assert!(f.accepts("vision", "dynamic") && !f.accepts("vision", "1"));
+        assert!(f.accepts("gpu_mode", "peer") && !f.accepts("gpu_mode", "tensor"));
+        let choices = c.choices_for(c.option("kv").unwrap());
+        assert!(choices.iter().any(|v| v.value == "fp8"));
+        assert!(choices.iter().any(|v| v.value == "int8"));
+        let (args, skipped, _) = c.build_args(None);
+        assert_eq!(arg_value(&args, "--kv"), Some("fp8"));
+        assert_eq!(arg_value(&args, "--drafter"), None);
+        assert_eq!(arg_value(&args, "--gpu-mode"), None);
+        assert_eq!(skipped, ["gpu_mode"]);
+        c.use_model("Qwen4-35B-A3B.basalt");
+        assert_eq!(arg_value(&c.build_args(None).0, "--gpu-mode"), Some("split"));
+    }
+
     #[test]
     fn changing_the_model() {
         let dir = std::path::Path::new("models");

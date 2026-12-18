@@ -1,4 +1,4 @@
-//! What each model Basalt runs accepts, from its documentation (docs/models/index.md and docs/configuration, 0.8.0): the
+//! What each model Basalt runs accepts, from its documentation (docs/models/index.md and docs/configuration, 0.9.0): the
 //! engine refuses to start with a value of another model. A file is recognised by its name; nothing is limited for the
 //! ones that are not here.
 
@@ -59,6 +59,7 @@ const FLASH_NEXT: Family = Family { streaming: true, profile: true, ..family("qw
 
 /// The first one that matches counts.
 const FAMILIES: &[Family] = &[
+    family("mistral-5-nano", (95.0, 7.0), &["fp8", "int8"], M1, DYNAMIC, "MTP"),
     Family { table: true, streaming: true, profile: true, ..family("qwen4-35b", (35.0, 3.0), QWEN4_KV, M1, ANY_VISION, "") },
     FLASH_NEXT,
     Family { prefix: "qwen3.8-flash-next", ..FLASH_NEXT },
@@ -100,6 +101,7 @@ impl Family {
             return true;
         }
         match key {
+            "gpu_mode" if self.is_mistral_nano() => matches!(v, "peer" | "pool"),
             "kv" => self.kv.contains(&v),
             "context" => v.parse::<u64>().map_or(true, |n| n <= self.max_context),
             "vision" => v == "off" || self.vision.contains(&v) || (self.vision.contains(&"cpu") && v.parse::<u32>().is_ok()),
@@ -111,9 +113,13 @@ impl Family {
         }
     }
 
+    pub fn is_mistral_nano(&self) -> bool {
+        self.prefix == "mistral-5-nano"
+    }
+
     /// A good cache format to start with: 8 bits halves the conversation of fp16 at hardly any cost. Not always the default.
     pub fn usual_kv(&self) -> &'static str {
-        ["int8", "fp8"].into_iter().find(|f| self.kv.contains(f)).unwrap_or(self.kv[0])
+        self.kv.iter().copied().find(|f| matches!(*f, "int8" | "fp8")).unwrap_or(self.kv[0])
     }
 
     /// Options this model has nothing to choose in.
