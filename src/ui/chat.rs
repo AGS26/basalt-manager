@@ -3686,6 +3686,121 @@ mod tests {
         assert!(!all.contains("secret"));
     }
 
+    enum UndoChat {
+        Saved,
+        Incognito,
+        HistoryOff,
+        #[cfg(target_os = "linux")]
+        WithoutRecovery,
+    }
+
+    #[test]
+    fn undo_parity_saved() {
+        check_undo(UndoChat::Saved);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn undo_parity_saved_without_recovery() {
+        check_undo(UndoChat::WithoutRecovery);
+    }
+
+    #[test]
+    fn undo_parity_incognito() {
+        check_undo(UndoChat::Incognito);
+    }
+
+    #[test]
+    fn undo_parity_history_off() {
+        check_undo(UndoChat::HistoryOff);
+    }
+
+    fn check_undo(mode: UndoChat) {
+        let saved = !matches!(mode, UndoChat::HistoryOff | UndoChat::Incognito);
+        for bulk in [false, true] {
+            let mut cfg = Config::default();
+            cfg.ui.chat_history = !matches!(mode, UndoChat::HistoryOff);
+            cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = "9".into();
+            let mut w = Window::with_config(Phase::Running, cfg, "m");
+            let v = &mut w.view;
+            let base = v.dir.parent().unwrap().to_path_buf();
+            let project = base.join("project");
+            let store = base.join("data/magma/recovery");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::create_dir(base.join("data")).unwrap();
+            std::fs::write(project.join("existing"), "one").unwrap();
+            #[cfg(target_os = "linux")]
+            if !matches!(mode, UndoChat::WithoutRecovery) {
+                v.recovery = Some(store.clone());
+            }
+            if matches!(mode, UndoChat::Incognito) {
+                v.enter_incognito();
+            }
+            v.open_folder(&project, true);
+            // Keep temporary backups inside the test window's directory too.
+            if !saved {
+                v.folder = Some(v.folder.as_ref().unwrap().again(base.join("copies")));
+            }
+            let folder = v.folder.as_ref().unwrap();
+            let run = |tool, args| folder.run(tool, args, &|| false).0;
+            assert!(!run("read_file", r#"{"path":"existing"}"#).failed);
+            let edit = run("replace", r#"{"path":"existing","old":"one","new":"two"}"#);
+            let create = run("write_file", r#"{"path":"new","content":"created"}"#);
+            assert!(edit.change.is_some() && create.change.is_some());
+            v.messages = vec![Message::new(true, "q".into()), Message { steps: vec![edit, create], ..Default::default() }];
+            v.store();
+
+            #[cfg(windows)]
+            let retain = false;
+            #[cfg(target_os = "linux")]
+            let retain = {
+                let available = platform::recovery::available(&project, &store);
+                if std::env::var_os("MAGMA_TEST_RETENTION").is_some() {
+                    assert!(available, "this run requires an ext filesystem");
+                }
+                matches!(mode, UndoChat::Saved) && available
+            };
+            let remove = cfg!(windows) || retain;
+            assert_eq!(v.can_undo().contains(&(1, 1)), remove);
+            if bulk {
+                v.undo_all();
+            } else {
+                let result = v.undo(1, 1);
+                if remove {
+                    assert!(result.done());
+                } else {
+                    assert_eq!(result, Undo::Refused);
+                }
+                assert_eq!(std::fs::read(project.join("existing")).unwrap(), b"two");
+                assert_eq!(v.undo(1, 0), Undo::Restored);
+            }
+            let steps = &v.messages[1].steps;
+            assert_eq!(std::fs::read(project.join("existing")).unwrap(), b"one");
+            assert!(steps[0].undone && v.undone.contains("existing"));
+            assert_eq!(steps[1].undone, remove);
+            assert_eq!(v.undone.contains("new"), remove);
+            assert!(v.can_undo().is_empty());
+            assert_eq!(store.try_exists().unwrap(), retain);
+            assert_eq!(project.join("new").try_exists().unwrap(), !remove);
+            if retain {
+                let Some(Undo::Retained(place)) = &steps[1].outcome else { panic!("missing recovery location") };
+                assert_eq!(std::fs::read(PathBuf::from(place).join("payload")).unwrap(), b"created");
+            } else if remove {
+                assert_eq!(steps[1].outcome, Some(Undo::Removed));
+            } else {
+                assert_eq!(steps[1].outcome, None);
+                assert_eq!(std::fs::read(project.join("new")).unwrap(), b"created");
+            }
+            if saved {
+                let (_, messages) = history::load(&v.dir, v.id.as_ref().unwrap()).unwrap();
+                assert!(messages[1].steps[0].undone);
+                assert_eq!(messages[1].steps[1].undone, remove);
+            } else {
+                assert!(history::list(&v.dir).is_empty());
+            }
+        }
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn recovery_respects_chat_privacy_and_survives_bulk_undo() {
