@@ -1178,7 +1178,7 @@ impl ChatView {
         let (m, s) = all[at];
         let step = &self.messages[m].steps[s];
         let undo = (!step.undone).then(|| self.can_undo().contains(&(m, s)));
-        let edit = self.folder.as_ref().is_some_and(|f| step.origin.is_empty() || f.belongs(step));
+        let edit = self.folder.as_ref().is_some_and(|f| f.belongs(step));
         match shown.show(ui, rect, &step.path, (at + 1, all.len()), undo, edit, self.server.lang) {
             Some(changes::Clicked::Close) => {
                 ui.ctx().request_repaint();
@@ -2741,6 +2741,10 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) {
+            self.render(events, modifiers);
+        }
+
+        fn render(&mut self, events: Vec<Event>, modifiers: Modifiers) -> egui::FullOutput {
             self.time += 0.05;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
@@ -2750,7 +2754,7 @@ mod tests {
                 ..Default::default()
             };
             let view = &mut self.view;
-            let _ = self.ctx.run(input, |ctx| view.show(ctx, egui::ViewportClass::Deferred));
+            self.ctx.run(input, |ctx| view.show(ctx, egui::ViewportClass::Deferred))
         }
 
         fn key(&mut self, key: Key, modifiers: Modifiers) {
@@ -3062,6 +3066,55 @@ mod tests {
         assert!(w.view.messages[1].steps.iter().all(|s| !s.undone));
         assert_eq!(w.view.messages[1].steps[1].outcome, Some(Undo::Review("recovery/123".into())));
         assert_eq!(w.view.can_undo(), [(1, 2), (1, 0)]);
+    }
+
+    fn historical_diff(two_roots: bool) {
+        let mut w = Window::new(Phase::Running);
+        w.size = Vec2::new(1450.0, 800.0);
+        let original = w.view.dir.with_file_name("original").join("project");
+        let other = w.view.dir.with_file_name("other").join("project");
+        let empty = w.view.dir.with_file_name("empty");
+        for dir in [&original, &other, &empty] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(original.join("file.txt"), "before").unwrap();
+        std::fs::write(other.join("file.txt"), "different project").unwrap();
+        w.view.attach(&original);
+        let folder = w.view.folder.as_ref().unwrap();
+        let current = folder.run("replace", r#"{"path":"file.txt","old":"before","new":"after"}"#, &|| false).0;
+        let legacy: Step = serde_json::from_str(r#"{"tool":"replace","path":"file.txt","change":{"before":"before","after":"after"}}"#).unwrap();
+        w.view.messages = vec![Message::new(true, "q".into()), Message { steps: vec![current, legacy], ..Default::default() }];
+        w.view.store();
+        let id = w.view.id.clone().unwrap();
+        w.view.new_chat();
+        w.view.open_saved(&w.ctx, &id);
+
+        let edit_visible = |w: &mut Window, step| {
+            w.view.see(1, step, 500.0);
+            w.frame(vec![], Modifiers::NONE);
+            let output = w.render(vec![], Modifiers::NONE);
+            let diff = &w.view.changes.as_ref().unwrap().change;
+            assert_eq!(diff.before.as_deref(), Some("before"));
+            assert_eq!(diff.after, "after");
+            output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(label) if label.galley.text() == t(w.view.server.lang, "file_edit")))
+        };
+        assert!(edit_visible(&mut w, 0));
+        // Even a unique filename in the replacement workspace cannot identify the original.
+        let roots = if two_roots { vec![empty, other] } else { vec![other] };
+        w.view.folder = Folder::open_all("replacement", &roots, true, w.view.dir.join("copies"), &[]).0;
+        assert_eq!(w.view.folder.as_ref().unwrap().paths().len(), roots.len());
+        assert!(!edit_visible(&mut w, 1));
+        assert!(!edit_visible(&mut w, 0));
+    }
+
+    #[test]
+    fn historical_diff_after_reassignment() {
+        historical_diff(false);
+    }
+
+    #[test]
+    fn historical_diff_with_one_match_in_two_folders() {
+        historical_diff(true);
     }
 
     #[test]
