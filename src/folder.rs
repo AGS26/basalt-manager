@@ -444,7 +444,6 @@ impl Folder {
 
     /// Writes the draft of `path` as a new file called `name` beside it, that only the user can open. Never over anything,
     /// and only while the original is still as it was when `known` was taken. Returns the copy's path.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the editor calls it once Save a copy is integrated"))]
     pub fn save_copy(&self, path: &str, name: &str, text: &str, shape: Shape, known: u64) -> Result<String, NotCopied> {
         let (root, inside) = self.split(path).map_err(|_| NotCopied::Name)?;
         root.save_copy(&inside, name, text, shape, known).map(|copy| format!("{}{copy}", root.prefix))

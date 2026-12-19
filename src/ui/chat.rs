@@ -2514,7 +2514,9 @@ impl ChatView {
         if std::env::var("MAGMA_CHAT_DEMO").is_ok_and(|d| d.ends_with("diff")) {
             self.see(1, 4, SIZE.x);
         }
-        // folder-file, or with something to save: folder-file-ask, folder-file-others; or that can only be read: folder-file-locked
+        // folder-file, or with something to save: folder-file-ask, folder-file-others; or that can only be read: folder-file-locked;
+        // a save refused for attached data: folder-file-refused, then Save a copy: folder-file-copy, folder-file-copied
+        let lang = self.server.lang;
         if let Some(how) = std::env::var("MAGMA_CHAT_DEMO").unwrap_or_default().strip_prefix("folder-file") {
             if how == "-locked" {
                 let _ = std::fs::write(dir.join("README.md"), "# Shop\r\n\r\nTwo kinds of line ends.\n");
@@ -2525,6 +2527,8 @@ impl ChatView {
                 if how == "-others" {
                     let _ = std::fs::write(dir.join("src/prices.ts"), "export {};\n");
                     e.looked = Instant::now() - Duration::from_secs(5);
+                } else if matches!(how, "-refused" | "-copy" | "-copied") {
+                    e.demo(how, lang);
                 } else {
                     self.can_leave_file(|| edit::Next::Close);
                 }

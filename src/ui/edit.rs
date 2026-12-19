@@ -2,7 +2,7 @@
 
 use super::changes::{self, Lines, ROW};
 use super::*;
-use crate::folder::{Change, Locked, NotSaved, Opened, Shape, Unreadable};
+use crate::folder::{Change, Locked, NotCopied, NotSaved, Opened, Shape, Unreadable};
 use std::time::SystemTime;
 
 /// How often the file is looked at, in case somebody else changes it.
@@ -31,6 +31,17 @@ enum Others {
     Gone,
 }
 
+/// Save a copy, after a save that kept the file as it was.
+#[derive(Clone, Debug, PartialEq)]
+enum Copying {
+    /// The name being written beside the original, and why the last try did not work.
+    Naming { name: String, problem: Option<NotCopied>, focus: bool },
+    /// Where the copy went. What is written stays here, unsaved.
+    Done(String),
+    /// The copy no longer has what is written here, so it is not opened.
+    Differs(String),
+}
+
 pub(super) struct Editor {
     folder: Folder,
     pub path: String,
@@ -54,6 +65,9 @@ pub(super) struct Editor {
     go_to: Option<usize>,
     /// The keyboard was here in the last frame.
     pub keyboard: bool,
+    copy: Option<Copying>,
+    /// A copy was just written: the tree and git look again.
+    made: bool,
 }
 
 fn about(path: &std::path::Path) -> Option<(SystemTime, u64)> {
@@ -84,6 +98,8 @@ impl Editor {
             fresh: true,
             go_to: line,
             keyboard: false,
+            copy: None,
+            made: false,
         };
         e.take(file);
         Ok(e)
@@ -177,8 +193,154 @@ impl Editor {
         self.problem = None;
     }
 
+    /// The save was refused before anything was written, for a reason a private copy can get around.
+    fn can_copy(&self) -> bool {
+        let kept = match self.problem {
+            Some(NotSaved::Access | NotSaved::Metadata) => true,
+            #[cfg(windows)]
+            Some(NotSaved::Attributes | NotSaved::Indexing) => true,
+            _ => false,
+        };
+        kept && self.others.is_none() && self.locked.is_none()
+    }
+
+    fn start_copy(&mut self, lang: Lang) {
+        self.copy = Some(Copying::Naming { name: copy_name(&self.path, lang), problem: None, focus: true });
+    }
+
+    /// Where the copy goes inside the folders, for its name.
+    fn copy_path(&self, name: &str) -> String {
+        match self.path.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{name}"),
+            None => name.to_string(),
+        }
+    }
+
+    fn make_copy(&mut self) {
+        let Some(Copying::Naming { name, .. }) = &self.copy else { return };
+        let name = name.trim().to_string();
+        match self.folder.save_copy(&self.path, &name, &self.text, self.shape, self.print) {
+            Ok(path) => {
+                // The original keeps what is written here, unsaved. Whatever was going to happen waits for another answer.
+                (self.copy, self.problem, self.next, self.made) = (Some(Copying::Done(path)), None, None, true);
+            }
+            Err(NotCopied::Changed) => (self.copy, self.others) = (None, Some(Others::Changed)),
+            Err(e) => {
+                self.made |= e == NotCopied::Uncertain;
+                if let Some(Copying::Naming { problem, focus, .. }) = &mut self.copy {
+                    (*problem, *focus) = (Some(e), true);
+                }
+            }
+        }
+    }
+
+    /// Only if the copy still has exactly what is written here: then nothing is lost by leaving the original.
+    fn open_copy(&mut self) {
+        let Some(Copying::Done(path)) = self.copy.clone() else { return };
+        match self.folder.open_file(&path) {
+            Ok(file) if file.locked.is_none() && file.text == self.text => {
+                self.discard();
+                (self.copy, self.next) = (None, Some(Next::Open(path)));
+            }
+            _ => self.copy = Some(Copying::Differs(path)),
+        }
+    }
+
+    /// For `--snapshot`: a save refused for attached data, then Save a copy and where it went.
+    pub(super) fn demo(&mut self, how: &str, lang: Lang) {
+        self.problem = Some(NotSaved::Metadata);
+        match how {
+            "-copy" => self.start_copy(lang),
+            "-copied" => (self.problem, self.copy) = (None, Some(Copying::Done(self.copy_path(&copy_name(&self.path, lang))))),
+            _ => {}
+        }
+    }
+
+    /// Save a copy, in the place of the other questions. Returns the height it takes.
+    fn copy_bar(&mut self, ui: &mut Ui, rect: Rect, lang: Lang) -> f32 {
+        let Some(copy) = self.copy.clone() else { return 0.0 };
+        let place = Rect::from_min_max(rect.min + Vec2::new(MARGIN, 4.0), rect.max - Vec2::new(MARGIN, 0.0));
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(place).id_salt("file-copy").layout(Layout::top_down(Align::Min)));
+        let mut done = None;
+        let label = |ui: &mut Ui, text: &str, color: Color32| {
+            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(color)).selectable(false).wrap());
+        };
+        card(false).inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(&mut inner, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+            let buttons: &[(&str, char)] = match copy {
+                Copying::Naming { mut name, problem, focus } => {
+                    let question = match self.path.rsplit_once('/') {
+                        Some((dir, _)) => t(lang, "file_copy_where_in").replace("{dir}", &format!("{dir}/")),
+                        None => t(lang, "file_copy_where").to_string(),
+                    };
+                    label(ui, &question, fg());
+                    let id = egui::Id::new("file-copy-name");
+                    let field = ui.add(egui::TextEdit::singleline(&mut name).id(id).font(FontId::proportional(13.0)).desired_width(f32::INFINITY));
+                    if focus {
+                        field.request_focus();
+                    }
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        done = Some('k');
+                    }
+                    if field.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                        done = Some('c');
+                    }
+                    if let Some(problem) = problem {
+                        let text = match problem {
+                            NotCopied::Collision => t(lang, "file_copy_collision").to_string(),
+                            NotCopied::Name => t(lang, "file_copy_name").to_string(),
+                            NotCopied::Metadata => t(lang, "file_copy_metadata").to_string(),
+                            NotCopied::Unsafe => t(lang, "file_copy_unsafe").to_string(),
+                            NotCopied::Uncertain => t(lang, "file_copy_uncertain").replace("{path}", &self.copy_path(name.trim())),
+                            NotCopied::Changed | NotCopied::Failed => t(lang, "file_copy_failed").to_string(),
+                        };
+                        label(ui, &text, error_color());
+                    }
+                    self.copy = Some(Copying::Naming { name, problem, focus: false });
+                    &[("file_copy_confirm", 'k'), ("cancel", 'c')]
+                }
+                Copying::Done(path) => {
+                    label(ui, &t(lang, "file_copy_done").replace("{path}", &path), fg());
+                    &[("file_copy_open", 'o'), ("file_copy_stay", 'c')]
+                }
+                Copying::Differs(_) => {
+                    label(ui, t(lang, "file_copy_differs"), error_color());
+                    &[("file_copy_stay", 'c')]
+                }
+            };
+            ui.horizontal_wrapped(|ui| {
+                for (key, what) in buttons {
+                    if small_button(ui, t(lang, key), true).clicked() {
+                        done = Some(*what);
+                    }
+                }
+                if matches!(self.copy, Some(Copying::Naming { .. })) {
+                    help_button(ui, "file-copy", t(lang, "file_save_copy"), t(lang, "file_copy_help"), 300.0);
+                }
+            });
+        });
+        match done {
+            Some('k') => self.make_copy(),
+            Some('o') => self.open_copy(),
+            Some(_) => self.copy = None,
+            None => {}
+        }
+        if done.is_some() {
+            ui.ctx().request_repaint();
+        }
+        inner.min_rect().height() + 8.0
+    }
+
     /// What there is to decide, over the text. Returns how much it takes, and whether it was saved.
     fn bar(&mut self, ui: &mut Ui, rect: Rect, lang: Lang) -> (f32, bool) {
+        // A change by somebody else, or a save that could not be confirmed, comes before any copy.
+        if self.others.is_some() || self.uncertain() {
+            self.copy = None;
+        }
+        if self.copy.is_some() {
+            return (self.copy_bar(ui, rect, lang), false);
+        }
         let text = match (self.others, self.problem) {
             (_, Some(NotSaved::Uncertain)) => t(lang, "file_uncertain"),
             (Some(Others::Changed), _) => t(lang, "file_changed"),
@@ -196,6 +358,8 @@ impl Editor {
             _ => return (0.0, false),
         };
         let buttons: &[(&str, char)] = match (self.others, self.next.is_some()) {
+            (None, false) if self.can_copy() => &[("file_retry", 's'), ("file_save_copy", 'k')],
+            (None, true) if self.can_copy() => &[("file_retry", 's'), ("file_save_copy", 'k'), ("file_do_not_save", 'd'), ("cancel", 'c')],
             (_, false) if self.uncertain() => &[("file_reviewed", 'r')],
             (_, true) if self.uncertain() => &[("file_reviewed", 'r'), ("cancel", 'c')],
             (Some(Others::Gone), false) => &[("file_save_again", 's'), ("file_close", 'd')],
@@ -224,6 +388,7 @@ impl Editor {
         let mut saved = false;
         match done {
             Some('r') => self.reviewed(),
+            Some('k') => self.start_copy(lang),
             Some('s') => saved = self.save(self.others.is_some()),
             Some('d') => self.discard(),
             Some(_) => self.next = None,
@@ -368,6 +533,16 @@ impl Editor {
     }
 }
 
+/// The name first offered for a copy of `path`: beside it, with its extension.
+fn copy_name(path: &str, lang: Lang) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let word = t(lang, "file_copy_word");
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => format!("{stem} ({word}).{extension}"),
+        _ => format!("{name} ({word})"),
+    }
+}
+
 /// What the Tab key writes in a file that is indented with spaces. None: the tab itself.
 fn spaces(text: &str) -> Option<&'static str> {
     if text.lines().any(|l| l.starts_with('\t')) {
@@ -381,11 +556,13 @@ fn spaces(text: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    // Both tests use the same process-local project name.
+    // The editor tests use the same process-local project name.
     static PROJECT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn labels(editor: &mut Editor, lang: Lang) -> Vec<String> {
         let ctx = egui::Context::default();
+        // The "?" of Save a copy is drawn in semibold.
+        load_fonts(&ctx, 0);
         let output = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 editor.bar(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(340.0, 400.0)), lang);
@@ -493,6 +670,120 @@ mod tests {
         }
     }
 
+    /// Attached data that a save cannot keep and a copy can.
+    fn mark(path: &std::path::Path) {
+        #[cfg(windows)]
+        std::fs::write(path.with_file_name("README.md:Zone.Identifier"), b"private").unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let p = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::setxattr(p.as_ptr(), c"user.xdg.origin.url".as_ptr(), b"private".as_ptr().cast(), 7, 0) }, 0);
+        }
+    }
+
+    fn shows(editor: &mut Editor, lang: Lang, key: &str) -> bool {
+        labels(editor, lang).iter().any(|s| s == t(lang, key))
+    }
+
+    fn refused(folder: &Folder, path: &std::path::Path) -> Editor {
+        mark(path);
+        let mut e = Editor::open(folder, "README.md", None).unwrap();
+        e.text = "draft\n".into();
+        assert!(!e.save(false));
+        e
+    }
+
+    #[test]
+    fn a_refused_save_offers_a_private_copy_and_stays_on_the_draft() {
+        let _guard = PROJECT.lock().unwrap();
+        let (folder, path, _project) = crate::folder::tests::editor_project();
+        let mut e = refused(&folder, &path);
+        e.next = Some(Next::Open("src/a.rs".into()));
+        for lang in [Lang::Es, Lang::En] {
+            for key in ["file_save_metadata", "file_retry", "file_save_copy", "file_do_not_save", "cancel"] {
+                assert!(shows(&mut e, lang, key), "{key}");
+            }
+        }
+        e.start_copy(Lang::Es);
+        let shown = labels(&mut e, Lang::Es);
+        for text in ["README (copia).md", t(Lang::Es, "file_copy_where"), t(Lang::Es, "file_copy_confirm"), t(Lang::Es, "cancel")] {
+            assert!(shown.iter().any(|s| s == text), "{text} {shown:?}");
+        }
+        e.make_copy();
+        let copy = path.with_file_name("README (copia).md");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"draft\n");
+        assert_eq!(std::fs::read(&path).unwrap(), b"# Title\nText\n");
+        // Still on the original with the draft unsaved, and the switch that was waiting is cancelled.
+        assert!(e.unsaved() && e.text == "draft\n" && e.next.is_none() && e.made);
+        let done = t(Lang::En, "file_copy_done").replace("{path}", "README (copia).md");
+        let shown = labels(&mut e, Lang::En);
+        assert!(shown.contains(&done) && shown.iter().any(|s| s == t(Lang::En, "file_copy_open")), "{shown:?}");
+        assert!(shown.iter().any(|s| s == t(Lang::En, "file_copy_stay")));
+        // The same name again: refused, still asking for a name, nothing replaced.
+        e.start_copy(Lang::Es);
+        e.make_copy();
+        assert!(matches!(&e.copy, Some(Copying::Naming { problem: Some(NotCopied::Collision), .. })));
+        assert!(shows(&mut e, Lang::Es, "file_copy_collision"));
+        assert_eq!(std::fs::read(&copy).unwrap(), b"draft\n");
+        if let Some(Copying::Naming { name, .. }) = &mut e.copy {
+            *name = "src/README.md".into();
+        }
+        e.make_copy();
+        assert!(shows(&mut e, Lang::En, "file_copy_name"));
+        assert!(!path.with_file_name("src").join("README.md").exists());
+    }
+
+    #[test]
+    fn opening_the_copy_checks_that_it_still_has_the_draft() {
+        let _guard = PROJECT.lock().unwrap();
+        let (folder, path, _project) = crate::folder::tests::editor_project();
+        let mut e = refused(&folder, &path);
+        e.start_copy(Lang::En);
+        e.make_copy();
+        let copy = path.with_file_name("README (copy).md");
+        std::fs::write(&copy, "changed by someone else\n").unwrap();
+        e.open_copy();
+        assert!(matches!(e.copy, Some(Copying::Differs(_))) && e.unsaved() && e.next.is_none());
+        assert!(shows(&mut e, Lang::Es, "file_copy_differs"));
+        std::fs::write(&copy, "draft\n").unwrap();
+        e.copy = Some(Copying::Done("README (copy).md".into()));
+        e.open_copy();
+        assert!(!e.unsaved() && e.copy.is_none());
+        assert!(matches!(&e.next, Some(Next::Open(p)) if p == "README (copy).md"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"# Title\nText\n");
+    }
+
+    #[test]
+    fn a_copy_is_offered_only_after_a_kept_file_and_never_hides_a_conflict() {
+        let _guard = PROJECT.lock().unwrap();
+        let (folder, path, _project) = crate::folder::tests::editor_project();
+        let mut e = refused(&folder, &path);
+        e.start_copy(Lang::Es);
+        std::fs::write(&path, "other\n").unwrap();
+        e.look();
+        assert_eq!(e.others, Some(Others::Changed));
+        let shown = labels(&mut e, Lang::Es);
+        assert!(shown.iter().any(|s| s == t(Lang::Es, "file_changed")) && e.copy.is_none(), "{shown:?}");
+        assert!(!shown.iter().any(|s| s == t(Lang::Es, "file_save_copy")));
+        e.others = None;
+        for problem in [NotSaved::Failed, NotSaved::Uncertain, NotSaved::CannotOpen, NotSaved::Linked] {
+            e.problem = Some(problem);
+            assert!(!shows(&mut e, Lang::En, "file_save_copy"), "{problem:?}");
+        }
+        e.problem = Some(NotSaved::Access);
+        assert!(shows(&mut e, Lang::En, "file_save_copy"));
+        assert!(!path.with_file_name("README (copia).md").exists());
+    }
+
+    #[test]
+    fn the_name_offered_for_a_copy_keeps_the_extension() {
+        for (path, lang, name) in [("src/a.rs", Lang::En, "a (copy).rs"), ("README.md", Lang::Es, "README (copia).md"),
+            (".gitignore", Lang::En, ".gitignore (copy)"), ("Makefile", Lang::Es, "Makefile (copia)"), ("x/a.tar.gz", Lang::En, "a.tar (copy).gz")] {
+            assert_eq!(copy_name(path, lang), name);
+        }
+    }
+
     #[test]
     fn what_the_tab_key_writes() {
         for (text, wide) in [("a\n  b\n    c\n", Some("  ")), ("a\n    b\n        c\n", Some("    ")), ("a\n\tb\n", None), ("a\nb\n", None), ("/*\n * a\n */\n    b\n", Some("    ")), ("", None)] {
@@ -562,6 +853,10 @@ impl ChatView {
         });
         let (known, undoable) = (steps().next().is_some(), steps().any(|s| !s.undone && s.change.as_ref().is_some_and(|c| c.supports_undo())));
         let (saved, closed) = editor.show(ui, rect, undoable, self.server.lang);
+        if std::mem::take(&mut editor.made) {
+            self.tree.stale();
+            self.repo_stale = true;
+        }
         if saved {
             if known {
                 self.edited.insert(editor.path.clone());
