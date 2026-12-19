@@ -3,6 +3,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
 use crate::platform::Publication;
 use std::path::Path;
@@ -74,8 +75,7 @@ fn security(file: &File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn ordinary(file: &File) -> io::Result<()> {
-    use std::os::windows::fs::MetadataExt;
+fn indexing_for_replacement(file: &File) -> io::Result<u32> {
     let attrs = file.metadata()?.file_attributes();
     if attrs & !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED) != 0 {
         return Err(io::ErrorKind::Unsupported.into());
@@ -89,13 +89,42 @@ fn ordinary(file: &File) -> io::Result<()> {
     if unsafe { (*info).NextEntryOffset != 0 || (*info).StreamNameLength != 14 } {
         return Err(io::ErrorKind::Unsupported.into());
     }
+    Ok(attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)
+}
+
+fn check_indexing(file: &File, expected: u32) -> io::Result<()> {
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED != expected {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     Ok(())
+}
+
+// The staging file may inherit the opposite setting. Match it before writing any content.
+fn set_indexing(file: &File, expected: u32) -> io::Result<()> {
+    let attrs = file.metadata()?.file_attributes();
+    if attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED == expected {
+        return Ok(());
+    }
+    let updated = (attrs & !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)) | expected;
+    // Zero timestamps leave them unchanged. Zero attributes would leave the old flag in place.
+    let info = FILE_BASIC_INFO {
+        CreationTime: 0, LastAccessTime: 0, LastWriteTime: 0, ChangeTime: 0,
+        FileAttributes: if updated == 0 { FILE_ATTRIBUTE_NORMAL } else { updated },
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), FileBasicInfo,
+            std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32)
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    check_indexing(file, expected)
 }
 
 pub fn replace_checked(path: &Path, old: &File, bytes: &[u8], verify: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let dir = super::open_parent(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    ordinary(old)?;
+    let indexing = indexing_for_replacement(old)?;
     let temp = super::super::staging_name();
     let mut new = super::create_entry(&dir, OsStr::new(&temp), false, true)?;
     let publish = || {
@@ -103,9 +132,12 @@ pub fn replace_checked(path: &Path, old: &File, bytes: &[u8], verify: impl FnOnc
         if security(old)? != security(&new)? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        set_indexing(&new, indexing)?;
         new.write_all(bytes)?;
         new.sync_all()?;
         verify()?;
+        check_indexing(old, indexing)?;
+        check_indexing(&new, indexing)?;
         rename(old, &dir, OsStr::new(&super::super::staging_name()))?;
         if let Err(e) = rename(&new, &dir, name) {
             rename(old, &dir, name).map_err(io::Error::other)?;

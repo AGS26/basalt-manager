@@ -1575,10 +1575,77 @@ mod tests {
         assert_eq!(p.get("outside.txt"), "new");
     }
 
+    #[cfg(windows)]
+    fn set_indexing_exclusion(path: &Path, excluded: bool) {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, SetFileAttributesW};
+        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let attrs = path.metadata().unwrap().file_attributes();
+        let flag = FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        let updated = if excluded { attrs | flag } else { attrs & !flag };
+        assert_ne!(unsafe { SetFileAttributesW(name.as_ptr(), updated) }, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(path.metadata().unwrap().file_attributes() & flag != 0, excluded);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saves_and_undo_preserve_indexing_exclusion() {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        for excluded in [true, false] {
+            let p = Place::new("indexing");
+            let file = p.0.join("project/README.md");
+            set_indexing_exclusion(file.parent().unwrap(), !excluded);
+            set_indexing_exclusion(&file, excluded);
+            let check = |text: &str| {
+                let meta = file.metadata().unwrap();
+                let actual = meta.file_attributes() & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED != 0;
+                assert_eq!(actual, excluded);
+                assert_eq!(p.get("project/README.md"), text);
+            };
+            check("# Title\nText\n");
+            let f = p.open(true);
+            let o = f.open_file("README.md").ok().unwrap();
+            f.save_file("README.md", "edited", o.shape, Some(o.print)).unwrap();
+            check("edited");
+            for (tool, args) in [
+                ("write_file", json!({"path":"README.md", "content":"new"})),
+                ("replace", json!({"path":"README.md", "old":"edited", "new":"new"})),
+            ] {
+                assert!(!run(&f, "read_file", json!({"path":"README.md"})).0.failed);
+                let (step, msg) = run(&f, tool, args);
+                assert!(!step.failed, "{msg}");
+                check("new");
+                assert!(f.undo(&step).done());
+                check("edited");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn indexing_change_during_verification_blocks_replacement() {
+        let p = Place::new("indexing-change");
+        let file = p.0.join("project/README.md").canonicalize().unwrap();
+        set_indexing_exclusion(&file, false);
+        let writer = crate::platform::open_resolved(&file, true).unwrap();
+        let result = crate::platform::replace_checked(&file, &writer, b"changed", || {
+            set_indexing_exclusion(&file, true);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+        drop(writer);
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 2);
+    }
+
     #[test]
     fn link_after_verification_cannot_change_another_name() {
         let p = Place::new("link-after-check");
         let file = p.0.join("project/README.md").canonicalize().unwrap();
+        #[cfg(windows)]
+        set_indexing_exclusion(&file, true);
         let other = p.0.join("outside.md");
         let writer = crate::platform::open_resolved(&file, true).unwrap();
         crate::platform::replace_checked(&file, &writer, b"changed", || {
