@@ -653,6 +653,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "stopped_ok" => s!("Basalt detenido. VRAM y RAM liberadas.", "Basalt stopped. VRAM and RAM released."),
         "no_unload" => s!("No se pudo liberar el modelo limpiamente: el perfil de expertos puede no haberse guardado", "Could not unload cleanly: the expert profile may not have been saved"),
         "stop_failed" => s!("No se ha podido detener Basalt", "Could not stop Basalt"),
+        "unload_unconfirmed" => s!("Basalt se ha detenido. Magma no pudo confirmar que se liberara el modelo.", "Basalt stopped. Magma couldn't confirm that the model was unloaded."),
         "still_listening" => s!("Algo sigue escuchando en el puerto", "Something still listens on the port"),
         "exited" => s!("Basalt terminó durante la carga", "Basalt exited while loading"),
         "end_vram" => s!(

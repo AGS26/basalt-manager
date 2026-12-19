@@ -295,6 +295,22 @@ fn phase_of(h: &Health, prev: Phase, child: bool, exited: bool, recent: bool) ->
     }
 }
 
+/// A missing PID can also mean that the system could not identify the listener.
+/// Require an explicit refusal on the configured loopback address before reporting an exit.
+fn unconfirmed_unload(cfg: &Config, report: &launcher::StopReport, child_succeeded: bool) -> bool {
+    if !child_succeeded || !report.foreign || !report.was_running || report.unloaded || report.still_listening {
+        return false;
+    }
+    let Ok(ip) = cfg.host().parse::<std::net::Ipv4Addr>() else { return false };
+    let port = cfg.port();
+    if !ip.is_loopback() || port == 0 || crate::platform::listener_pid(port).is_some() {
+        return false;
+    }
+    std::net::TcpStream::connect_timeout(&(ip, port).into(), Duration::from_secs(3))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        && crate::platform::listener_pid(port).is_none()
+}
+
 struct Worker {
     shared: Arc<Mutex<Snapshot>>,
     cfg: Arc<Mutex<Config>>,
@@ -620,10 +636,16 @@ impl Worker {
             }
             notify();
         });
-        if self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))) {
+        let exit = self.child.as_mut().and_then(|c| c.try_wait().ok().flatten());
+        if exit.is_some() {
             self.child = None;
         }
-        let (err, text) = if self.child.is_some() && !report.foreign {
+        // The child can exit before we read the unload reply. This only changes what we
+        // report. The unverified stop must still block a pending change or quit.
+        let exited = unconfirmed_unload(&cfg, &report, exit.is_some_and(|status| status.success()));
+        let (err, text) = if exited {
+            (true, t(self.lang, "unload_unconfirmed").to_string())
+        } else if self.child.is_some() && !report.foreign {
             (true, t(self.lang, "stop_failed").to_string())
         } else {
             launcher::stop_summary(&report, self.lang)
@@ -631,7 +653,7 @@ impl Worker {
         let failed = self.child.is_some() || report.foreign || report.still_listening;
         let text = if failed && change { format!("{text} {}", t(self.lang, "change_not_made")) } else { text };
         self.update(|s| {
-            s.phase = if failed {
+            s.phase = if failed && !exited {
                 Phase::Error
             } else {
                 Phase::Stopped
@@ -712,6 +734,23 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unconfirmed_unload_requires_a_successful_child_exit_and_a_closed_local_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = Config::default();
+        cfg.set("port", listener.local_addr().unwrap().port().to_string());
+        let mut report = launcher::StopReport { foreign: true, was_running: true, ..Default::default() };
+        assert!(!unconfirmed_unload(&cfg, &report, true), "another listener");
+        drop(listener);
+        assert!(!unconfirmed_unload(&cfg, &report, false), "no successful exit");
+        report.was_running = false;
+        assert!(!unconfirmed_unload(&cfg, &report, true), "ownership was never established");
+        report.was_running = true;
+        assert!(unconfirmed_unload(&cfg, &report, true));
+        cfg.host = "192.0.2.1".into();
+        assert!(!unconfirmed_unload(&cfg, &report, true));
+    }
 
     #[test]
     fn unknown_server_cannot_trigger_authenticated_polling() {
