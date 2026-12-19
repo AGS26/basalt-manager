@@ -89,7 +89,7 @@ pub const CAN_UNDO_CREATION: bool = false;
 
 pub mod recovery;
 mod replace;
-pub use replace::{publish_download, replace_checked};
+pub use replace::{copy_carry, create_private, publish_download, replace_checked};
 
 /// Independent of the selected project, portable settings and chat lifetime.
 pub fn recovery_path() -> Option<PathBuf> {

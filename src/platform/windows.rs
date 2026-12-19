@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Threading::*;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 mod replace;
-pub use replace::{publish_download, replace_checked};
+pub use replace::{copy_carry, create_private, publish_download, replace_checked};
 
 /// Compare the open handle with the validated canonical path before reading or replacing.
 pub fn open_resolved(path: &std::path::Path, write: bool) -> std::io::Result<std::fs::File> {

@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use crate::platform::{NotSaved, Publication};
+use crate::platform::{Carry, NotCopied, NotSaved, Publication, MAX_PROVENANCE};
 use std::path::Path;
 
 fn check(ok: bool) -> io::Result<()> {
@@ -90,6 +90,108 @@ fn exchange(dir: &File, name: &CStr, stage: &File) -> io::Result<()> {
     syscall(unsafe {
         libc::renameat2(dir.as_raw_fd(), name.as_ptr(), stage.as_raw_fd(), c"entry".as_ptr(), libc::RENAME_EXCHANGE)
     })
+}
+
+const ORIGIN: &CStr = c"user.xdg.origin.url";
+/// Not carried and never a reason to refuse: the copy gets its own label and its own, narrower access.
+const OWN_TO_EACH_FILE: [&[u8]; 2] = [b"security.selinux", b"system.posix_acl_access"];
+
+/// The names of the extended attributes, bounded.
+fn attribute_names(file: &File) -> Result<Vec<Vec<u8>>, NotCopied> {
+    let mut list = vec![0u8; 16 << 10];
+    let len = unsafe { libc::flistxattr(file.as_raw_fd(), list.as_mut_ptr().cast(), list.len()) };
+    if len < 0 {
+        // ERANGE: more names than an ordinary text file has.
+        return Err(if io::Error::last_os_error().raw_os_error() == Some(libc::ERANGE) { NotCopied::Metadata } else { NotCopied::Failed });
+    }
+    list.truncate(len as usize);
+    Ok(list.split(|b| *b == 0).filter(|n| !n.is_empty()).map(<[u8]>::to_vec).collect())
+}
+
+fn origin(file: &File) -> Result<Vec<u8>, NotCopied> {
+    let mut value = vec![0u8; MAX_PROVENANCE + 1];
+    let len = unsafe { libc::fgetxattr(file.as_raw_fd(), ORIGIN.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+    if len < 0 {
+        return Err(if io::Error::last_os_error().raw_os_error() == Some(libc::ERANGE) { NotCopied::Metadata } else { NotCopied::Failed });
+    }
+    if len as usize > MAX_PROVENANCE {
+        return Err(NotCopied::Metadata);
+    }
+    value.truncate(len as usize);
+    Ok(value)
+}
+
+/// What a copy of this open file keeps. Any other attribute refuses the copy.
+pub fn copy_carry(original: &File) -> Result<Carry, NotCopied> {
+    let mut carry = Carry::default();
+    for name in attribute_names(original)? {
+        if name == ORIGIN.to_bytes() {
+            carry.provenance = Some(origin(original)?);
+        } else if !OWN_TO_EACH_FILE.contains(&name.as_slice()) {
+            return Err(NotCopied::Metadata);
+        }
+    }
+    Ok(carry)
+}
+
+/// A new file at `path` that only the user can open, complete before it has that name, never over another entry.
+pub fn create_private(path: &Path, bytes: &[u8], carry: &Carry) -> Result<(), NotCopied> {
+    use std::os::unix::fs::{FileExt, PermissionsExt};
+    let parent = path.parent().ok_or(NotCopied::Name)?;
+    let dir = super::open_without_links(parent, libc::O_DIRECTORY | libc::O_RDONLY)?;
+    let name = CString::new(path.file_name().ok_or(NotCopied::Name)?.as_bytes()).map_err(|_| NotCopied::Name)?;
+    // Without an unnamed file there is no private, complete-before-named route: refuse.
+    let mut new = open_at(&dir, c".", libc::O_RDWR | libc::O_TMPFILE).map_err(|e| match e.raw_os_error() {
+        Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL) => NotCopied::Unsafe,
+        _ => NotCopied::Failed,
+    })?;
+    new.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let fresh = new.metadata()?;
+    // With an ACL the group bits are its mask, so 0600 also leaves named entries without access.
+    if fresh.uid() != unsafe { libc::geteuid() } || fresh.mode() & 0o7777 != 0o600 {
+        return Err(NotCopied::Unsafe);
+    }
+    if attribute_names(&new)?.iter().any(|n| !OWN_TO_EACH_FILE.contains(&n.as_slice())) {
+        return Err(NotCopied::Unsafe);
+    }
+    if let Some(mark) = &carry.provenance {
+        syscall(unsafe { libc::fsetxattr(new.as_raw_fd(), ORIGIN.as_ptr(), mark.as_ptr().cast(), mark.len(), 0) })
+            .map_err(|_| NotCopied::Metadata)?;
+        if origin(&new).ok().as_ref() != Some(mark) {
+            return Err(NotCopied::Failed);
+        }
+    }
+    new.write_all(bytes)?;
+    new.sync_all()?;
+    let mut written = vec![0u8; bytes.len()];
+    new.read_exact_at(&mut written, 0)?;
+    if written != bytes || new.metadata()?.len() != bytes.len() as u64 {
+        return Err(NotCopied::Failed);
+    }
+    #[cfg(test)]
+    if !super::super::copy_hooks::passes(&super::super::copy_hooks::BEFORE_PUBLISH) {
+        return Err(NotCopied::Failed);
+    }
+    // An unpublished unnamed file disappears with its descriptor: nothing to clean up on failure.
+    let from = CString::new(format!("/proc/self/fd/{}", new.as_raw_fd())).map_err(io::Error::from)?;
+    if unsafe { libc::linkat(libc::AT_FDCWD, from.as_ptr(), dir.as_raw_fd(), name.as_ptr(), libc::AT_SYMLINK_FOLLOW) } != 0 {
+        return Err(match io::Error::last_os_error().raw_os_error() {
+            Some(libc::EEXIST) => NotCopied::Collision,
+            _ => NotCopied::Failed,
+        });
+    }
+    let checked = || -> io::Result<bool> {
+        #[cfg(test)]
+        if !super::super::copy_hooks::passes(&super::super::copy_hooks::AFTER_PUBLISH) {
+            return Ok(false);
+        }
+        dir.sync_all()?;
+        same(&dir, &name, &fresh)
+    };
+    match checked() {
+        Ok(true) => Ok(()),
+        _ => Err(NotCopied::Uncertain),
+    }
 }
 
 pub fn replace_checked(path: &Path, old: &File, bytes: &[u8], verify: impl FnOnce() -> Result<(), NotSaved>) -> Result<(), NotSaved> {

@@ -173,7 +173,7 @@ pub enum Unreadable {
     NotText,
 }
 
-pub use crate::platform::NotSaved;
+pub use crate::platform::{NotCopied, NotSaved};
 
 /// Tells apart what a file has in two moments.
 pub fn print_of(bytes: &[u8]) -> u64 {
@@ -442,6 +442,14 @@ impl Folder {
         root.save_file(&inside, text, shape, known)
     }
 
+    /// Writes the draft of `path` as a new file called `name` beside it, that only the user can open. Never over anything,
+    /// and only while the original is still as it was when `known` was taken. Returns the copy's path.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the editor calls it once Save a copy is integrated"))]
+    pub fn save_copy(&self, path: &str, name: &str, text: &str, shape: Shape, known: u64) -> Result<String, NotCopied> {
+        let (root, inside) = self.split(path).map_err(|_| NotCopied::Name)?;
+        root.save_copy(&inside, name, text, shape, known).map(|copy| format!("{}{copy}", root.prefix))
+    }
+
     /// Where a file is, to see whether it changes.
     pub fn full_path(&self, path: &str) -> Option<PathBuf> {
         let (root, inside) = self.split(path).ok()?;
@@ -706,6 +714,43 @@ impl Root {
         }
         // (what the model saw is not what there is now: it will have to read it again)
         Ok(print_of(&bytes))
+    }
+
+    fn save_copy(&self, path: &str, name: &str, text: &str, shape: Shape, known: u64) -> Result<String, NotCopied> {
+        let (_, original, real) = self.place_to_change(path).map_err(|_| NotCopied::Name)?;
+        // One name, beside the original, with its extension: never another folder or another kind of file.
+        let extension = |n: &str| Path::new(n).extension().map(|e| e.to_string_lossy().to_lowercase());
+        if name.is_empty() || name.contains(['/', '\\']) || matches!(name, "." | "..") || extension(name) != extension(&original) {
+            return Err(NotCopied::Name);
+        }
+        let copy = match original.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{name}"),
+            None => name.to_string(),
+        };
+        let (_, checked, target) = self.place_to_change(&copy).map_err(|_| NotCopied::Name)?;
+        if checked != copy || target.parent() != real.parent() {
+            return Err(NotCopied::Name);
+        }
+        let bytes = shape.bytes(&text.replace("\r\n", "\n"));
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(NotCopied::Failed);
+        }
+        // Any case: on Windows the system refuses it anyway, elsewhere two names would only differ in case.
+        let parent = real.parent().ok_or(NotCopied::Name)?;
+        let taken = crate::platform::list_resolved(parent, 2000)?;
+        if target.symlink_metadata().is_ok() || taken.iter().any(|e| e.name.to_lowercase() == name.to_lowercase()) {
+            return Err(NotCopied::Collision);
+        }
+        let file = crate::platform::open_resolved(&real, false).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => NotCopied::Changed,
+            _ => NotCopied::Failed,
+        })?;
+        if Self::read_open(&file).map(|now| print_of(&now)).ok() != Some(known) {
+            return Err(NotCopied::Changed);
+        }
+        let carry = crate::platform::copy_carry(&file)?;
+        crate::platform::create_private(&target, &bytes, &carry)?;
+        Ok(copy)
     }
 
     fn items(&self, dir: &str, rules: &RootRules) -> Vec<Item> {
@@ -1951,5 +1996,228 @@ pub(crate) mod tests {
             step("list_files", "src", None, false),
         ];
         assert_eq!(marks(steps.iter()).into_iter().collect::<Vec<_>>(), [("a".into(), 'r'), ("b".into(), 'M'), ("c".into(), 'N')]);
+    }
+
+    fn copy_project(name: &str) -> (Place, Folder) {
+        let p = Place::new(name);
+        // The model may only read: copies are the user's, as saves are.
+        let f = p.open(false);
+        (p, f)
+    }
+
+    fn opened(f: &Folder, path: &str) -> (Shape, u64) {
+        let o = f.open_file(path).ok().unwrap();
+        (o.shape, o.print)
+    }
+
+    fn staging_left(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".magma-")).collect()
+    }
+
+    #[cfg(windows)]
+    fn set_mark(file: &Path, stream: &str, value: Option<&[u8]>) {
+        let path = PathBuf::from(format!("{}:{stream}", file.display()));
+        match value {
+            Some(v) => std::fs::write(path, v).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn mark_of(file: &Path) -> Option<Vec<u8>> {
+        std::fs::read(format!("{}:Zone.Identifier", file.display())).ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_mark(file: &Path, name: &str, value: Option<&[u8]>) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        let name = std::ffi::CString::new(if name == "Zone.Identifier" { "user.xdg.origin.url" } else { "user.f2" }).unwrap();
+        let status = match value {
+            Some(v) => unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), v.as_ptr().cast(), v.len(), 0) },
+            None => unsafe { libc::removexattr(path.as_ptr(), name.as_ptr()) },
+        };
+        assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mark_of(file: &Path) -> Option<Vec<u8>> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        let mut value = vec![0u8; 1 << 17];
+        let len = unsafe { libc::getxattr(path.as_ptr(), c"user.xdg.origin.url".as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+        (len >= 0).then(|| { value.truncate(len as usize); value })
+    }
+
+    #[test]
+    fn copy_is_complete_private_beside_the_original_and_never_replaces() {
+        let (p, f) = copy_project("copy-basic");
+        let dir = p.0.join("project");
+        let (shape, print) = opened(&f, "README.md");
+        assert_eq!(f.save_copy("README.md", "README (copy).md", "draft\nline\n", shape, print), Ok("README (copy).md".into()));
+        assert_eq!(p.get("project/README (copy).md"), "draft\nline\n");
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = dir.join("README (copy).md").metadata().unwrap();
+            assert_eq!((meta.mode() & 0o7777, meta.nlink()), (0o600, 1));
+        }
+        for name in ["README (copy).md", "readme (COPY).md", "README.md"] {
+            assert_eq!(f.save_copy("README.md", name, "other", shape, print), Err(NotCopied::Collision), "{name}");
+        }
+        assert_eq!(p.get("project/README (copy).md"), "draft\nline\n");
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+        let (shape, print) = opened(&f, "src/a.rs");
+        assert_eq!(f.save_copy("src/a.rs", "b.rs", "fn b() {}\n", shape, print), Ok("src/b.rs".into()));
+        assert_eq!(p.get("project/src/b.rs"), "fn b() {}\n");
+        assert!(staging_left(&dir).is_empty() && staging_left(&dir.join("src")).is_empty());
+        // A user action: nothing for the model or for undo.
+        let state = f.roots[0].state();
+        assert!(state.seen.is_empty() && state.copied.is_empty());
+    }
+
+    #[test]
+    fn copy_keeps_the_shape_and_refuses_other_names_and_places() {
+        let (p, f) = copy_project("copy-names");
+        std::fs::write(p.0.join("project/notes.txt"), b"\xef\xbb\xbfone\r\ntwo\r\n").unwrap();
+        let (shape, print) = opened(&f, "notes.txt");
+        assert_eq!(f.save_copy("notes.txt", "notes 2.txt", "one\nthree\n", shape, print), Ok("notes 2.txt".into()));
+        assert_eq!(std::fs::read(p.0.join("project/notes 2.txt")).unwrap(), b"\xef\xbb\xbfone\r\nthree\r\n");
+        for name in ["", ".", "..", "src/notes.txt", "..\\notes.txt", "/notes.txt", "notes.md", "notes", ".txt", "CON.txt",
+            "a:b.txt", "notes 3.txt ", "notes 3.txt.", "a|b.txt", "a\u{7}.txt"] {
+            assert_eq!(f.save_copy("notes.txt", name, "x", shape, print), Err(NotCopied::Name), "{name:?}");
+        }
+        p.put("project/own/conf.txt", "x");
+        p.put("project/.git/info.txt", "x");
+        for (original, copy) in [("own/conf.txt", "own/conf 2.txt"), (".git/info.txt", ".git/info 2.txt")] {
+            let (shape, print) = opened(&f, original);
+            assert_eq!(f.save_copy(original, copy.rsplit('/').next().unwrap(), "y", shape, print), Err(NotCopied::Name));
+            assert!(!p.0.join("project").join(copy).exists());
+        }
+        let names: Vec<_> = std::fs::read_dir(p.0.join("project")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 6, "{names:?}");
+    }
+
+    #[test]
+    fn copy_refuses_an_original_that_changed_or_went() {
+        let (p, f) = copy_project("copy-changed");
+        let (shape, print) = opened(&f, "README.md");
+        p.put("project/README.md", "# Other\n");
+        assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Err(NotCopied::Changed));
+        std::fs::remove_file(p.0.join("project/README.md")).unwrap();
+        assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Err(NotCopied::Changed));
+        assert!(!p.0.join("project/R2.md").exists());
+    }
+
+    #[test]
+    fn copy_carries_the_provenance_mark_and_refuses_other_attached_data() {
+        let (p, f) = copy_project("copy-metadata");
+        let readme = p.0.join("project/README.md");
+        let mark: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n\0";
+        set_mark(&readme, "Zone.Identifier", Some(mark));
+        let (shape, print) = opened(&f, "README.md");
+        assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Ok("R2.md".into()));
+        assert_eq!(mark_of(&p.0.join("project/R2.md")).as_deref(), Some(mark));
+        assert_eq!(mark_of(&readme).as_deref(), Some(mark));
+        // Larger than the limit: refused, never cut. (Linux caps a value at 64 KiB itself.)
+        #[cfg(windows)]
+        {
+            set_mark(&readme, "Zone.Identifier", Some(&vec![b'a'; crate::platform::MAX_PROVENANCE + 1]));
+            assert_eq!(f.save_copy("README.md", "R3.md", "draft", shape, print), Err(NotCopied::Metadata));
+        }
+        set_mark(&readme, "Zone.Identifier", None);
+        set_mark(&readme, "other", Some(b"unknown"));
+        assert_eq!(f.save_copy("README.md", "R3.md", "draft", shape, print), Err(NotCopied::Metadata));
+        set_mark(&readme, "other", None);
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+            let name: Vec<_> = readme.as_os_str().encode_wide().chain([0]).collect();
+            assert_ne!(unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_HIDDEN) }, 0);
+            assert_eq!(f.save_copy("README.md", "R3.md", "draft", shape, print), Err(NotCopied::Metadata));
+        }
+        assert!(!p.0.join("project/R3.md").exists());
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_never_loses_the_indexing_exclusion() {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        // (original excluded, folder excluded) → copy excluded
+        for (original, folder, expected) in [(true, false, true), (false, true, true), (false, false, false)] {
+            let (p, f) = copy_project("copy-indexing");
+            let file = p.0.join("project/README.md");
+            set_indexing_exclusion(file.parent().unwrap(), folder);
+            set_indexing_exclusion(&file, original);
+            let (shape, print) = opened(&f, "README.md");
+            assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Ok("R2.md".into()));
+            let attrs = p.0.join("project/R2.md").metadata().unwrap().file_attributes();
+            assert_eq!(attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED != 0, expected, "{original} {folder}");
+        }
+    }
+
+    #[test]
+    fn copy_failures_leave_nothing_unless_published() {
+        use crate::platform::copy_hooks::{AFTER_PUBLISH, BEFORE_PUBLISH};
+        let (p, f) = copy_project("copy-failures");
+        let dir = p.0.join("project");
+        let (shape, print) = opened(&f, "README.md");
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = Some(Box::new(|| false)));
+        assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Err(NotCopied::Failed));
+        assert!(!dir.join("R2.md").exists() && staging_left(&dir).is_empty());
+        // Somebody takes the name between the checks and publication.
+        let theirs = dir.join("R2.md");
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = Some(Box::new(move || { std::fs::write(&theirs, "theirs").unwrap(); true })));
+        assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Err(NotCopied::Collision));
+        assert_eq!(p.get("project/R2.md"), "theirs");
+        assert!(staging_left(&dir).is_empty());
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = None);
+        AFTER_PUBLISH.with(|h| *h.borrow_mut() = Some(Box::new(|| false)));
+        assert_eq!(f.save_copy("README.md", "R3.md", "draft", shape, print), Err(NotCopied::Uncertain));
+        AFTER_PUBLISH.with(|h| *h.borrow_mut() = None);
+        assert_eq!(p.get("project/R3.md"), "draft");
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_stays_private_under_a_default_acl() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let (p, f) = copy_project("copy-acl");
+        let dir = p.0.join("project");
+        // user::rw-, user:65534:rw-, group::r--, mask::rw-, other::r--
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [(1u16, 6u16, u32::MAX), (2, 6, 65534), (4, 4, u32::MAX), (0x10, 6, u32::MAX), (0x20, 4, u32::MAX)] {
+            acl.extend(tag.to_le_bytes().into_iter().chain(perm.to_le_bytes()).chain(id.to_le_bytes()));
+        }
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        if unsafe { libc::setxattr(path.as_ptr(), c"system.posix_acl_default".as_ptr(), acl.as_ptr().cast(), acl.len(), 0) } != 0 {
+            eprintln!("default ACL unsupported here: {}", std::io::Error::last_os_error());
+            return;
+        }
+        let (shape, print) = opened(&f, "README.md");
+        assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Ok("R2.md".into()));
+        // The group bits are the ACL mask: no access for the named user, the group or others.
+        assert_eq!(dir.join("R2.md").metadata().unwrap().mode() & 0o7777, 0o600);
+    }
+
+    /// Run on storage without O_TMPFILE, such as WSL's /mnt/c: MAGMA_TEST_NO_TMPFILE=<existing empty folder>.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn copy_is_refused_where_it_cannot_be_private() {
+        let dir = PathBuf::from(std::env::var("MAGMA_TEST_NO_TMPFILE").unwrap());
+        std::fs::write(dir.join("original.txt"), "text").unwrap();
+        let f = Folder::open(&dir, false, std::env::temp_dir().join("magma-test-copies-unsafe"), &[]).ok().unwrap();
+        let (shape, print) = opened(&f, "original.txt");
+        assert_eq!(f.save_copy("original.txt", "copy.txt", "draft", shape, print), Err(NotCopied::Unsafe));
+        assert!(!dir.join("copy.txt").exists() && staging_left(&dir).is_empty());
+        std::fs::remove_file(dir.join("original.txt")).unwrap();
     }
 }

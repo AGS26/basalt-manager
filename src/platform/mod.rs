@@ -43,6 +43,57 @@ impl From<std::io::Error> for NotSaved {
     }
 }
 
+/// Why a private copy of a draft was not created. Only `Uncertain` may leave a new file behind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NotCopied {
+    /// Something already has that name, in any case.
+    Collision,
+    /// Not one name with the original's extension beside it, or a place that is never written.
+    Name,
+    /// The original changed since it was opened.
+    Changed,
+    /// The original has data that a copy cannot carry.
+    Metadata,
+    /// This storage cannot create a file only the user can read, or publish it without replacing.
+    Unsafe,
+    Failed,
+    /// Published, then a check or flush failed: look at the file.
+    Uncertain,
+}
+
+impl From<std::io::Error> for NotCopied {
+    fn from(_: std::io::Error) -> Self {
+        Self::Failed
+    }
+}
+
+/// What a copy keeps from the original: the indexing exclusion and one provenance mark
+/// (Zone.Identifier on Windows, user.xdg.origin.url on Linux), as opaque bytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Carry {
+    pub unindexed: bool,
+    pub provenance: Option<Vec<u8>>,
+}
+
+/// Larger provenance marks are refused rather than truncated.
+pub const MAX_PROVENANCE: usize = 64 << 10;
+
+/// Test points inside `create_private`: before publication (false fails the copy) and after it
+/// (false is treated as a failed post-check).
+#[cfg(test)]
+pub mod copy_hooks {
+    use std::cell::RefCell;
+    type Hook = RefCell<Option<Box<dyn FnMut() -> bool>>>;
+    thread_local! {
+        pub static BEFORE_PUBLISH: Hook = RefCell::new(None);
+        pub static AFTER_PUBLISH: Hook = RefCell::new(None);
+    }
+
+    pub(crate) fn passes(hook: &'static std::thread::LocalKey<Hook>) -> bool {
+        hook.with(|h| h.borrow_mut().as_mut().is_none_or(|f| f()))
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use open_parent as open_version;
 
