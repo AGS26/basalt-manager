@@ -2219,4 +2219,108 @@ pub(crate) mod tests {
         assert!(!dir.join("copy.txt").exists() && staging_left(&dir).is_empty());
         std::fs::remove_file(dir.join("original.txt")).unwrap();
     }
+
+    /// The other streams of a file, without its data.
+    #[cfg(windows)]
+    fn streams_of(file: &Path) -> Vec<String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, WIN32_FIND_STREAM_DATA};
+        let name: Vec<_> = file.as_os_str().encode_wide().chain([0]).collect();
+        let mut data: WIN32_FIND_STREAM_DATA = unsafe { std::mem::zeroed() };
+        let find = unsafe { FindFirstStreamW(name.as_ptr(), FindStreamInfoStandard, std::ptr::from_mut(&mut data).cast(), 0) };
+        assert_ne!(find as isize, -1, "{}", std::io::Error::last_os_error());
+        let mut names = vec![];
+        loop {
+            let len = data.cStreamName.iter().position(|c| *c == 0).unwrap_or(data.cStreamName.len());
+            let stream = String::from_utf16_lossy(&data.cStreamName[..len]);
+            if stream != "::$DATA" {
+                names.push(stream.trim_start_matches(':').trim_end_matches(":$DATA").to_string());
+            }
+            if unsafe { FindNextStreamW(find, std::ptr::from_mut(&mut data).cast()) } == 0 {
+                break;
+            }
+        }
+        unsafe { FindClose(find) };
+        names
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saves_model_writes_and_undo_keep_the_zone_identifier() {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        let marked: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=C:\\downloads\\x.zip\r\n\0";
+        // With and without the indexing exclusion, and an empty mark.
+        for (excluded, mark) in [(false, marked), (true, marked), (false, &b""[..])] {
+            let p = Place::new("zone-save");
+            let file = p.0.join("project/README.md");
+            set_indexing_exclusion(file.parent().unwrap(), !excluded);
+            set_indexing_exclusion(&file, excluded);
+            set_mark(&file, "Zone.Identifier", Some(mark));
+            let check = |text: &str| {
+                assert_eq!(p.get("project/README.md"), text);
+                assert_eq!(mark_of(&file).as_deref(), Some(mark));
+                assert_eq!(file.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED != 0, excluded);
+            };
+            let f = p.open(true);
+            let o = f.open_file("README.md").ok().unwrap();
+            assert_eq!(o.locked, None);
+            f.save_file("README.md", "edited", o.shape, Some(o.print)).unwrap();
+            check("edited");
+            for (tool, args) in [
+                ("write_file", json!({"path":"README.md", "content":"new"})),
+                ("replace", json!({"path":"README.md", "old":"edited", "new":"new"})),
+            ] {
+                assert!(!run(&f, "read_file", json!({"path":"README.md"})).0.failed);
+                let (step, msg) = run(&f, tool, args);
+                assert!(!step.failed, "{msg}");
+                check("new");
+                assert!(f.undo(&step).done());
+                check("edited");
+            }
+            assert_eq!(streams_of(&file), ["Zone.Identifier"]);
+            let names: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(names.len(), 2, "{names:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saves_still_refuse_other_streams_and_oversized_marks() {
+        let p = Place::new("zone-refuse");
+        let file = p.0.join("project/README.md");
+        let f = p.open(true);
+        let o = f.open_file("README.md").ok().unwrap();
+        for (stream, value) in [("other", b"x".to_vec()), ("Zone.Identifier", vec![b'a'; crate::platform::MAX_PROVENANCE + 1])] {
+            set_mark(&file, "Zone.Identifier", Some(b"[ZoneTransfer]\r\nZoneId=3\r\n"));
+            set_mark(&file, stream, Some(&value));
+            assert_eq!(f.save_file("README.md", "edited", o.shape, Some(o.print)), Err(NotSaved::Metadata), "{stream}");
+            assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+            if stream == "other" {
+                assert_eq!(std::fs::read(format!("{}:other", file.display())).unwrap(), b"x");
+                set_mark(&file, "other", None);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_zone_identifier_change_during_verification_blocks_replacement() {
+        let p = Place::new("zone-change");
+        let file = p.0.join("project/README.md").canonicalize().unwrap();
+        set_mark(&file, "Zone.Identifier", Some(b"[ZoneTransfer]\r\nZoneId=3\r\n"));
+        for later in [Some(&b"[ZoneTransfer]\r\nZoneId=4\r\n"[..]), None] {
+            let writer = crate::platform::open_resolved(&file, true).unwrap();
+            let result = crate::platform::replace_checked(&file, &writer, b"changed", || {
+                set_mark(&file, "Zone.Identifier", later);
+                Ok(())
+            });
+            assert_eq!(result, Err(NotSaved::Changed));
+            drop(writer);
+            assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+            assert_eq!(mark_of(&file).as_deref(), later);
+            assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 2);
+            set_mark(&file, "Zone.Identifier", Some(b"[ZoneTransfer]\r\nZoneId=3\r\n"));
+        }
+    }
 }

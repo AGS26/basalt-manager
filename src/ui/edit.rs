@@ -624,8 +624,9 @@ mod tests {
     fn save_refusal_keeps_the_draft_and_explains_metadata() {
         let _guard = PROJECT.lock().unwrap();
         let (folder, path, _project) = crate::folder::tests::editor_project();
+        // Windows keeps a Zone.Identifier when saving: an unknown stream is still refused.
         #[cfg(windows)]
-        let stream = path.with_file_name("README.md:Zone.Identifier");
+        let stream = path.with_file_name("README.md:private");
         #[cfg(windows)]
         std::fs::write(&stream, b"private").unwrap();
         #[cfg(target_os = "linux")]
@@ -670,27 +671,16 @@ mod tests {
         }
     }
 
-    /// Attached data that a save cannot keep and a copy can.
-    fn mark(path: &std::path::Path) {
-        #[cfg(windows)]
-        std::fs::write(path.with_file_name("README.md:Zone.Identifier"), b"private").unwrap();
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let p = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-            assert_eq!(unsafe { libc::setxattr(p.as_ptr(), c"user.xdg.origin.url".as_ptr(), b"private".as_ptr().cast(), 7, 0) }, 0);
-        }
-    }
-
     fn shows(editor: &mut Editor, lang: Lang, key: &str) -> bool {
         labels(editor, lang).iter().any(|s| s == t(lang, key))
     }
 
-    fn refused(folder: &Folder, path: &std::path::Path) -> Editor {
-        mark(path);
+    /// The editor after a save refused with the file kept. Real refusals are tested above; which attached data a save
+    /// keeps differs between systems and versions, and what a copy carries is tested in folder.rs.
+    fn refused(folder: &Folder, _path: &std::path::Path) -> Editor {
         let mut e = Editor::open(folder, "README.md", None).unwrap();
         e.text = "draft\n".into();
-        assert!(!e.save(false));
+        e.problem = Some(NotSaved::Metadata);
         e
     }
 

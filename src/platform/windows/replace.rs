@@ -75,21 +75,15 @@ fn security(file: &File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn indexing_for_replacement(file: &File) -> Result<u32, NotSaved> {
+/// What a replacement keeps: the indexing exclusion and the Zone.Identifier. Any other attribute or stream refuses it.
+fn kept_by_replacement(file: &File) -> Result<(u32, Option<Vec<u8>>), NotSaved> {
     let attrs = file.metadata()?.file_attributes();
     if attrs & !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED) != 0 {
         return Err(NotSaved::Attributes);
     }
     // A replacement must not silently discard additional data streams.
-    let mut buffer = [0u64; 128];
-    let info = buffer.as_mut_ptr().cast::<FILE_STREAM_INFO>();
-    if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileStreamInfo, info.cast(), std::mem::size_of_val(&buffer) as u32) } == 0 {
-        return Err(NotSaved::Failed);
-    }
-    if unsafe { (*info).NextEntryOffset != 0 || (*info).StreamNameLength != 14 } {
-        return Err(NotSaved::Metadata);
-    }
-    Ok(attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)
+    let zone = zone_only(file).map_err(|e| if e == NotCopied::Metadata { NotSaved::Metadata } else { NotSaved::Failed })?;
+    Ok((attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, zone))
 }
 
 fn check_indexing(file: &File, expected: u32) -> io::Result<()> {
@@ -251,8 +245,9 @@ const ZONE: &str = ":Zone.Identifier";
 fn streams(file: &File) -> Result<Vec<String>, NotCopied> {
     let mut buffer = [0u64; 512];
     if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileStreamInfo, buffer.as_mut_ptr().cast(), std::mem::size_of_val(&buffer) as u32) } == 0 {
-        // More streams than fit here are not an ordinary text file.
-        return Err(NotCopied::Metadata);
+        // More streams than fit here are not an ordinary text file. Any other failure says nothing about the file.
+        let more = io::Error::last_os_error().raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_MORE_DATA as i32);
+        return Err(if more { NotCopied::Metadata } else { NotCopied::Failed });
     }
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), std::mem::size_of_val(&buffer)) };
     let (mut names, mut at) = (vec![], 0usize);
@@ -287,19 +282,45 @@ pub fn copy_carry(original: &File) -> Result<Carry, NotCopied> {
     if attrs & !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED) != 0 {
         return Err(NotCopied::Metadata);
     }
-    let mut carry = Carry { unindexed: attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED != 0, provenance: None };
-    for name in streams(original)? {
+    Ok(Carry { unindexed: attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED != 0, provenance: zone_only(original)? })
+}
+
+/// The Zone.Identifier of a file whose only other stream is its data, as opaque bytes. Any other stream: Metadata.
+fn zone_only(file: &File) -> Result<Option<Vec<u8>>, NotCopied> {
+    let mut zone = None;
+    for name in streams(file)? {
         match name.as_str() {
             "::$DATA" => (),
             ":Zone.Identifier:$DATA" => {
-                let stream = create_at(original, OsStr::new(ZONE), None, FILE_GENERIC_READ,
+                let stream = create_at(file, OsStr::new(ZONE), None, FILE_GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, windows_sys::Wdk::Storage::FileSystem::FILE_OPEN)?;
-                carry.provenance = Some(read_bounded(&stream)?);
+                zone = Some(read_bounded(&stream)?);
             }
             _ => return Err(NotCopied::Metadata),
         }
     }
-    Ok(carry)
+    Ok(zone)
+}
+
+/// Write the mark on a staged file before its data, and read it back.
+fn write_zone(file: &File, mark: &[u8]) -> Result<(), NotCopied> {
+    use std::io::Seek;
+    use windows_sys::Wdk::Storage::FileSystem::FILE_CREATE;
+    // The stream shares the file's security: it is as private as the file already is.
+    let all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let mut stream = create_at(file, OsStr::new(ZONE), None, FILE_GENERIC_READ | FILE_GENERIC_WRITE, all, FILE_CREATE)?;
+    stream.write_all(mark)?;
+    stream.sync_all()?;
+    stream.rewind()?;
+    if read_bounded(&stream)? != mark {
+        return Err(NotCopied::Failed);
+    }
+    Ok(())
+}
+
+/// The streams a file has once its mark is written: its data, and the mark if there is one.
+fn streams_with(zone: &Option<Vec<u8>>) -> &'static [&'static str] {
+    if zone.is_some() { &["::$DATA", ":Zone.Identifier:$DATA"] } else { &["::$DATA"] }
 }
 
 /// A new file at `path` that only the user can open, complete before it has that name, never over another entry.
@@ -322,21 +343,14 @@ pub fn create_private(path: &Path, bytes: &[u8], carry: &Carry) -> Result<(), No
             set_indexing(new, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED).map_err(|_| NotCopied::Unsafe)?;
         }
         if let Some(mark) = &carry.provenance {
-            let all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-            let mut stream = create_at(new, OsStr::new(ZONE), None, FILE_GENERIC_READ | FILE_GENERIC_WRITE, all, FILE_CREATE)?;
-            stream.write_all(mark)?;
-            stream.sync_all()?;
-            stream.rewind()?;
-            if read_bounded(&stream).ok().as_ref() != Some(mark) {
-                return Err(NotCopied::Failed);
-            }
+            write_zone(new, mark).map_err(|_| NotCopied::Failed)?;
         }
         new.write_all(bytes)?;
         new.sync_all()?;
         new.rewind()?;
         let mut written = Vec::with_capacity(bytes.len());
         (&*new).take(bytes.len() as u64 + 1).read_to_end(&mut written)?;
-        let wanted: &[&str] = if carry.provenance.is_some() { &["::$DATA", ":Zone.Identifier:$DATA"] } else { &["::$DATA"] };
+        let wanted = streams_with(&carry.provenance);
         let attrs = new.metadata()?.file_attributes();
         if written != bytes || streams(new).map_err(|_| NotCopied::Failed)? != wanted
             || (carry.unindexed && attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED == 0)
@@ -376,7 +390,7 @@ pub fn create_private(path: &Path, bytes: &[u8], carry: &Carry) -> Result<(), No
 pub fn replace_checked(path: &Path, old: &File, bytes: &[u8], verify: impl FnOnce() -> Result<(), NotSaved>) -> Result<(), NotSaved> {
     let dir = super::open_parent(path.parent().ok_or(NotSaved::Failed)?)?;
     let name = path.file_name().ok_or(NotSaved::Failed)?;
-    let indexing = indexing_for_replacement(old)?;
+    let (indexing, zone) = kept_by_replacement(old)?;
     let temp = super::super::staging_name();
     let mut new = super::create_entry(&dir, OsStr::new(&temp), false, true)?;
     let publish = || {
@@ -385,11 +399,22 @@ pub fn replace_checked(path: &Path, old: &File, bytes: &[u8], verify: impl FnOnc
             return Err(NotSaved::Access);
         }
         set_indexing(&new, indexing).map_err(|_| NotSaved::Indexing)?;
+        // The mark goes on only once the staged file is as restricted as the original.
+        if let Some(mark) = &zone {
+            write_zone(&new, mark).map_err(|_| NotSaved::Failed)?;
+        }
         new.write_all(bytes)?;
         new.sync_all()?;
         verify()?;
         check_indexing(old, indexing).map_err(|_| NotSaved::Indexing)?;
         check_indexing(&new, indexing).map_err(|_| NotSaved::Indexing)?;
+        // A mark added, changed or removed meanwhile would be lost or outdated: like any other change by somebody else.
+        if zone_only(old).ok().as_ref() != Some(&zone) {
+            return Err(NotSaved::Changed);
+        }
+        if !streams(&new).is_ok_and(|s| s == streams_with(&zone)) || zone_only(&new).ok().as_ref() != Some(&zone) {
+            return Err(NotSaved::Failed);
+        }
         rename(old, &dir, OsStr::new(&super::super::staging_name()))?;
         if let Err(e) = rename(&new, &dir, name) {
             rename(old, &dir, name).map_err(|_| NotSaved::Uncertain)?;
