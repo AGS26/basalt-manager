@@ -258,6 +258,10 @@ pub fn can_update() -> bool {
     cfg!(target_arch = "x86_64") && image().is_some()
 }
 
+/// How long a lease waits for writers to go before it refuses. A child that another thread of any program has just
+/// forked keeps the file open until it runs its program: a moment, even with the processor busy.
+const LEASE_WAIT: Duration = Duration::from_millis(500);
+
 pub struct CheckedDownload {
     pub file: std::fs::File,
     path: PathBuf,
@@ -277,9 +281,17 @@ impl CheckedDownload {
         // for this descriptor only. libc omits F_SETSIG on Linux x86-64.
         const F_SETSIG: libc::c_int = 10;
         let fd = file.as_raw_fd();
-        if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) } < 0
-            || unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) } < 0 {
+        if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) } < 0 {
             return Err(std::io::Error::last_os_error());
+        }
+        // A writer refuses it with EAGAIN: wait a moment for one that is going (see LEASE_WAIT).
+        let until = Instant::now() + LEASE_WAIT;
+        while unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EAGAIN) || Instant::now() >= until {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         Ok(Self { file, path: path.into(), original })
     }
@@ -936,6 +948,42 @@ mod tests {
         assert_eq!(found(&[listening("0100007F", "616400"), listening("0100007F", "616400")], None),
             Some(vec!["socket:[616400]".into()]));
         assert_eq!(found(&[listening("0100007F", "616400"), listening("00000000", "616401")], None).map(|v| v.len()), Some(2));
+    }
+
+    fn write_held_for(path: &Path, held: Duration) -> std::thread::JoinHandle<()> {
+        let writer = std::fs::File::options().write(true).open(path).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(held);
+            drop(writer);
+        })
+    }
+
+    /// A writer that goes soon (W02, W08: a child between fork and exec) does not make the lease fail.
+    #[test]
+    fn the_lease_waits_for_a_writer_that_closes_soon() {
+        let path = std::env::temp_dir().join(super::super::staging_name());
+        std::fs::write(&path, b"verified").unwrap();
+        let writer = write_held_for(&path, Duration::from_millis(50));
+        let checked = CheckedDownload::open(&path);
+        writer.join().unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.err());
+        drop(checked);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// One that stays is refused as before, only later.
+    #[test]
+    fn the_lease_still_refuses_a_writer_that_stays() {
+        let path = std::env::temp_dir().join(super::super::staging_name());
+        std::fs::write(&path, b"verified").unwrap();
+        let writer = write_held_for(&path, LEASE_WAIT + Duration::from_millis(500));
+        let start = Instant::now();
+        let checked = CheckedDownload::open(&path);
+        let waited = start.elapsed();
+        writer.join().unwrap();
+        assert_eq!(checked.err().map(|e| e.kind()), Some(std::io::ErrorKind::WouldBlock));
+        assert!(waited >= LEASE_WAIT && waited < LEASE_WAIT + Duration::from_millis(400), "{waited:?}");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
