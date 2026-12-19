@@ -526,7 +526,7 @@ impl Default for Config {
             ],
             extra_args: vec![],
             status_fields: default_status_fields(),
-            tested_version: "0.9.0".into(),
+            tested_version: "0.10.0".into(),
             ui: UiPrefs::default(),
             autotest: AutotestCfg::default(),
             auto: None,

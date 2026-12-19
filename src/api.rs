@@ -143,10 +143,12 @@ fn read_abilities(models: &Value, props: &Value, model: &str) -> Abilities {
 }
 
 /// Basalt lists every name a model takes, and several are the same level (for Qwen4, "max" is "xhigh" and "medium" is
-/// "high"): these four are enough, and different in most models.
+/// "high"): these four are enough, and different in most models. Since 0.10.0 the top one is the template's own name:
+/// "xhigh" where it said "max" (and "max" is still taken).
 fn offered(efforts: &[String]) -> Vec<String> {
     let has = |e: &&str| efforts.iter().any(|x| x == e);
-    let usual: Vec<String> = ["none", "low", "high", "max"].iter().filter(|e| has(e)).map(|e| e.to_string()).collect();
+    let top = ["max", "xhigh"].into_iter().find(|e| has(e));
+    let usual: Vec<String> = ["none", "low", "high"].iter().filter(|e| has(e)).copied().chain(top).map(String::from).collect();
     let others = || ["minimal", "medium", "xhigh"].iter().find(|e| has(e)).map(|e| e.to_string());
     match usual.as_slice() {
         [] => vec![],
@@ -365,6 +367,9 @@ mod tests {
         assert_eq!(read_abilities(&Value::Null, &serde_json::json!({"basalt": 3}), "x"), Abilities::default());
         let names = |l: &[&str]| offered(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(names(&["none", "medium"]), ["none", "medium"]);
+        // Basalt 0.10.0 (Qwen4, as /v1/models answered on 2026-12-19; Muse Glimmer, as its docs say)
+        assert_eq!(names(&["xhigh", "high", "low", "none"]), ["none", "low", "high", "xhigh"]);
+        assert_eq!(names(&["low", "medium", "high", "xhigh"]), ["low", "high", "xhigh"]);
     }
 
     #[test]

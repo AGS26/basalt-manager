@@ -3717,6 +3717,9 @@ mod tests {
         assert_eq!(level("high", &all), Some("high"));
         assert_eq!((level("high", &two), level("low", &two), level("none", &two)), (Some("on"), Some("on"), Some("none")));
         assert_eq!(level("on", &all), Some("max"));
+        // a level saved as "max" with Basalt 0.10.0, which names the top one "xhigh", and back
+        let new = ["none", "low", "high", "xhigh"].map(String::from);
+        assert_eq!((level("max", &new), level("xhigh", &all)), (Some("xhigh"), Some("max")));
         assert_eq!(level("high", &[]), None);
         assert_eq!((level_name(Lang::En, "low"), level_name(Lang::En, "new one")), ("Low".into(), "new one".into()));
     }
