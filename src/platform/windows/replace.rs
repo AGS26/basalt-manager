@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
-use crate::platform::Publication;
+use crate::platform::{NotSaved, Publication};
 use std::path::Path;
 use windows_sys::Win32::Storage::FileSystem::*;
 
@@ -75,19 +75,19 @@ fn security(file: &File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn indexing_for_replacement(file: &File) -> io::Result<u32> {
+fn indexing_for_replacement(file: &File) -> Result<u32, NotSaved> {
     let attrs = file.metadata()?.file_attributes();
     if attrs & !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED) != 0 {
-        return Err(io::ErrorKind::Unsupported.into());
+        return Err(NotSaved::Attributes);
     }
     // A replacement must not silently discard additional data streams.
     let mut buffer = [0u64; 128];
     let info = buffer.as_mut_ptr().cast::<FILE_STREAM_INFO>();
     if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileStreamInfo, info.cast(), std::mem::size_of_val(&buffer) as u32) } == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(NotSaved::Failed);
     }
     if unsafe { (*info).NextEntryOffset != 0 || (*info).StreamNameLength != 14 } {
-        return Err(io::ErrorKind::Unsupported.into());
+        return Err(NotSaved::Metadata);
     }
     Ok(attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)
 }
@@ -121,33 +121,33 @@ fn set_indexing(file: &File, expected: u32) -> io::Result<()> {
     check_indexing(file, expected)
 }
 
-pub fn replace_checked(path: &Path, old: &File, bytes: &[u8], verify: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    let dir = super::open_parent(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+pub fn replace_checked(path: &Path, old: &File, bytes: &[u8], verify: impl FnOnce() -> Result<(), NotSaved>) -> Result<(), NotSaved> {
+    let dir = super::open_parent(path.parent().ok_or(NotSaved::Failed)?)?;
+    let name = path.file_name().ok_or(NotSaved::Failed)?;
     let indexing = indexing_for_replacement(old)?;
     let temp = super::super::staging_name();
     let mut new = super::create_entry(&dir, OsStr::new(&temp), false, true)?;
     let publish = || {
         // Refuse to broaden permissions or silently change ownership.
         if security(old)? != security(&new)? {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(NotSaved::Access);
         }
-        set_indexing(&new, indexing)?;
+        set_indexing(&new, indexing).map_err(|_| NotSaved::Indexing)?;
         new.write_all(bytes)?;
         new.sync_all()?;
         verify()?;
-        check_indexing(old, indexing)?;
-        check_indexing(&new, indexing)?;
+        check_indexing(old, indexing).map_err(|_| NotSaved::Indexing)?;
+        check_indexing(&new, indexing).map_err(|_| NotSaved::Indexing)?;
         rename(old, &dir, OsStr::new(&super::super::staging_name()))?;
         if let Err(e) = rename(&new, &dir, name) {
-            rename(old, &dir, name).map_err(io::Error::other)?;
-            return Err(e);
+            rename(old, &dir, name).map_err(|_| NotSaved::Uncertain)?;
+            return Err(e.into());
         }
         Ok(())
     };
     if let Err(e) = publish() {
-        let _ = super::discard(&new);
+        super::discard(&new).map_err(|_| NotSaved::Uncertain)?;
         return Err(e);
     }
-    super::discard(old).map_err(io::Error::other)
+    super::discard(old).map_err(|_| NotSaved::Uncertain)
 }

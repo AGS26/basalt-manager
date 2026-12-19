@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use crate::platform::Publication;
+use crate::platform::{NotSaved, Publication};
 use std::path::Path;
 
 fn check(ok: bool) -> io::Result<()> {
@@ -92,39 +92,47 @@ fn exchange(dir: &File, name: &CStr, stage: &File) -> io::Result<()> {
     })
 }
 
-pub fn replace_checked(path: &Path, old: &File, bytes: &[u8], verify: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+pub fn replace_checked(path: &Path, old: &File, bytes: &[u8], verify: impl FnOnce() -> Result<(), NotSaved>) -> Result<(), NotSaved> {
+    let parent = path.parent().ok_or(NotSaved::Failed)?;
     let dir = super::open_without_links(parent, libc::O_DIRECTORY | libc::O_RDONLY)?;
-    let name = CString::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?.as_bytes())?;
+    let name = CString::new(path.file_name().ok_or(NotSaved::Failed)?.as_bytes()).map_err(io::Error::from)?;
     let original = old.metadata()?;
     let mut new = open_at(&dir, c".", libc::O_RDWR | libc::O_TMPFILE)?;
     let fresh = new.metadata()?;
     // Do not discard ACLs, extended attributes, ownership or special permissions.
-    check(original.uid() == fresh.uid() && original.gid() == fresh.gid() && original.mode() & 0o7000 == 0)?;
+    if original.uid() != fresh.uid() || original.gid() != fresh.gid() || original.mode() & 0o7000 != 0 {
+        return Err(NotSaved::Access);
+    }
     for file in [old, &new] {
-        check(unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) } == 0)?;
+        match unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) } {
+            0 => (),
+            -1 => return Err(NotSaved::Failed),
+            _ => return Err(NotSaved::Metadata),
+        }
     }
     new.write_all(bytes)?;
     new.set_permissions(original.permissions())?;
     new.sync_all()?;
-    let temp = CString::new(super::super::staging_name())?;
+    let temp = CString::new(super::super::staging_name()).map_err(io::Error::from)?;
     syscall(unsafe { libc::mkdirat(dir.as_raw_fd(), temp.as_ptr(), 0o700) })?;
     let stage = open_at(&dir, &temp, libc::O_RDONLY | libc::O_DIRECTORY)?;
     let private = stage.metadata()?;
     check(private.uid() == unsafe { libc::geteuid() } && private.mode() & 0o777 == 0o700)?;
     let publish = || {
-        let from = CString::new(format!("/proc/self/fd/{}", new.as_raw_fd()))?;
+        let from = CString::new(format!("/proc/self/fd/{}", new.as_raw_fd())).map_err(io::Error::from)?;
         syscall(unsafe {
             libc::linkat(libc::AT_FDCWD, from.as_ptr(), stage.as_raw_fd(), c"entry".as_ptr(), libc::AT_SYMLINK_FOLLOW)
         })?;
         let ready = || {
             check(same(&dir, &name, &original)? && same(&stage, c"entry", &fresh)?)?;
             verify()?;
-            exchange(&dir, &name, &stage)
+            exchange(&dir, &name, &stage).map_err(NotSaved::from)
         };
         if let Err(e) = ready() {
-            if same(&stage, c"entry", &fresh).unwrap_or(false) {
-                unsafe { libc::unlinkat(stage.as_raw_fd(), c"entry".as_ptr(), 0); }
+            if !same(&stage, c"entry", &fresh).unwrap_or(false)
+                || unsafe { libc::unlinkat(stage.as_raw_fd(), c"entry".as_ptr(), 0) } != 0
+            {
+                return Err(NotSaved::Uncertain);
             }
             return Err(e);
         }
@@ -144,14 +152,16 @@ pub fn replace_checked(path: &Path, old: &File, bytes: &[u8], verify: impl FnOnc
             syscall(unsafe { libc::unlinkat(stage.as_raw_fd(), c"entry".as_ptr(), 0) })?;
             Ok::<_, io::Error>(expected)
         };
-        if !finish().map_err(io::Error::other)? {
-            return Err(io::ErrorKind::InvalidData.into());
+        if !finish().map_err(|_| NotSaved::Uncertain)? {
+            return Err(NotSaved::Changed);
         }
         Ok(())
     };
     let result = publish();
-    if same(&dir, &temp, &private).unwrap_or(false) {
-        unsafe { libc::unlinkat(dir.as_raw_fd(), temp.as_ptr(), libc::AT_REMOVEDIR); }
+    if !same(&dir, &temp, &private).unwrap_or(false)
+        || unsafe { libc::unlinkat(dir.as_raw_fd(), temp.as_ptr(), libc::AT_REMOVEDIR) } != 0
+    {
+        return Err(NotSaved::Uncertain);
     }
     result
 }

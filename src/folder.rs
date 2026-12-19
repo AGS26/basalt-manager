@@ -173,13 +173,7 @@ pub enum Unreadable {
     NotText,
 }
 
-#[derive(Debug, PartialEq)]
-pub enum NotSaved {
-    /// Somebody else has changed it meanwhile, or it is not there any more.
-    Changed,
-    Gone,
-    Failed(String),
-}
+pub use crate::platform::NotSaved;
 
 /// Tells apart what a file has in two moments.
 pub fn print_of(bytes: &[u8]) -> u64 {
@@ -444,7 +438,7 @@ impl Folder {
     /// Writes what the user has changed, and returns how it is in the disk. Not if somebody else has changed it since `known`,
     /// unless it is None.
     pub fn save_file(&self, path: &str, text: &str, shape: Shape, known: Option<u64>) -> Result<u64, NotSaved> {
-        let (root, inside) = self.split(path).map_err(NotSaved::Failed)?;
+        let (root, inside) = self.split(path).map_err(|_| NotSaved::Failed)?;
         root.save_file(&inside, text, shape, known)
     }
 
@@ -703,17 +697,12 @@ impl Root {
     }
 
     fn save_file(&self, path: &str, text: &str, shape: Shape, known: Option<u64>) -> Result<u64, NotSaved> {
-        let (_, _, full) = self.place_to_change(path).map_err(NotSaved::Failed)?;
+        let (_, _, full) = self.place_to_change(path).map_err(|_| NotSaved::Failed)?;
         let bytes = shape.bytes(&text.replace("\r\n", "\n"));
-        let failed = |e: std::io::Error| NotSaved::Failed(e.to_string());
         if let Some(known) = known {
-            Self::replace_existing(&full, &bytes, |now| print_of(now) == known).map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => NotSaved::Gone,
-                std::io::ErrorKind::InvalidData => NotSaved::Changed,
-                _ => failed(e),
-            })?;
+            Self::replace_existing(&full, &bytes, |now| print_of(now) == known)?;
         } else {
-            self.write_bytes(&full, &bytes, !full.exists()).map_err(failed)?;
+            self.write_bytes(&full, &bytes, !full.exists())?;
         }
         // (what the model saw is not what there is now: it will have to read it again)
         Ok(print_of(&bytes))
@@ -917,33 +906,37 @@ impl Root {
     }
 
     /// An extra link can appear even after the last check. Never truncate this file.
-    fn replace_existing(full: &Path, bytes: &[u8], accept: impl FnOnce(&[u8]) -> bool) -> std::io::Result<()> {
+    fn replace_existing(full: &Path, bytes: &[u8], accept: impl FnOnce(&[u8]) -> bool) -> Result<(), NotSaved> {
         use std::io::Seek;
-        let file = crate::platform::open_resolved(full, true)?;
+        let file = crate::platform::open_resolved(full, true).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => NotSaved::Gone,
+            std::io::ErrorKind::PermissionDenied => NotSaved::CannotOpen,
+            _ => NotSaved::from(e),
+        })?;
         if !file.metadata()?.is_file() {
-            return Err(std::io::ErrorKind::InvalidData.into());
+            return Err(NotSaved::Changed);
         }
         let original = Self::read_open(&file)?;
         if !accept(&original) {
-            return Err(std::io::ErrorKind::InvalidData.into());
+            return Err(NotSaved::Changed);
         }
         let verify = || {
             (&file).rewind()?;
             if Self::read_open(&file)? != original {
-                return Err(std::io::ErrorKind::InvalidData.into());
+                return Err(NotSaved::Changed);
             }
             if !crate::platform::single_link(&file)? {
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "multiple hard links"));
+                return Err(NotSaved::Linked);
             }
             Ok(())
         };
         crate::platform::replace_checked(full, &file, bytes, verify)
     }
 
-    fn write_bytes(&self, full: &Path, bytes: &[u8], new: bool) -> std::io::Result<()> {
+    fn write_bytes(&self, full: &Path, bytes: &[u8], new: bool) -> Result<(), NotSaved> {
         use std::io::Write;
         if new {
-            crate::platform::create_resolved(full, Some(&self.root))?.write_all(bytes)
+            crate::platform::create_resolved(full, Some(&self.root))?.write_all(bytes).map_err(|_| NotSaved::Uncertain)
         } else {
             Self::replace_existing(full, bytes, |_| true)
         }
@@ -951,7 +944,12 @@ impl Root {
 
     /// Writes it, with a copy of how it was the first time.
     fn change(&self, full: &Path, name: &str, before: Option<String>, after: String) -> Result<Change, String> {
-        let failed = |e: std::io::Error| format!("error: {name}: {e}");
+        let failed = |_: std::io::Error| format!("error: cannot save {name}");
+        let refused = |reason| match reason {
+            NotSaved::Uncertain => format!("error: save unconfirmed for {name}, check the file before retrying"),
+            NotSaved::Linked => format!("error: {name}: multiple hard links"),
+            _ => format!("error: cannot save {name}"),
+        };
         if after.len() as u64 > MAX_FILE {
             return Err(format!("error: too much for {name}"));
         }
@@ -967,7 +965,7 @@ impl Root {
             let copy = self.state().copies.join(name);
             let permissions = source.metadata().map_err(failed)?.permissions();
             if copy.exists() {
-                Self::replace_existing(&copy, original.as_bytes(), |_| true).map_err(failed)?;
+                Self::replace_existing(&copy, original.as_bytes(), |_| true).map_err(refused)?;
             } else {
                 let mut backup = crate::platform::create_resolved(&copy, None).map_err(failed)?;
                 backup.set_permissions(permissions).map_err(failed)?;
@@ -976,9 +974,9 @@ impl Root {
             self.state().copied.push(name.to_string());
         }
         if let Some(expected) = &before {
-            Self::replace_existing(full, after.as_bytes(), |now| now == expected.as_bytes()).map_err(failed)?;
+            Self::replace_existing(full, after.as_bytes(), |now| now == expected.as_bytes()).map_err(refused)?;
         } else {
-            self.write_bytes(full, after.as_bytes(), true).map_err(failed)?;
+            self.write_bytes(full, after.as_bytes(), true).map_err(refused)?;
         }
         self.state().seen.insert(name.to_string(), hash(&after));
         Ok(Change { before, after })
@@ -994,7 +992,7 @@ impl Root {
         };
         match Self::replace_existing(&full, before.as_bytes(), |now| now == change.after.as_bytes()) {
             Ok(()) => Undo::Restored,
-            Err(e) if e.kind() == std::io::ErrorKind::Other => Undo::Review(full.display().to_string()),
+            Err(NotSaved::Uncertain) => Undo::Review(full.display().to_string()),
             Err(_) => Undo::Refused,
         }
     }
@@ -1129,10 +1127,15 @@ pub fn marks<'a>(steps: impl Iterator<Item = &'a Step>) -> BTreeMap<String, char
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct Place(PathBuf);
+
+    pub(crate) fn editor_project() -> (Folder, PathBuf, impl Drop) {
+        let p = Place::new("editor-refusal");
+        (p.open(true), p.0.join("project/README.md"), p)
+    }
 
     impl Place {
         fn new(name: &str) -> Self {
@@ -1634,7 +1637,7 @@ mod tests {
             set_indexing_exclusion(&file, true);
             Ok(())
         });
-        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(result, Err(NotSaved::Indexing));
         drop(writer);
         assert_eq!(p.get("project/README.md"), "# Title\nText\n");
         assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 2);
@@ -1650,7 +1653,8 @@ mod tests {
         let writer = crate::platform::open_resolved(&file, true).unwrap();
         crate::platform::replace_checked(&file, &writer, b"changed", || {
             assert!(crate::platform::single_link(&writer)?);
-            std::fs::hard_link(&file, &other)
+            std::fs::hard_link(&file, &other)?;
+            Ok(())
         }).unwrap();
         drop(writer);
         assert_eq!(p.get("outside.md"), "# Title\nText\n");
@@ -1670,7 +1674,8 @@ mod tests {
         let other = p.0.join("other");
         assert!(crate::platform::replace_checked(&file, &old, b"bad", || {
             std::fs::rename(&file, &other)?;
-            std::fs::write(&file, b"someone else")
+            std::fs::write(&file, b"someone else")?;
+            Ok(())
         }).is_err());
         assert_eq!(p.get("other"), "saved");
         assert_eq!(p.get("project/README.md"), "someone else");
@@ -1854,7 +1859,7 @@ mod tests {
             std::fs::write(full, bytes).unwrap();
             assert_eq!(f.open_file(path).unwrap().locked, Some(why), "{path}");
         }
-        assert!(matches!(f.save_file("own/magma.json", "x", Shape::default(), None), Err(NotSaved::Failed(_))));
+        assert_eq!(f.save_file("own/magma.json", "x", Shape::default(), None), Err(NotSaved::Failed));
         std::fs::write(p.0.join("project/x.bin"), [0, 1, 2]).unwrap();
         assert_eq!(f.open_file("x.bin").err(), Some(Unreadable::NotText));
         for path in ["gone.txt", "src", "../secret.txt"] {

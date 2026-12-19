@@ -15,6 +15,34 @@ pub use self::linux::*;
 // The updater also prepares a command from this same checked file.
 pub use CheckedDownload as UpdateProbe;
 
+/// Report only what the save operation established. A generic I/O error
+/// cannot identify a metadata class or prove that publication succeeded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NotSaved {
+    Changed,
+    Gone,
+    CannotOpen,
+    Access,
+    Metadata,
+    #[cfg(windows)]
+    Attributes,
+    #[cfg(windows)]
+    Indexing,
+    Linked,
+    Failed,
+    Uncertain,
+}
+
+impl From<std::io::Error> for NotSaved {
+    fn from(error: std::io::Error) -> Self {
+        // Keep the existing conservative review outcome for undo.
+        match error.kind() {
+            std::io::ErrorKind::Other => Self::Uncertain,
+            _ => Self::Failed,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use open_parent as open_version;
 

@@ -43,7 +43,7 @@ pub(super) struct Editor {
     locked: Option<(Locked, Lines)>,
     others: Option<Others>,
     /// Why it could not be saved.
-    problem: Option<String>,
+    problem: Option<NotSaved>,
     next: Option<Next>,
     /// When the disk was looked at, and how the file was.
     pub(super) looked: Instant,
@@ -101,9 +101,13 @@ impl Editor {
         self.locked.is_none() && self.text != self.saved
     }
 
+    fn uncertain(&self) -> bool {
+        self.problem == Some(NotSaved::Uncertain)
+    }
+
     /// Closing it would lose something: what is written, or the only copy there is of it.
     pub fn unsaved(&self) -> bool {
-        self.written() || (self.locked.is_none() && self.others.is_some())
+        self.uncertain() || self.written() || (self.locked.is_none() && self.others.is_some())
     }
 
     /// Whether it is of these folders, and not of others that there were before.
@@ -120,11 +124,11 @@ impl Editor {
         }
         match self.folder.open_file(&self.path) {
             Ok(file) if file.print == self.print => self.others = None,
-            Ok(file) if !self.written() => self.take(file),
+            Ok(file) if !self.written() && !self.uncertain() => self.take(file),
             Ok(_) => self.others = Some(Others::Changed),
             Err(_) if now.is_none() && self.locked.is_some() => self.next = Some(Next::Close),
             Err(_) if now.is_none() => self.others = Some(Others::Gone),
-            Err(_) if self.written() => self.others = Some(Others::Changed),
+            Err(_) if self.written() || self.uncertain() => self.others = Some(Others::Changed),
             Err(_) => return, // somebody may be writing it: another time
         }
         self.about = now;
@@ -140,9 +144,9 @@ impl Editor {
                 (self.others, self.problem) = (None, None);
                 return true;
             }
-            Err(NotSaved::Changed) => self.others = Some(Others::Changed),
-            Err(NotSaved::Gone) => self.others = Some(Others::Gone),
-            Err(NotSaved::Failed(e)) => (self.others, self.problem) = (None, Some(e)),
+            Err(NotSaved::Changed) => (self.others, self.problem) = (Some(Others::Changed), None),
+            Err(NotSaved::Gone) => (self.others, self.problem) = (Some(Others::Gone), None),
+            Err(e) => (self.others, self.problem) = (None, Some(e)),
         }
         false
     }
@@ -166,16 +170,34 @@ impl Editor {
         }
     }
 
+    // A disk poll cannot confirm publication or cleanup. Keep tracking conflicts
+    // but do not offer to overwrite or discard the draft until review.
+    fn reviewed(&mut self) {
+        self.look();
+        self.problem = None;
+    }
+
     /// What there is to decide, over the text. Returns how much it takes, and whether it was saved.
     fn bar(&mut self, ui: &mut Ui, rect: Rect, lang: Lang) -> (f32, bool) {
-        let text = match (self.others, &self.problem) {
-            (Some(Others::Changed), _) => t(lang, "file_changed").to_string(),
-            (Some(Others::Gone), _) => t(lang, "file_gone").into(),
-            (_, Some(e)) => t(lang, "file_not_saved").replace("{error}", &crate::i18n::reason(lang, e)),
-            _ if self.next.is_some() => t(lang, "file_unsaved").into(),
+        let text = match (self.others, self.problem) {
+            (_, Some(NotSaved::Uncertain)) => t(lang, "file_uncertain"),
+            (Some(Others::Changed), _) => t(lang, "file_changed"),
+            (Some(Others::Gone), _) => t(lang, "file_gone"),
+            (_, Some(NotSaved::CannotOpen)) => t(lang, "file_save_denied"),
+            #[cfg(windows)]
+            (_, Some(NotSaved::Attributes)) => t(lang, "file_save_attributes"),
+            (_, Some(NotSaved::Access)) => t(lang, "file_save_access"),
+            (_, Some(NotSaved::Metadata)) => t(lang, "file_save_metadata"),
+            #[cfg(windows)]
+            (_, Some(NotSaved::Indexing)) => t(lang, "file_save_indexing"),
+            (_, Some(NotSaved::Linked)) => t(lang, "file_locked_linked"),
+            (_, Some(_)) => t(lang, "file_not_saved"),
+            _ if self.next.is_some() => t(lang, "file_unsaved"),
             _ => return (0.0, false),
         };
         let buttons: &[(&str, char)] = match (self.others, self.next.is_some()) {
+            (_, false) if self.uncertain() => &[("file_reviewed", 'r')],
+            (_, true) if self.uncertain() => &[("file_reviewed", 'r'), ("cancel", 'c')],
             (Some(Others::Gone), false) => &[("file_save_again", 's'), ("file_close", 'd')],
             (Some(Others::Changed), false) => &[("file_keep_mine", 's'), ("file_load_new", 'd')],
             (None, false) => &[("file_retry", 's')],
@@ -189,7 +211,7 @@ impl Editor {
         card(false).inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(&mut inner, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
-            let color = if self.problem.is_some() && self.others.is_none() { error_color() } else { fg() };
+            let color = if self.uncertain() || (self.problem.is_some() && self.others.is_none()) { error_color() } else { fg() };
             ui.add(egui::Label::new(RichText::new(text).size(13.0).color(color)).selectable(false).wrap());
             ui.horizontal_wrapped(|ui| {
                 for (key, what) in buttons {
@@ -201,6 +223,7 @@ impl Editor {
         });
         let mut saved = false;
         match done {
+            Some('r') => self.reviewed(),
             Some('s') => saved = self.save(self.others.is_some()),
             Some('d') => self.discard(),
             Some(_) => self.next = None,
@@ -241,8 +264,9 @@ impl Editor {
             right.add(label).on_hover_text(t(lang, hint));
         } else {
             let keys = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
-            let mut save = ctx.input_mut(|i| i.consume_shortcut(&keys)) && dirty;
-            if dirty {
+            let can_save = dirty && !self.uncertain();
+            let mut save = ctx.input_mut(|i| i.consume_shortcut(&keys)) && can_save;
+            if can_save {
                 let hint = if undoable { format!("Ctrl+S\n{}", t(lang, "file_save_hint")) } else { "Ctrl+S".into() };
                 if text_button(&mut right, t(lang, "save"), accent()).on_hover_text(hint).clicked() {
                     save = true;
@@ -305,7 +329,9 @@ impl Editor {
             let out = edit.desired_width(place.width()).min_size(Vec2::new(0.0, list.height())).layouter(&mut layout).show(&mut column);
             if out.response.changed() {
                 fonts_for(&ctx, &self.text);
-                self.problem = None;
+                if !self.uncertain() {
+                    self.problem = None;
+                }
             }
             self.keyboard = out.response.has_focus();
             ui.advance_cursor_after_rect(column.min_rect());
@@ -353,6 +379,120 @@ fn spaces(text: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    // Both tests use the same process-local project name.
+    static PROJECT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn labels(editor: &mut Editor, lang: Lang) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                editor.bar(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(340.0, 400.0)), lang);
+            });
+        });
+        output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(label) => Some(label.galley.text().to_owned()),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn uncertain_after_publication_survives_disk_poll() {
+        let _guard = PROJECT.lock().unwrap();
+        let (folder, path, _project) = crate::folder::tests::editor_project();
+        let mut e = Editor::open(&folder, "README.md", None).unwrap();
+        let original = e.saved.clone();
+        let print = e.print;
+        e.text = "draft".into();
+        // Simulate publication followed by a failed cleanup.
+        std::fs::write(&path, &e.text).unwrap();
+        e.problem = Some(NotSaved::Uncertain);
+        for state in [None, Some(Others::Changed), Some(Others::Gone)] {
+            if state == Some(Others::Gone) {
+                e.next = Some(Next::Open("src/a.rs".into()));
+                std::fs::rename(&path, path.with_extension("moved")).unwrap();
+            }
+            if state.is_some() {
+                e.look();
+                e.look();
+            }
+            assert_eq!(e.others, state);
+            for lang in [Lang::Es, Lang::En] {
+                let shown = labels(&mut e, lang);
+                assert!(shown.iter().any(|s| s == t(lang, "file_uncertain")), "{shown:?}");
+                assert!(shown.iter().any(|s| s == t(lang, "file_reviewed")));
+                assert_eq!(shown.iter().any(|s| s == t(lang, "cancel")), e.next.is_some());
+                for key in ["file_keep_mine", "file_save_again", "file_retry", "file_do_not_save"] {
+                    assert!(!shown.iter().any(|s| s == t(lang, key)));
+                }
+            }
+            assert!(e.unsaved() && e.text == "draft" && e.print == print);
+        }
+        assert!(matches!(e.next, Some(Next::Open(_))));
+        assert!(!path.exists());
+        std::fs::write(&path, "other contents").unwrap();
+        e.text = original;
+        e.look();
+        assert!(e.unsaved() && e.text == e.saved && e.print == print);
+        assert_eq!(e.others, Some(Others::Changed));
+        e.reviewed();
+        assert!(e.unsaved() && matches!(e.next, Some(Next::Open(_))));
+        assert!(labels(&mut e, Lang::Es).iter().any(|s| s == t(Lang::Es, "file_changed")));
+        assert!(!e.save(false));
+        assert_eq!(std::fs::read(&path).unwrap(), b"other contents");
+    }
+
+    #[test]
+    fn save_refusal_keeps_the_draft_and_explains_metadata() {
+        let _guard = PROJECT.lock().unwrap();
+        let (folder, path, _project) = crate::folder::tests::editor_project();
+        #[cfg(windows)]
+        let stream = path.with_file_name("README.md:Zone.Identifier");
+        #[cfg(windows)]
+        std::fs::write(&stream, b"private").unwrap();
+        #[cfg(target_os = "linux")]
+        let file = std::fs::File::open(&path).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            assert_eq!(unsafe { libc::fsetxattr(file.as_raw_fd(), c"user.xdg.origin.url".as_ptr(),
+                b"private".as_ptr().cast(), 7, 0) }, 0);
+        }
+        let mut editor = Editor::open(&folder, "README.md", None).unwrap();
+        let print = editor.print;
+        editor.text = "draft".into();
+        editor.next = Some(Next::Close);
+        for (tool, args) in [
+            ("read_file", r#"{"path":"README.md"}"#),
+            ("write_file", r#"{"path":"README.md","content":"new"}"#),
+            ("replace", r#"{"path":"README.md","old":"Title","new":"New"}"#),
+        ] {
+            let (step, answer) = folder.run(tool, args, &|| false);
+            assert_eq!(step.failed, tool != "read_file");
+            assert!(step.change.is_none() && !answer.contains("private"));
+        }
+        for (over, lang, message) in [(false, Lang::Es, "datos asociados"), (true, Lang::En, "additional data")] {
+            assert!(!editor.save(over));
+            assert!(editor.unsaved() && editor.next.is_some() && editor.print == print);
+            assert_eq!(editor.text, "draft");
+            assert_eq!(std::fs::read(&path).unwrap(), b"# Title\nText\n");
+            #[cfg(windows)]
+            assert_eq!(std::fs::read(&stream).unwrap(), b"private");
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let mut value = [0u8; 7];
+                assert_eq!(unsafe { libc::fgetxattr(file.as_raw_fd(), c"user.xdg.origin.url".as_ptr(),
+                    value.as_mut_ptr().cast(), value.len()) }, 7);
+                assert_eq!(&value, b"private");
+            }
+            let labels = labels(&mut editor, lang);
+            assert!(labels.iter().any(|s| s.contains(message)), "{labels:?}");
+            assert!(labels.iter().all(|s| !s.contains("private")));
+        }
+    }
+
     #[test]
     fn what_the_tab_key_writes() {
         for (text, wide) in [("a\n  b\n    c\n", Some("  ")), ("a\n    b\n        c\n", Some("    ")), ("a\n\tb\n", None), ("a\nb\n", None), ("/*\n * a\n */\n    b\n", Some("    ")), ("", None)] {
