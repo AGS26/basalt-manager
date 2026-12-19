@@ -295,6 +295,17 @@ fn phase_of(h: &Health, prev: Phase, child: bool, exited: bool, recent: bool) ->
     }
 }
 
+fn stop_message(mut text: String, change_not_made: bool, lang: Lang) -> String {
+    if change_not_made {
+        if !text.ends_with('.') {
+            text.push('.');
+        }
+        text.push(' ');
+        text.push_str(t(lang, "change_not_made"));
+    }
+    text
+}
+
 /// A missing PID can also mean that the system could not identify the listener.
 /// Require an explicit refusal on the configured loopback address before reporting an exit.
 fn unconfirmed_unload(cfg: &Config, report: &launcher::StopReport, child_succeeded: bool) -> bool {
@@ -651,7 +662,7 @@ impl Worker {
             launcher::stop_summary(&report, self.lang)
         };
         let failed = self.child.is_some() || report.foreign || report.still_listening;
-        let text = if failed && change { format!("{text} {}", t(self.lang, "change_not_made")) } else { text };
+        let text = stop_message(text, failed && change, self.lang);
         self.update(|s| {
             s.phase = if failed && !exited {
                 Phase::Error
@@ -734,6 +745,18 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_messages_add_one_period_only_when_joining_sentences() {
+        for lang in [Lang::Es, Lang::En] {
+            for key in ["stop_failed", "still_listening", "port_foreign", "unload_unconfirmed"] {
+                let reason = t(lang, key);
+                assert_eq!(stop_message(reason.into(), false, lang), reason);
+                let expected = format!("{}. {}", reason.trim_end_matches('.'), t(lang, "change_not_made"));
+                assert_eq!(stop_message(reason.into(), true, lang), expected);
+            }
+        }
+    }
 
     #[test]
     fn unconfirmed_unload_requires_a_successful_child_exit_and_a_closed_local_port() {
