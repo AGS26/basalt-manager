@@ -1,6 +1,6 @@
 [package]
 name = "magma"
-version = "0.8.6"
+version = "0.8.7"
 edition = "2021"
 description = "Unofficial lightweight desktop app for the Basalt local inference server: installs it, gets models, finds good settings and chats with them."
 license = "GPL-3.0-only"
