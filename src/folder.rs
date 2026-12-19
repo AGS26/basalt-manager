@@ -79,6 +79,7 @@ pub enum Undo {
     Review(String),
 }
 
+#[cfg(test)]
 impl Undo {
     pub fn done(&self) -> bool {
         matches!(self, Self::Restored | Self::Removed | Self::Retained(_))
