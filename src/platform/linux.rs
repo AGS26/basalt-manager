@@ -390,11 +390,20 @@ pub fn local_listener(port: u16, address: std::net::Ipv4Addr) -> Option<u32> {
 }
 
 fn find_listener(port: u16, address: Option<std::net::Ipv4Addr>) -> Option<u32> {
+    let texts: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"].iter().filter_map(|f| std::fs::read_to_string(f).ok()).collect();
+    let inodes = listening_inodes(&texts, port, address)?;
+    if inodes.is_empty() {
+        return None;
+    }
+    socket_owner(&inodes, address.is_some())
+}
+
+/// Sockets listening on `port` in the texts of /proc/net/tcp and tcp6. With `address`, only one IPv4 socket bound to it
+/// or to all interfaces may listen there: anything else gives `None`. The kernel writes those files in pieces while the
+/// table changes, so one read can show a socket twice: it is still one.
+fn listening_inodes(texts: &[String], port: u16, address: Option<std::net::Ipv4Addr>) -> Option<Vec<String>> {
     let mut inodes = vec![];
-    for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(text) = std::fs::read_to_string(file) else {
-            continue;
-        };
+    for text in texts {
         for line in text.lines().skip(1) {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() < 10 || cols[3] != "0A" {
@@ -405,6 +414,10 @@ fn find_listener(port: u16, address: Option<std::net::Ipv4Addr>) -> Option<u32> 
                 .next()
                 .and_then(|h| u16::from_str_radix(h, 16).ok());
             if p == Some(port) {
+                let inode = format!("socket:[{}]", cols[9]);
+                if inodes.contains(&inode) {
+                    continue;
+                }
                 if let Some(addr) = address {
                     // Require one IPv4 socket bound to this address or all interfaces.
                     let (ip, _) = cols[1].split_once(':')?;
@@ -416,14 +429,11 @@ fn find_listener(port: u16, address: Option<std::net::Ipv4Addr>) -> Option<u32> 
                         return None;
                     }
                 }
-                inodes.push(format!("socket:[{}]", cols[9]));
+                inodes.push(inode);
             }
         }
     }
-    if inodes.is_empty() {
-        return None;
-    }
-    socket_owner(&inodes, address.is_some())
+    Some(inodes)
 }
 
 fn socket_owner(inodes: &[String], unique: bool) -> Option<u32> {
@@ -477,24 +487,34 @@ pub fn connection_peer(server: std::net::SocketAddrV4, client: std::net::SocketA
     let endpoint = |addr: std::net::SocketAddrV4| {
         format!("{:08X}:{:04X}", u32::from_ne_bytes(addr.ip().octets()), addr.port())
     };
-    let (local, remote) = (endpoint(server), endpoint(client));
     let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
-    let mut matches = table.lines().skip(1).filter_map(|line| {
+    // The TCP snapshot may precede publication of the accepted socket.
+    let Some(inode) = established_inode(&table, &endpoint(server), &endpoint(client))? else {
+        return Some(super::Peer::AwaitingAccept);
+    };
+    socket_owner(&[format!("socket:[{inode}]")], true).map(super::Peer::Process)
+}
+
+/// Inode of the server side of the established connection `local` ← `remote` in a text of /proc/net/tcp: `Some(None)`
+/// while it is not listed or not accepted yet (inode 0), `None` when the text cannot tell which socket it is.
+/// The kernel writes that file in pieces while the table changes, so one read can show the connection twice, also once
+/// before accept and once after. One connection is one socket: only two different inodes are a doubt.
+fn established_inode<'a>(table: &'a str, local: &str, remote: &str) -> Option<Option<&'a str>> {
+    let matches = table.lines().skip(1).filter_map(|line| {
         let mut fields = line.split_whitespace().skip(1);
         if fields.next()? != local || fields.next()? != remote || fields.next()? != "01" {
             return None;
         }
         fields.nth(5) // inode of the established server socket
     });
-    // The TCP snapshot may precede publication of the accepted socket.
-    let Some(inode) = matches.next() else { return Some(super::Peer::AwaitingAccept) };
-    if matches.next().is_some() {
-        return None;
+    let mut found = None;
+    for inode in matches.filter(|i| *i != "0") {
+        match found {
+            Some(seen) if seen != inode => return None,
+            _ => found = Some(inode),
+        }
     }
-    if inode == "0" {
-        return Some(super::Peer::AwaitingAccept);
-    }
-    socket_owner(&[format!("socket:[{inode}]")], true).map(super::Peer::Process)
+    Some(found)
 }
 
 pub fn local_timestamp() -> (String, String) {
@@ -872,6 +892,51 @@ fn entry(exe: &Path, icon: &Path, place: super::Shortcut) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rows as the kernel writes them (W/run01): 127.0.0.1:36363 listening and its connection from 127.0.0.1:33606.
+    const HEADER: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode";
+    fn row(local: &str, remote: &str, state: &str, inode: &str) -> String {
+        format!("   1: {local} {remote} {state} 00000000:00000000 00:00000000 00000000  1000        0 {inode} 1 0000000000000000 20 0 0 10 -1")
+    }
+    fn table(rows: &[String]) -> String {
+        std::iter::once(HEADER.to_string()).chain(rows.iter().cloned()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The kernel writes /proc/net/tcp in pieces while the table changes: one read can show a socket twice,
+    /// or before accept (inode 0) and after it. Either way it is one socket.
+    #[test]
+    fn a_connection_listed_twice_in_one_read_is_one_socket() {
+        let (server, client) = ("0100007F:8E0D", "0100007F:8346");
+        let established = |inode| row(server, client, "01", inode);
+        let found = |rows: &[String]| established_inode(&table(rows), server, client).map(|i| i.map(str::to_owned));
+        assert_eq!(found(&[]), Some(None));
+        assert_eq!(found(&[established("0")]), Some(None));
+        assert_eq!(found(&[established("616477")]), Some(Some("616477".into())));
+        assert_eq!(found(&[established("616477"), established("616477")]), Some(Some("616477".into())));
+        assert_eq!(found(&[established("0"), established("616477")]), Some(Some("616477".into())));
+        assert_eq!(found(&[established("616477"), established("0")]), Some(Some("616477".into())));
+        assert_eq!(found(&[established("0"), established("0")]), Some(None));
+        // other states and the client side are other sockets
+        assert_eq!(found(&[row(server, client, "06", "0"), row(client, server, "01", "616478"), established("616477")]),
+            Some(Some("616477".into())));
+        // two sockets cannot share one connection: nothing to trust
+        assert_eq!(found(&[established("616477"), established("616999")]), None);
+    }
+
+    #[test]
+    fn a_listener_listed_twice_in_one_read_is_one_socket() {
+        let localhost = std::net::Ipv4Addr::LOCALHOST;
+        let listening = |address: &str, inode| row(&format!("{address}:8E0D"), "00000000:0000", "0A", inode);
+        let found = |rows: &[String], address| listening_inodes(&[table(rows)], 0x8E0D, address);
+        assert_eq!(found(&[listening("0100007F", "616400")], Some(localhost)), Some(vec!["socket:[616400]".into()]));
+        assert_eq!(found(&[listening("0100007F", "616400"), listening("0100007F", "616400")], Some(localhost)),
+            Some(vec!["socket:[616400]".into()]));
+        assert_eq!(found(&[listening("0100007F", "616400"), listening("00000000", "616401")], Some(localhost)), None);
+        assert_eq!(found(&[listening("0200007F", "616400")], Some(localhost)), None);
+        assert_eq!(found(&[listening("0100007F", "616400"), listening("0100007F", "616400")], None),
+            Some(vec!["socket:[616400]".into()]));
+        assert_eq!(found(&[listening("0100007F", "616400"), listening("00000000", "616401")], None).map(|v| v.len()), Some(2));
+    }
 
     #[test]
     fn update_probe_blocks_writes_after_verification() {

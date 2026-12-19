@@ -138,7 +138,13 @@ impl PinnedListener {
         let std::net::SocketAddr::V4(client) = stream.local_addr().ok()? else { return None };
         let until = deadline.min(Instant::now() + Duration::from_millis(500));
         while !cancelled() && Instant::now() < until && self.alive() {
-            match platform::connection_peer(self.address, client)? {
+            // A doubt (a read of the table caught while it changed, or a child of the server between fork and exec)
+            // is read again until the deadline; only an answer for this process lets the stream through.
+            let Some(peer) = platform::connection_peer(self.address, client) else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            match peer {
                 platform::Peer::Process(pid) => {
                     return (pid == self.pid && self.current() && Instant::now() < until && !cancelled()).then_some(stream);
                 }
