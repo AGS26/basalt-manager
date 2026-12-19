@@ -1595,7 +1595,6 @@ impl eframe::App for BasaltApp {
             self.setup_in_main(ctx, &snap);
             return;
         }
-        self.handle_quit(ctx, &snap);
         self.handle_close(ctx, &snap);
         self.follow_shape(ctx);
         if !self.in_tray {
@@ -2055,9 +2054,6 @@ impl BasaltApp {
 
     /// "Quit and stop Basalt": stop, wait and close.
     fn handle_quit(&mut self, ctx: &egui::Context, snap: &Snapshot) {
-        if !self.quitting {
-            return;
-        }
         if snap.phase.active() && self.quit_stops.is_none() {
             self.quit_stops = Some(snap.stops);
             if snap.phase == Phase::Testing {
@@ -2066,8 +2062,18 @@ impl BasaltApp {
                 self.ctrl.send(Cmd::Stop);
             }
         }
-        let stopped_now = self.quit_stops.map_or(true, |n| snap.stops > n);
-        if !snap.phase.active() && stopped_now {
+        if let Some(before) = self.quit_stops {
+            if snap.stops == before {
+                return;
+            }
+            // A poll can already show Running again. The refusal survives that poll.
+            if snap.refused {
+                self.quitting = false;
+                self.quit_stops = None;
+                return;
+            }
+        }
+        if !snap.phase.active() {
             self.allow_close = true;
             super::tray::remove();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2076,11 +2082,16 @@ impl BasaltApp {
 
     /// X: with Basalt running, does what `ui.close_action` says (tray, stop or leave); with Basalt stopped, closes the app.
     fn handle_close(&mut self, ctx: &egui::Context, snap: &Snapshot) {
-        if !ctx.input(|i| i.viewport().close_requested()) || self.allow_close {
+        let close = ctx.input(|i| i.viewport().close_requested());
+        if self.quitting {
+            self.handle_quit(ctx, snap);
+            // An X during the wait belongs to the same request, even on the refusal frame.
+            if close && !self.allow_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
             return;
         }
-        if self.quitting {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose); // waits for the stop to finish
+        if !close || self.allow_close {
             return;
         }
         // with Basalt stopped the X always closes the app, unless it is downloading something
@@ -3372,6 +3383,69 @@ mod tests {
 
     fn context(c: &Config) -> String {
         c.option("context").unwrap().value.clone()
+    }
+
+    /// Run the close handler without closing a real window.
+    fn quit_frame(app: &mut BasaltApp, snap: &Snapshot, x: bool) -> (bool, bool) {
+        use egui::{ViewportCommand, ViewportId};
+        let mut input = egui::RawInput::default();
+        if x {
+            input.viewports.get_mut(&ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+        }
+        let out = app.ctx.clone().run(input, |ctx| app.handle_close(ctx, snap));
+        let commands = &out.viewport_output[&ViewportId::ROOT].commands;
+        (commands.contains(&ViewportCommand::Close), commands.contains(&ViewportCommand::CancelClose))
+    }
+
+    #[test]
+    fn quit_waits_for_test_cancellation() {
+        let mut rig = Rig::new("quit-test");
+        let mut snap = rig.app.ctrl.snapshot();
+        snap.phase = Phase::Testing;
+        rig.app.quitting = true;
+        assert_eq!(quit_frame(&mut rig.app, &snap, false), (false, false));
+        snap.phase = Phase::Stopped;
+        assert_eq!(quit_frame(&mut rig.app, &snap, true), (false, true));
+        snap.stops += 1;
+        assert_eq!(quit_frame(&mut rig.app, &snap, false), (true, false));
+    }
+
+    #[test]
+    fn a_refused_quit_before_the_poll_keeps_the_window_open() {
+        let mut rig = Rig::new("quit-early");
+        let mut snap = rig.app.ctrl.snapshot();
+        rig.app.quitting = true;
+        rig.app.quit_stops = Some(snap.stops);
+        snap.stops += 1;
+        snap.phase = Phase::Error;
+        snap.refused = true;
+        // Even a second X in the frame that receives the refusal must not close the window.
+        assert_eq!(quit_frame(&mut rig.app, &snap, true), (false, true));
+        assert!(!rig.app.allow_close && !rig.app.quitting && rig.app.quit_stops.is_none());
+    }
+
+    #[test]
+    fn a_refused_quit_after_the_poll_allows_a_retry() {
+        let mut rig = Rig::new("quit-late");
+        rig.app.cfg.ui.close_action = "stop".into();
+        let running = rig.app.ctrl.snapshot();
+        assert_eq!(quit_frame(&mut rig.app, &running, true), (false, true));
+        quit_frame(&mut rig.app, &running, false);
+        let refused = rig.wait(|s| s.stops == 1 && s.phase == Phase::Running);
+        assert!(refused.refused);
+        assert_eq!(quit_frame(&mut rig.app, &refused, false), (false, false));
+        assert!(rig.app.can_restart(&refused) && !rig.app.allow_close && rig.app.quit_stops.is_none());
+        assert!(rig.app.ctrl.snapshot().message.unwrap().1.contains(t(Lang::Es, "port_foreign")));
+
+        // Retry with the old refusal still visible. Only the next stop can settle this request.
+        assert_eq!(quit_frame(&mut rig.app, &refused, true), (false, true));
+        rig.server.close();
+        assert_eq!(quit_frame(&mut rig.app, &refused, false), (false, false));
+        assert!(rig.app.quitting && rig.app.quit_stops == Some(1));
+        let done = rig.wait(|s| s.stops == 2);
+        assert!(!done.refused);
+        assert_eq!(quit_frame(&mut rig.app, &done, false), (true, false));
+        assert!(rig.app.allow_close);
     }
 
     #[test]
