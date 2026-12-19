@@ -247,6 +247,7 @@ impl Editor {
     }
 
     /// For `--snapshot`: a save refused for attached data, then Save a copy and where it went.
+    #[cfg(debug_assertions)]
     pub(super) fn demo(&mut self, how: &str, lang: Lang) {
         self.problem = Some(NotSaved::Metadata);
         match how {
