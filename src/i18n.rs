@@ -41,6 +41,8 @@ fn choice_help(lang: Lang, key: &str, value: &str, family: Option<&crate::family
         ("kv", "int8") => ("Guarda datos como enteros de 8 bits para ahorrar memoria.", "Stores data as 8-bit integers to save memory."),
         ("kv", "fp8") => ("Usa números de 8 bits con coma flotante para reducir el consumo de memoria.", "Uses 8-bit floating point numbers to reduce memory use."),
         ("kv", "fp16") => ("Conserva más precisión y ocupa más memoria por token.", "Retains more precision and uses more memory per token."),
+        ("kv", "nvfp4") if family.is_some_and(|f| f.is_muse_glimmer()) =>
+            ("Las capas globales guardan la caché en 4 bits y las de ventana siguen en fp16. Cabe mucho más contexto con poca pérdida de precisión.", "Global layers store the cache in 4 bits and window layers stay in fp16. Fits far more context with little loss of precision."),
         ("kv", "nvfp4" | "q4_0") => ("Comprime a 4 bits. Permite más contexto a costa de precisión.", "Compresses to 4 bits. Makes room for more context at the cost of precision."),
         ("kv", "k8v4") => ("Claves de 8 bits y valores de 4. Mantén toda la caché en la GPU.", "8-bit keys and 4-bit values. Keep the whole cache on the GPU."),
         ("kv", "k8v5") => ("Claves de 8 bits y valores de 5. Formato experimental.", "8-bit keys and 5-bit values. Experimental format."),
@@ -52,12 +54,12 @@ fn choice_help(lang: Lang, key: &str, value: &str, family: Option<&crate::family
         ("ple_io", "ram") => ("Carga toda la tabla en RAM. Evita accesos al disco si hay memoria suficiente.", "Loads the whole table into RAM to avoid disk reads when memory permits."),
         ("gpu_mode", "") => ("Usa una sola GPU.", "Use a single GPU."),
         ("gpu_mode", "peer" | "split") if family.is_some_and(|f| !f.shared_gpu_mode(value)) =>
-            ("Este modelo no admite ese reparto en Basalt 0.9.0.", "This model does not support this layout in Basalt 0.9.0."),
+            ("Este modelo no admite ese reparto.", "This model does not support this layout."),
         ("gpu_mode", "peer") if family.is_some_and(|f| f.dense()) =>
             ("Una segunda tarjeta ayuda con la lectura de textos largos si el modelo lo admite.", "A second card helps process long prompts if the model supports it."),
         ("gpu_mode", "peer") => ("La GPU principal ejecuta el modelo y las demás ayudan con los expertos.", "The main GPU runs the model and the others help with experts."),
         ("gpu_mode", "split") => ("Distribuye las capas entre tarjetas compatibles.", "Divides layers between compatible cards."),
-        ("gpu_mode", "tensor") => ("Divide cada capa entre tarjetas. Basalt 0.9.0 no admite este modo.", "Divides each layer across cards. Basalt 0.9.0 does not support this mode."),
+        ("gpu_mode", "tensor") => ("Divide cada capa entre tarjetas. Ningún modelo lo admite todavía en Basalt.", "Divides each layer across cards. No model supports it in Basalt yet."),
         ("gpu_mode", "pool") => ("Carga una copia por tarjeta para repartir las peticiones.", "Loads a copy on each card to share requests."),
         ("listen", "127.0.0.1") => ("Solo las aplicaciones de este equipo pueden conectarse.", "Only applications on this computer can connect."),
         ("listen", "0.0.0.0") => ("Escucha en todas las interfaces. Configura una clave de API antes de permitir conexiones externas.", "Listens on all interfaces. Set an API key before allowing external connections."),
@@ -178,7 +180,7 @@ mod help_tests {
             ("DeepSeek-V4.1", "DSpark"), ("Inkling-2-Mini", "DSpark"), ("ERNIE-5.5", "DSpark"),
             ("Hy4-flash", "DFly2"), ("Mistral-5-Nano", "MTP"), ("Qwen3.6-35B", "MTP"),
             ("Qwen3.8-FN", "MTP"), ("Qwen3.8-Flash-Next", "MTP"), ("Qwen3.8-27B", "DFlash 2"),
-            ("Qwen4-35B", "DFlash 2"), ("custom", "DFlash 2"), ("Gemma-4-26B", "Assistant"),
+            ("Qwen4-35B", "DFlash 2"), ("custom", "DFlash 2"), ("Muse-Glimmer-1.5-30B", "DFlash 2"), ("Gemma-4-26B", "Assistant"),
         ] {
             c.use_model(&format!("{model}.basalt"));
             for lang in [Lang::Es, Lang::En] {
@@ -215,6 +217,20 @@ mod help_tests {
         let o = c.option("ram_reserve").unwrap();
         let limits = Limits { ram_mib: Some(8192), ..Default::default() };
         assert!(launch_help(Lang::Es, o, &[], c.family(), &limits).contains("4096 MB"));
+        // Basalt 0.10.0: no version named, and Muse Glimmer's own limits
+        let gemma = crate::family::of("Gemma-4-26B.basalt");
+        for lang in [Lang::Es, Lang::En] {
+            for (mode, family) in [("tensor", None), ("peer", gemma), ("split", gemma)] {
+                assert!(!choice_help(lang, "gpu_mode", mode, family).contains("Basalt 0."), "{mode}");
+            }
+        }
+        c.use_model("Muse-Glimmer-1.5-30B-NVFP4.basalt");
+        let modes = help(&c, "gpu_mode", Lang::En);
+        assert!(modes.contains("split") && !modes.contains("peer") && !modes.contains("experts"), "{modes}");
+        assert!(help(&c, "kv", Lang::Es).contains("ventana") && help(&c, "kv", Lang::En).contains("window"));
+        assert!(help(&c, "resident_budget", Lang::En).contains("dense"));
+        let context = help(&c, "context", Lang::En);
+        assert!(context.contains(&crate::config::format_amount("1048576", "tokens")), "{context}");
         c.options.iter_mut().find(|o| o.key == "drafter").unwrap().help = "Custom help".into();
         assert_eq!(help(&c, "drafter", Lang::En), "Custom help");
     }

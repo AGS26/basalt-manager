@@ -2926,7 +2926,7 @@ mod tests {
         let ctx = egui::Context::default();
         load_fonts(&ctx, 0);
         let mut cfg = Config::default();
-        for model in ["Qwen4-35B", "Gemma-4-26B", "Mistral-5-Nano", "custom"] {
+        for model in ["Qwen4-35B", "Gemma-4-26B", "Mistral-5-Nano", "Muse-Glimmer-1.5-30B", "custom"] {
             cfg.use_model(&format!("{model}.basalt"));
             for lang in [Lang::Es, Lang::En] {
                 for o in &cfg.options {

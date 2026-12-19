@@ -1,4 +1,4 @@
-//! What each model Basalt runs accepts, from its documentation (docs/models/index.md and docs/configuration, 0.9.0): the
+//! What each model Basalt runs accepts, from its documentation (docs/models/index.md and docs/configuration, 0.10.0): the
 //! engine refuses to start with a value of another model. A file is recognised by its name; nothing is limited for the
 //! ones that are not here.
 
@@ -73,6 +73,8 @@ const FAMILIES: &[Family] = &[
     family("gemma-4-12b", (12.0, 12.0), &["fp16", "fp8"], K256, &[], "Assistant"),
     family("gemma-4-31b", (30.7, 30.7), &["fp16", "fp8"], K256, DYNAMIC, "Assistant"),
     family("gemma-4-26b", (25.2, 3.8), &["fp16", "fp8"], K256, DYNAMIC, "Assistant"),
+    // Basalt 0.10.0; no memory of its own measured here (a dense 30B does not fit the cards at hand)
+    family("muse-glimmer", (30.0, 30.0), &["fp16", "int8", "fp8", "nvfp4"], M1, DYNAMIC, "DFlash 2"),
 ];
 
 /// `file`: name of the model file, without its folder.
@@ -102,11 +104,12 @@ impl Family {
         self.prefix == "ernie-5.5"
     }
 
-    /// Basalt 0.9 model matrix. A server pool runs independent copies.
+    /// Which multi-card modes the model takes (Basalt's model table, unchanged from 0.9.0 to 0.10.0 but for the new
+    /// models). A server pool runs independent copies.
     pub fn shared_gpu_mode(&self, mode: &str) -> bool {
         match mode {
-            "peer" => !self.prefix.starts_with("gemma-") && self.prefix != "qwen3.6-35b",
-            "split" => self.prefix.starts_with("qwen3.8-") || matches!(self.prefix, "qwen4-35b" | "inkling-2-mini"),
+            "peer" => !self.prefix.starts_with("gemma-") && self.prefix != "qwen3.6-35b" && !self.is_muse_glimmer(),
+            "split" => self.prefix.starts_with("qwen3.8-") || matches!(self.prefix, "qwen4-35b" | "inkling-2-mini" | "muse-glimmer"),
             _ => false,
         }
     }
@@ -119,6 +122,8 @@ impl Family {
         }
         match key {
             "gpu_mode" if self.is_mistral_nano() => matches!(v, "peer" | "pool"),
+            // a dense model has no experts to lend: Basalt refuses peer
+            "gpu_mode" if self.is_muse_glimmer() => matches!(v, "split" | "pool"),
             "kv" => self.kv.contains(&v),
             "context" => v.parse::<u64>().map_or(true, |n| n <= self.max_context),
             "vision" => v == "off" || self.vision.contains(&v) || (self.vision.contains(&"cpu") && v.parse::<u32>().is_ok()),
@@ -132,6 +137,11 @@ impl Family {
 
     pub fn is_mistral_nano(&self) -> bool {
         self.prefix == "mistral-5-nano"
+    }
+
+    /// Its nvfp4 cache is a hybrid: 4 bits in the global layers, fp16 in the window rings.
+    pub fn is_muse_glimmer(&self) -> bool {
+        self.prefix == "muse-glimmer"
     }
 
     /// A good cache format to start with: 8 bits halves the conversation of fp16 at hardly any cost. Not always the default.
@@ -168,6 +178,15 @@ mod tests {
         assert!(!of("Gemma-4-31B-it-NVFP4-F8.basalt").unwrap().accepts("vision", "1"));
         assert!(of("Qwen3.8-FN-UD-IQ1_S.basalt").unwrap().accepts("vision", "1"));
         assert!(of("something-new.basalt").is_none());
+        // Basalt 0.10.0: dense, one drafter, peer refused
+        let muse = of("Muse-Glimmer-1.5-30B-NVFP4.basalt").unwrap();
+        assert!(muse.is_muse_glimmer() && muse.dense() && muse.accepts("context", "1048576") && !muse.accepts("context", "2097152"));
+        assert!(muse.accepts("kv", "fp8") && muse.accepts("kv", "nvfp4") && !muse.accepts("kv", "k8v4") && muse.usual_kv() == "int8");
+        assert!(muse.accepts("drafter", "off") && !muse.accepts("drafter", "mtp") && muse.drafter == "DFlash 2");
+        assert!(muse.accepts("vision", "dynamic") && !muse.accepts("vision", "cpu"));
+        assert!(!muse.accepts("gpu_mode", "peer") && muse.accepts("gpu_mode", "split") && muse.accepts("gpu_mode", "pool"));
+        assert!(!muse.shared_gpu_mode("peer") && muse.shared_gpu_mode("split"));
+        assert!(muse.ignores("ple_io") && muse.ignores("kv_resident") && muse.ignores("profile_save"));
     }
 
     #[test]

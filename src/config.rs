@@ -1121,14 +1121,14 @@ impl Config {
             None => true,
         };
         let mut skipped = vec![];
-        // Keep global GPU preferences intact when switching models.
-        let nano = self.family().filter(|f| f.is_mistral_nano());
+        // Keep global GPU preferences intact when switching models: what these refuse stays saved and is not sent.
+        let strict = self.family().filter(|f| f.is_mistral_nano() || f.is_muse_glimmer());
         for opt in &self.options {
             let value = opt.value.trim();
             if value.is_empty() {
                 continue;
             }
-            if nano.is_some_and(|f| !f.accepts(&opt.key, value)) {
+            if strict.is_some_and(|f| !f.accepts(&opt.key, value)) {
                 skipped.push(opt.key.clone());
                 continue;
             }
@@ -1380,6 +1380,26 @@ mod tests {
         assert_eq!(skipped, ["gpu_mode"]);
         c.use_model("Qwen4-35B-A3B.basalt");
         assert_eq!(arg_value(&c.build_args(None).0, "--gpu-mode"), Some("split"));
+    }
+
+    /// Basalt 0.10.0 refuses peer for Muse Glimmer 1.5 (dense); what the previous model had that it refuses is not sent.
+    #[test]
+    fn muse_glimmer_settings() {
+        let mut c = Config { model: "Qwen4-35B-A3B.basalt".into(), ..Config::default() };
+        for (key, value) in [("kv", "k8v4"), ("drafter", "mtp"), ("gpu_mode", "peer")] {
+            c.set(key, value.into());
+        }
+        c.use_model("Muse-Glimmer-1.5-30B-NVFP4.basalt");
+        assert_eq!(c.choices_for(c.option("drafter").unwrap())[0].label, "DFlash 2");
+        let kv: Vec<_> = c.choices_for(c.option("kv").unwrap()).into_iter().map(|v| v.value).collect();
+        assert!(kv.contains(&"fp8".into()) && kv.contains(&"nvfp4".into()) && !kv.contains(&"k8v4".into()), "{kv:?}");
+        let modes: Vec<_> = c.choices_for(c.option("gpu_mode").unwrap()).into_iter().map(|v| v.value).collect();
+        assert!(!modes.contains(&"peer".into()) && modes.contains(&"split".into()), "{modes:?}");
+        let (args, skipped, _) = c.build_args(None);
+        assert_eq!(arg_value(&args, "--drafter"), None);
+        assert_eq!(arg_value(&args, "--gpu-mode"), None);
+        assert_ne!(arg_value(&args, "--kv"), Some("k8v4"));
+        assert!(skipped.contains(&"gpu_mode".to_string()), "{skipped:?}");
     }
 
     #[test]
