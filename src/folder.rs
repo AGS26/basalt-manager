@@ -2220,9 +2220,9 @@ pub(crate) mod tests {
         std::fs::remove_file(dir.join("original.txt")).unwrap();
     }
 
-    /// The other streams of a file, without its data.
+    /// What else is attached to a file: its streams other than the data on Windows, its xattr names on Linux.
     #[cfg(windows)]
-    fn streams_of(file: &Path) -> Vec<String> {
+    fn attached_of(file: &Path) -> Vec<String> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, WIN32_FIND_STREAM_DATA};
         let name: Vec<_> = file.as_os_str().encode_wide().chain([0]).collect();
@@ -2241,26 +2241,52 @@ pub(crate) mod tests {
             }
         }
         unsafe { FindClose(find) };
+        names.sort();
         names
     }
 
-    #[cfg(windows)]
+    #[cfg(target_os = "linux")]
+    fn attached_of(file: &Path) -> Vec<String> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        let mut list = vec![0u8; 4096];
+        let len = unsafe { libc::listxattr(path.as_ptr(), list.as_mut_ptr().cast(), list.len()) };
+        assert!(len >= 0, "{}", std::io::Error::last_os_error());
+        let mut names: Vec<String> = list[..len as usize].split(|b| *b == 0).filter(|n| !n.is_empty())
+            .map(|n| String::from_utf8_lossy(n).into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// How each system calls the provenance mark, and the name used here for an unknown one.
+    const MARK_NAME: &str = if cfg!(windows) { "Zone.Identifier" } else { "user.xdg.origin.url" };
+    const OTHER_NAME: &str = if cfg!(windows) { "other" } else { "user.f2" };
+
     #[test]
-    fn saves_model_writes_and_undo_keep_the_zone_identifier() {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
-        let marked: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=C:\\downloads\\x.zip\r\n\0";
-        // With and without the indexing exclusion, and an empty mark.
+    fn saves_model_writes_and_undo_keep_the_provenance_mark() {
+        let marked: &[u8] = if cfg!(windows) { b"[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=C:\\downloads\\x.zip\r\n\0" } else { b"https://example.invalid/x.zip" };
+        // With and without the indexing exclusion (Windows), and an empty mark.
         for (excluded, mark) in [(false, marked), (true, marked), (false, &b""[..])] {
-            let p = Place::new("zone-save");
+            if excluded && !cfg!(windows) {
+                continue;
+            }
+            let p = Place::new("mark-save");
             let file = p.0.join("project/README.md");
-            set_indexing_exclusion(file.parent().unwrap(), !excluded);
-            set_indexing_exclusion(&file, excluded);
+            #[cfg(windows)]
+            {
+                set_indexing_exclusion(file.parent().unwrap(), !excluded);
+                set_indexing_exclusion(&file, excluded);
+            }
             set_mark(&file, "Zone.Identifier", Some(mark));
             let check = |text: &str| {
                 assert_eq!(p.get("project/README.md"), text);
                 assert_eq!(mark_of(&file).as_deref(), Some(mark));
-                assert_eq!(file.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED != 0, excluded);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+                    assert_eq!(file.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED != 0, excluded);
+                }
             };
             let f = p.open(true);
             let o = f.open_file("README.md").ok().unwrap();
@@ -2278,38 +2304,43 @@ pub(crate) mod tests {
                 assert!(f.undo(&step).done());
                 check("edited");
             }
-            assert_eq!(streams_of(&file), ["Zone.Identifier"]);
+            assert_eq!(attached_of(&file), [MARK_NAME]);
             let names: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
             assert_eq!(names.len(), 2, "{names:?}");
         }
     }
 
-    #[cfg(windows)]
     #[test]
-    fn saves_still_refuse_other_streams_and_oversized_marks() {
-        let p = Place::new("zone-refuse");
+    fn saves_still_refuse_other_attached_data_and_oversized_marks() {
+        let p = Place::new("mark-refuse");
         let file = p.0.join("project/README.md");
         let f = p.open(true);
         let o = f.open_file("README.md").ok().unwrap();
-        for (stream, value) in [("other", b"x".to_vec()), ("Zone.Identifier", vec![b'a'; crate::platform::MAX_PROVENANCE + 1])] {
-            set_mark(&file, "Zone.Identifier", Some(b"[ZoneTransfer]\r\nZoneId=3\r\n"));
-            set_mark(&file, stream, Some(&value));
-            assert_eq!(f.save_file("README.md", "edited", o.shape, Some(o.print)), Err(NotSaved::Metadata), "{stream}");
+        let mut cases = vec![(OTHER_NAME, b"x".to_vec())];
+        // Linux caps a value at 64 KiB itself.
+        if cfg!(windows) {
+            cases.push(("Zone.Identifier", vec![b'a'; crate::platform::MAX_PROVENANCE + 1]));
+        }
+        for (name, value) in cases {
+            set_mark(&file, "Zone.Identifier", Some(b"mark"));
+            set_mark(&file, if name == OTHER_NAME { "other" } else { name }, Some(&value));
+            assert_eq!(f.save_file("README.md", "edited", o.shape, Some(o.print)), Err(NotSaved::Metadata), "{name}");
             assert_eq!(p.get("project/README.md"), "# Title\nText\n");
-            if stream == "other" {
-                assert_eq!(std::fs::read(format!("{}:other", file.display())).unwrap(), b"x");
+            if name == OTHER_NAME {
+                let mut both = vec![MARK_NAME, OTHER_NAME];
+                both.sort();
+                assert_eq!(attached_of(&file), both);
                 set_mark(&file, "other", None);
             }
         }
     }
 
-    #[cfg(windows)]
     #[test]
-    fn a_zone_identifier_change_during_verification_blocks_replacement() {
-        let p = Place::new("zone-change");
+    fn a_mark_change_during_verification_blocks_replacement() {
+        let p = Place::new("mark-change");
         let file = p.0.join("project/README.md").canonicalize().unwrap();
-        set_mark(&file, "Zone.Identifier", Some(b"[ZoneTransfer]\r\nZoneId=3\r\n"));
-        for later in [Some(&b"[ZoneTransfer]\r\nZoneId=4\r\n"[..]), None] {
+        set_mark(&file, "Zone.Identifier", Some(b"first"));
+        for later in [Some(&b"second"[..]), None] {
             let writer = crate::platform::open_resolved(&file, true).unwrap();
             let result = crate::platform::replace_checked(&file, &writer, b"changed", || {
                 set_mark(&file, "Zone.Identifier", later);
@@ -2320,7 +2351,7 @@ pub(crate) mod tests {
             assert_eq!(p.get("project/README.md"), "# Title\nText\n");
             assert_eq!(mark_of(&file).as_deref(), later);
             assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 2);
-            set_mark(&file, "Zone.Identifier", Some(b"[ZoneTransfer]\r\nZoneId=3\r\n"));
+            set_mark(&file, "Zone.Identifier", Some(b"first"));
         }
     }
 }

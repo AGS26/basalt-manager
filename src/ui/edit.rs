@@ -624,7 +624,7 @@ mod tests {
     fn save_refusal_keeps_the_draft_and_explains_metadata() {
         let _guard = PROJECT.lock().unwrap();
         let (folder, path, _project) = crate::folder::tests::editor_project();
-        // Windows keeps a Zone.Identifier when saving: an unknown stream is still refused.
+        // Saving keeps the provenance mark (Zone.Identifier, user.xdg.origin.url): unknown attached data is still refused.
         #[cfg(windows)]
         let stream = path.with_file_name("README.md:private");
         #[cfg(windows)]
@@ -634,7 +634,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            assert_eq!(unsafe { libc::fsetxattr(file.as_raw_fd(), c"user.xdg.origin.url".as_ptr(),
+            assert_eq!(unsafe { libc::fsetxattr(file.as_raw_fd(), c"user.private".as_ptr(),
                 b"private".as_ptr().cast(), 7, 0) }, 0);
         }
         let mut editor = Editor::open(&folder, "README.md", None).unwrap();
@@ -661,7 +661,7 @@ mod tests {
             {
                 use std::os::fd::AsRawFd;
                 let mut value = [0u8; 7];
-                assert_eq!(unsafe { libc::fgetxattr(file.as_raw_fd(), c"user.xdg.origin.url".as_ptr(),
+                assert_eq!(unsafe { libc::fgetxattr(file.as_raw_fd(), c"user.private".as_ptr(),
                     value.as_mut_ptr().cast(), value.len()) }, 7);
                 assert_eq!(&value, b"private");
             }

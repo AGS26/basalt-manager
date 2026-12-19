@@ -121,6 +121,32 @@ fn origin(file: &File) -> Result<Vec<u8>, NotCopied> {
     Ok(value)
 }
 
+fn not_saved(e: NotCopied) -> NotSaved {
+    if e == NotCopied::Metadata { NotSaved::Metadata } else { NotSaved::Failed }
+}
+
+/// What a replacement keeps: the origin URL. Any other attribute, ACL or label refuses it (R12).
+fn kept_by_replacement(file: &File) -> Result<Option<Vec<u8>>, NotSaved> {
+    let mut mark = None;
+    for name in attribute_names(file).map_err(not_saved)? {
+        if name != ORIGIN.to_bytes() {
+            return Err(NotSaved::Metadata);
+        }
+        mark = Some(origin(file).map_err(not_saved)?);
+    }
+    Ok(mark)
+}
+
+/// Put the origin URL on a file and read it back.
+fn set_origin(file: &File, mark: &[u8]) -> Result<(), NotCopied> {
+    syscall(unsafe { libc::fsetxattr(file.as_raw_fd(), ORIGIN.as_ptr(), mark.as_ptr().cast(), mark.len(), 0) })
+        .map_err(|_| NotCopied::Metadata)?;
+    if origin(file).ok().as_deref() != Some(mark) {
+        return Err(NotCopied::Failed);
+    }
+    Ok(())
+}
+
 /// What a copy of this open file keeps. Any other attribute refuses the copy.
 pub fn copy_carry(original: &File) -> Result<Carry, NotCopied> {
     let mut carry = Carry::default();
@@ -155,11 +181,7 @@ pub fn create_private(path: &Path, bytes: &[u8], carry: &Carry) -> Result<(), No
         return Err(NotCopied::Unsafe);
     }
     if let Some(mark) = &carry.provenance {
-        syscall(unsafe { libc::fsetxattr(new.as_raw_fd(), ORIGIN.as_ptr(), mark.as_ptr().cast(), mark.len(), 0) })
-            .map_err(|_| NotCopied::Metadata)?;
-        if origin(&new).ok().as_ref() != Some(mark) {
-            return Err(NotCopied::Failed);
-        }
+        set_origin(&new, mark)?;
     }
     new.write_all(bytes)?;
     new.sync_all()?;
@@ -205,12 +227,15 @@ pub fn replace_checked(path: &Path, old: &File, bytes: &[u8], verify: impl FnOnc
     if original.uid() != fresh.uid() || original.gid() != fresh.gid() || original.mode() & 0o7000 != 0 {
         return Err(NotSaved::Access);
     }
-    for file in [old, &new] {
-        match unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) } {
-            0 => (),
-            -1 => return Err(NotSaved::Failed),
-            _ => return Err(NotSaved::Metadata),
-        }
+    // Keep the origin URL; refuse any other attribute, ACL or label rather than drop it.
+    let mark = kept_by_replacement(old)?;
+    // Nothing inherited on the fresh file either: an ACL or label there would change access.
+    if !attribute_names(&new).map_err(not_saved)?.is_empty() {
+        return Err(NotSaved::Metadata);
+    }
+    // The unnamed file is 0600 and unreachable until published: the mark goes on before the data.
+    if let Some(mark) = &mark {
+        set_origin(&new, mark).map_err(not_saved)?;
     }
     new.write_all(bytes)?;
     new.set_permissions(original.permissions())?;
@@ -228,6 +253,14 @@ pub fn replace_checked(path: &Path, old: &File, bytes: &[u8], verify: impl FnOnc
         let ready = || {
             check(same(&dir, &name, &original)? && same(&stage, c"entry", &fresh)?)?;
             verify()?;
+            // A mark added, changed or removed meanwhile would be lost or outdated: like any other change by somebody else.
+            if kept_by_replacement(old).ok().as_ref() != Some(&mark) {
+                return Err(NotSaved::Changed);
+            }
+            let names = attribute_names(&new).map_err(not_saved)?;
+            if names != mark.iter().map(|_| ORIGIN.to_bytes().to_vec()).collect::<Vec<_>>() || origin(&new).ok() != mark {
+                return Err(NotSaved::Failed);
+            }
             exchange(&dir, &name, &stage).map_err(NotSaved::from)
         };
         if let Err(e) = ready() {
