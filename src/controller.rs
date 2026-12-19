@@ -60,6 +60,9 @@ pub struct Snapshot {
     pub stopping: Option<launcher::Stopping>,
     /// Counter of completed stops (for "Quit and stop").
     pub stops: u32,
+    /// The last stop was refused: its message stays, also once the server is seen again, until another stop, start or
+    /// test replaces it. A change that waited for that stop is not made.
+    pub refused: bool,
     /// Counter of starts, also of those that failed at once.
     pub starts: u32,
     /// Hardware detected at startup (for Auto's recommendation).
@@ -128,6 +131,9 @@ impl Snapshot {
 pub enum Cmd {
     Start,
     Stop,
+    /// A stop before another model, context or version, which the window makes only if the stop goes well. Until then it
+    /// shows as restarting.
+    Change,
     SetConfig(Config),
     Probe,
     Test,
@@ -193,10 +199,14 @@ impl Controller {
                     s.asked_at = Some(Instant::now());
                     if matches!(s.phase, Phase::Stopped | Phase::Error) {
                         s.message = None; // that of the last time
+                        s.refused = false;
                     }
-                    s.restarting = matches!(s.phase, Phase::Running | Phase::Idle | Phase::Stopping);
+                    // (after a change, the stop has just gone well)
+                    s.restarting = (s.restarting && s.phase == Phase::Stopped)
+                        || matches!(s.phase, Phase::Running | Phase::Idle | Phase::Stopping);
                 }
                 Cmd::Stop => s.restarting = false,
+                Cmd::Change => s.restarting = matches!(s.phase, Phase::Running | Phase::Idle),
                 _ => {}
             }
         }
@@ -343,7 +353,8 @@ impl Worker {
             };
             match rx.recv_timeout(interval) {
                 Ok(Cmd::Start) => self.start(),
-                Ok(Cmd::Stop) => self.stop(),
+                Ok(Cmd::Stop) => self.stop(false),
+                Ok(Cmd::Change) => self.stop(true),
                 Ok(Cmd::Probe) => self.probe(),
                 Ok(Cmd::Test) => self.test(),
                 Ok(Cmd::SetConfig(c)) => {
@@ -440,9 +451,11 @@ impl Worker {
             if phase == Phase::Error && prev == Phase::Starting {
                 s.message = Some((true, launcher::why_it_ended(log_line.as_deref(), lang)));
             }
-            // once loaded, old errors are cleared; notices (skipped flags) stay
+            // once loaded, old errors are cleared; notices (skipped flags) stay, and so does a refused stop: the server
+            // that answers is the one that was not stopped
             if phase == Phase::Running
                 && prev != Phase::Running
+                && !s.refused
                 && s.message.as_ref().map_or(false, |m| m.0)
             {
                 s.message = None;
@@ -570,6 +583,7 @@ impl Worker {
                     s.starts += 1;
                     s.phase = Phase::Starting;
                     s.message = (!notes.is_empty()).then(|| (false, notes.join("\n")));
+                    s.refused = false;
                     s.log_path = Some(started.log);
                 });
             }
@@ -577,17 +591,20 @@ impl Worker {
                 s.starts += 1;
                 s.phase = Phase::Error;
                 s.message = Some((true, e));
+                s.refused = false;
             }),
         }
     }
 
-    fn stop(&mut self) {
+    /// `change`: another model, context or version waits for it; if it is refused, the message says that nothing changed.
+    fn stop(&mut self, change: bool) {
         if self.phase() == Phase::Stopping {
             return;
         }
         self.update(|s| {
             s.phase = Phase::Stopping;
             s.message = None;
+            s.refused = false;
         });
         let cfg = self.cfg();
         let known = self.child.as_ref().map(|c| c.id());
@@ -612,6 +629,7 @@ impl Worker {
             launcher::stop_summary(&report, self.lang)
         };
         let failed = self.child.is_some() || report.foreign || report.still_listening;
+        let text = if failed && change { format!("{text} {}", t(self.lang, "change_not_made")) } else { text };
         self.update(|s| {
             s.phase = if failed {
                 Phase::Error
@@ -619,6 +637,8 @@ impl Worker {
                 Phase::Stopped
             };
             s.message = Some((err, text));
+            s.refused = failed;
+            s.restarting &= !failed;
             s.stopping = None;
             s.status = None;
             s.stops += 1;
@@ -628,7 +648,10 @@ impl Worker {
     fn test(&mut self) {
         let lang = self.lang;
         if self.phase().active() {
-            self.update(|s| s.message = Some((true, t(lang, "test_needs_stop").into())));
+            self.update(|s| {
+                s.message = Some((true, t(lang, "test_needs_stop").into()));
+                s.refused = false;
+            });
             return;
         }
         let cfg = self.cfg();
@@ -650,6 +673,7 @@ impl Worker {
         self.update(|s| {
             s.phase = Phase::Testing;
             s.message = None;
+            s.refused = false;
             s.test = Some((0.0, String::new()));
         });
         let shared = self.shared.clone();

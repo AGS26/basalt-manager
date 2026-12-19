@@ -106,11 +106,15 @@ impl BasaltApp {
         }
     }
 
-    fn go_first(&mut self, first: First, test: bool, snap: &Snapshot) {
-        // the controller does them in order: it stops the old model before it hears of the new one
+    pub(super) fn go_first(&mut self, first: First, test: bool, snap: &Snapshot) {
         if matches!(snap.phase, Phase::Running | Phase::Idle) {
-            self.ctrl.send(Cmd::Stop);
+            return self.stop_then(Change::First(first, test), snap);
         }
+        self.first_change(first, test, snap);
+    }
+
+    /// With Basalt stopped: the model, the context, and the test or the start.
+    pub(super) fn first_change(&mut self, first: First, test: bool, snap: &Snapshot) {
         if let First::Another(path) | First::Chat(path, _) = &first {
             if path.trim() != self.cfg.model.trim() {
                 let pack = crate::memory::read_pack(std::path::Path::new(path));

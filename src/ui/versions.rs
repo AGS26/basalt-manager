@@ -703,22 +703,29 @@ impl BasaltApp {
 
     /// Uses another version; if Basalt is running, it starts again with it.
     fn change_install(&mut self, dir: &std::path::Path, snap: &Snapshot) {
+        if snap.phase.active() && !matches!(snap.phase, Phase::Running | Phase::Idle) {
+            return; // starting, stopping or testing
+        }
+        let Some(runtime) = Env::of(&self.cfg).runtime(&self.cfg, dir) else { return };
+        self.switch_install(dir, &runtime, snap);
+    }
+
+    pub(super) fn switch_install(&mut self, dir: &std::path::Path, runtime: &crate::versions::Runtime, snap: &Snapshot) {
         let up = matches!(snap.phase, Phase::Running | Phase::Idle);
         if snap.phase.active() && !up {
             return; // starting, stopping or testing
         }
-        let Some(runtime) = Env::of(&self.cfg).runtime(&self.cfg, dir) else { return };
-        // the controller does them in order: it stops the old version before it hears of the new one
         if up {
-            self.ctrl.send(Cmd::Stop);
+            return self.stop_then(Change::Install(dir.to_path_buf(), runtime.clone()), snap);
         }
+        self.install_change(dir, runtime);
+    }
+
+    pub(super) fn install_change(&mut self, dir: &std::path::Path, runtime: &crate::versions::Runtime) {
         self.cfg.ui.passed_over = passed_over(&self.versions.state(), dir);
-        self.cfg.use_install(dir, &runtime);
+        self.cfg.use_install(dir, runtime);
         self.edit = None;
         self.save();
-        if up {
-            self.ctrl.send(Cmd::Start);
-        }
     }
 
     /// The version just installed is used at once, if Basalt is stopped and it takes all the settings. If not, it waits in

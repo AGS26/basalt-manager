@@ -115,6 +115,24 @@ impl OwnWindow {
     }
 }
 
+/// A change that needs Basalt stopped first: another model, context or version. It is made only once that stop has gone
+/// well; if the stop is refused, nothing changes (not the file, the controller nor what the windows show) and the refusal
+/// stays in sight.
+struct AfterStop {
+    /// Stops counted when it was asked for: the next one is its own.
+    stops: u32,
+    /// What was seen when it was asked for (the estimates of a new model come from it, as when it was made at once).
+    snap: Snapshot,
+    change: Change,
+}
+
+enum Change {
+    Model(String, Option<crate::memory::Pack>),
+    Chat(String, u64),
+    Install(PathBuf, versions::Runtime),
+    First(first::First, bool),
+}
+
 /// The chat. It stays here when its window closes: the conversation is the same when it opens again.
 struct Chat {
     view: std::sync::Arc<std::sync::Mutex<chat_window::ChatView>>,
@@ -164,6 +182,8 @@ pub struct BasaltApp {
     switching: Option<String>,
     /// What waits for the question of the first start with a model.
     first: Option<first::First>,
+    /// What waits for Basalt to stop.
+    after_stop: Option<AfterStop>,
     /// The test was chosen there: Basalt starts when its results are seen.
     then_start: bool,
     /// The context recommended for the model in this computer.
@@ -358,6 +378,7 @@ impl BasaltApp {
             downloading: None,
             switching: None,
             first: None,
+            after_stop: None,
             then_start: cfg!(debug_assertions) && show_results && std::env::var_os("MAGMA_FIRST_DEMO").is_some(),
             best_context: None,
             limit_for: String::new(),
@@ -1513,6 +1534,8 @@ impl eframe::App for BasaltApp {
         super::pace(ctx);
         self.follow_theme(ctx, frame);
         let snap = self.ctrl.snapshot();
+        // (what it has just asked for is seen at once: no "stopped" between the stop and the start of a change)
+        let snap = if self.settle_change(&snap) { self.ctrl.snapshot() } else { snap };
         debug_log_pointer(ctx);
         // new test result: it becomes Auto's recommendation (saved to the JSON)
         if snap.test_done != self.last_test_done {
@@ -1763,8 +1786,12 @@ impl BasaltApp {
             return self.ask_first(first::First::Chat(path.into(), context));
         }
         if up {
-            self.ctrl.send(Cmd::Stop);
+            return self.stop_then(Change::Chat(path.into(), context), snap);
         }
+        self.chat_change(path, context, snap);
+    }
+
+    fn chat_change(&mut self, path: &str, context: u64, snap: &Snapshot) {
         if path != self.cfg.model.trim() {
             let pack = crate::memory::read_pack(std::path::Path::new(path));
             self.switch_model(path, pack.as_ref(), snap);
@@ -1772,6 +1799,36 @@ impl BasaltApp {
         self.cfg.choose_context(context);
         self.save();
         self.ctrl.send(Cmd::Start);
+    }
+
+    /// Stops Basalt, and makes `change` only if it stops (see `AfterStop`).
+    fn stop_then(&mut self, change: Change, snap: &Snapshot) {
+        self.ctrl.send(Cmd::Change);
+        self.after_stop = Some(AfterStop { stops: snap.stops, snap: snap.clone(), change });
+    }
+
+    /// Once the stop it waited for has ended: the change, if it went well. True if something was done.
+    fn settle_change(&mut self, snap: &Snapshot) -> bool {
+        if self.after_stop.as_ref().is_none_or(|a| snap.stops == a.stops) {
+            return false;
+        }
+        let Some(AfterStop { snap: then, change, .. }) = self.after_stop.take() else { return false };
+        if snap.refused || self.quitting {
+            return false; // the controller keeps the refusal in sight
+        }
+        match change {
+            Change::Model(path, pack) => {
+                self.switch_model(&path, pack.as_ref(), &then);
+                self.ctrl.send(Cmd::Start);
+            }
+            Change::Chat(path, context) => self.chat_change(&path, context, &then),
+            Change::Install(dir, runtime) => {
+                self.install_change(&dir, &runtime);
+                self.ctrl.send(Cmd::Start);
+            }
+            Change::First(first, test) => self.first_change(first, test, &then),
+        }
+        true
     }
 
     /// The level of thinking chosen in the chat is the one it has the next time.
@@ -3072,5 +3129,316 @@ mod tests {
         let mut r = Row::new("resident_budget", "6");
         r.click(Row::bar(1.0));
         assert_eq!(r.option.value, "");
+    }
+
+    /// A server on the configured port that Magma cannot verify as its own: it answers as a Basalt with `old` loaded, so
+    /// every stop is refused (R05).
+    struct Foreign {
+        port: u16,
+        quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Foreign {
+        fn new() -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = quit.clone();
+            let thread = std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mut stream = match socket.accept() {
+                        Ok((s, _)) => s,
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut lines = BufReader::new(&stream).lines();
+                    while let Some(Ok(line)) = lines.next() {
+                        if line.is_empty() {
+                            break;
+                        }
+                    }
+                    let body = r#"{"loaded":true,"model":"old","max_context":32768}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            Foreign { port, quit, thread: Some(thread) }
+        }
+
+        /// Nothing listens on the port any more.
+        fn close(&mut self) {
+            self.quit.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(t) = self.thread.take() {
+                t.join().unwrap();
+            }
+        }
+    }
+
+    impl Drop for Foreign {
+        fn drop(&mut self) {
+            self.close();
+        }
+    }
+
+    /// The main window without a screen, with its settings in a folder of its own and `old.basalt` loaded in a
+    /// foreign server.
+    struct Rig {
+        app: BasaltApp,
+        server: Foreign,
+        root: PathBuf,
+        path: PathBuf,
+    }
+
+    impl Rig {
+        fn new(name: &str) -> Self {
+            let server = Foreign::new();
+            let root = std::env::temp_dir().join(format!("magma-r05-{name}-{}-{}", std::process::id(), server.port));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("basalt-v0.8.0")).unwrap();
+            std::fs::create_dir_all(root.join("basalt-v0.9.0")).unwrap();
+            for model in ["old.basalt", "new.basalt"] {
+                std::fs::write(root.join(model), b"fixture").unwrap();
+            }
+            let mut cfg = Config::default();
+            cfg.basalt_dir = root.join("basalt-v0.8.0").display().to_string();
+            cfg.executable = root.join("basalt-v0.8.0").join("missing-engine").display().to_string();
+            cfg.ui.language = "es".into();
+            cfg.ui.show_memory = false;
+            cfg.ui.show_status = false;
+            cfg.set("port", server.port.to_string());
+            cfg.models_dir = root.display().to_string();
+            cfg.model = root.join("old.basalt").display().to_string();
+            cfg.started.insert("old.basalt".into());
+            cfg.choose_context(32768);
+            cfg.tidy();
+            assert!(!cfg.context_shared);
+            let path = root.join("magma.json");
+            config::save(&path, &cfg).unwrap();
+            let rig = Rig { app: headless(cfg, path.clone()), server, root, path };
+            rig.wait(|s| s.phase == Phase::Running && s.health.model.as_deref() == Some("old"));
+            assert_eq!(platform::listener_pid(rig.server.port), Some(std::process::id()), "the test owns the listener");
+            rig
+        }
+
+        /// Frames of the main window until `done`: what it does with each snapshot, without drawing.
+        fn wait(&self, done: impl Fn(&Snapshot) -> bool) -> Snapshot {
+            let since = Instant::now();
+            loop {
+                let snap = self.app.ctrl.snapshot();
+                if done(&snap) {
+                    return snap;
+                }
+                assert!(since.elapsed() < Duration::from_secs(30), "{:?} {:?}", snap.phase, snap.message);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// Runs the frames until the stop has ended and the next poll has seen the server again.
+        fn after_refusal(&mut self) -> Snapshot {
+            let since = Instant::now();
+            loop {
+                let snap = self.app.ctrl.snapshot();
+                step(&mut self.app, &snap);
+                if snap.stops >= 1 && snap.phase == Phase::Running && waiting(&self.app).is_none() {
+                    break;
+                }
+                assert!(since.elapsed() < Duration::from_secs(30), "{:?} {:?}", snap.phase, snap.message);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // whatever was queued after the stop has been done, and another poll has come
+            std::thread::sleep(Duration::from_millis(2500));
+            let snap = self.app.ctrl.snapshot();
+            step(&mut self.app, &snap);
+            self.app.ctrl.snapshot()
+        }
+
+        fn disk(&self) -> Config {
+            config::load(&self.path).unwrap()
+        }
+
+        /// Nothing changed anywhere, and the refusal is still in sight.
+        fn unchanged(&self, snap: &Snapshot, value: impl Fn(&Config) -> String, before: &str) {
+            assert_eq!(value(&self.disk()), before, "saved");
+            assert_eq!(value(&self.app.cfg), before, "selected");
+            assert_eq!(value(&self.app.ctrl.config()), before, "worker");
+            assert_eq!((snap.phase, snap.starts, snap.health.model.as_deref()), (Phase::Running, 0, Some("old")));
+            let refusal = t(Lang::Es, "port_foreign");
+            assert!(
+                snap.message.as_ref().is_some_and(|(err, text)| *err && text.contains(refusal)),
+                "the refusal stays after the server was seen again: {:?}",
+                snap.message
+            );
+            let said = snap.message.as_ref().map(|m| m.1.as_str()).unwrap_or_default();
+            assert!(said.ends_with(t(Lang::Es, "change_not_made")), "{said}");
+            assert!(snap.refused && !snap.restarting && !snap.asked);
+            assert_eq!(platform::listener_pid(self.server.port), Some(std::process::id()), "same listener");
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.server.close();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn headless(cfg: Config, cfg_path: PathBuf) -> BasaltApp {
+        let notify = || -> std::sync::Arc<dyn Fn() + Send + Sync> { std::sync::Arc::new(|| {}) };
+        let ctrl = Controller::new(cfg.clone(), Lang::from_pref(&cfg.ui.language), notify());
+        BasaltApp {
+            narrow: false,
+            sizes: [None; 2],
+            ctx: egui::Context::default(),
+            ctrl,
+            upd: Updater::new(notify()),
+            cfg_path,
+            lang: Lang::from_pref(&cfg.ui.language),
+            cfg,
+            hwnd: None,
+            translucent: false,
+            icon: None,
+            basalt_icon: None,
+            edit: None,
+            extra_edit: None,
+            settings_h: 0.0,
+            row_gap: 0.0,
+            label_w: 0.0,
+            button_h: BUTTON_H.1,
+            memory_h: 0.0,
+            marks: vec![],
+            tab_h: 0.0,
+            last_learned: 0,
+            installed: None,
+            downloading: None,
+            switching: None,
+            first: None,
+            after_stop: None,
+            then_start: false,
+            best_context: None,
+            limit_for: String::new(),
+            show_notice: false,
+            view_settings: false,
+            tab: SettingsTab::Basalt,
+            quitting: false,
+            quit_stops: None,
+            allow_close: false,
+            in_tray: false,
+            free_memory_at: None,
+            copied: None,
+            save_error: None,
+            snapshot: None,
+            started: Instant::now(),
+            shot_sent: false,
+            last_test_done: 0,
+            results: None,
+            results_snapshot: false,
+            catalog: Catalog::new(notify()),
+            models: None,
+            models_snapshot: false,
+            versions: Versions::new(notify()),
+            versions_view: None,
+            versions_snapshot: false,
+            setup_view: None,
+            setup_run: None,
+            setup_snapshot: false,
+            chat: None,
+            chat_wanted: false,
+            was_loading: false,
+        }
+    }
+
+    /// What the main window does with each snapshot about a change that waits for a stop.
+    fn step(app: &mut BasaltApp, snap: &Snapshot) {
+        app.settle_change(snap);
+    }
+
+    fn waiting(app: &BasaltApp) -> Option<&AfterStop> {
+        app.after_stop.as_ref()
+    }
+
+    fn model(c: &Config) -> String {
+        config::file_name(&c.model).to_string()
+    }
+
+    fn context(c: &Config) -> String {
+        c.option("context").unwrap().value.clone()
+    }
+
+    #[test]
+    fn a_refused_stop_keeps_the_model() {
+        let mut rig = Rig::new("model");
+        let snap = rig.app.ctrl.snapshot();
+        let new = rig.root.join("new.basalt").display().to_string();
+        rig.app.cfg.started.insert("new.basalt".into()); // (no question of the first start)
+        rig.app.change_model(&new, None, &snap);
+        let snap = rig.after_refusal();
+        rig.unchanged(&snap, model, "old.basalt");
+    }
+
+    #[test]
+    fn a_refused_stop_keeps_the_context_of_the_chat() {
+        let mut rig = Rig::new("context");
+        let snap = rig.app.ctrl.snapshot();
+        let old = rig.app.cfg.model.clone();
+        rig.app.use_from_chat(&old, 65536, &snap);
+        let snap = rig.after_refusal();
+        rig.unchanged(&snap, context, "32768");
+    }
+
+    #[test]
+    fn a_refused_stop_keeps_the_version() {
+        let mut rig = Rig::new("version");
+        let snap = rig.app.ctrl.snapshot();
+        let before = rig.app.cfg.basalt_dir.clone();
+        let dir = rig.root.join("basalt-v0.9.0");
+        rig.app.switch_install(&dir, &crate::versions::Runtime::default(), &snap);
+        let snap = rig.after_refusal();
+        rig.unchanged(&snap, |c| c.basalt_dir.clone(), &before);
+    }
+
+    #[test]
+    fn a_refused_stop_keeps_the_model_after_the_first_start_question() {
+        let mut rig = Rig::new("first");
+        let snap = rig.app.ctrl.snapshot();
+        let new = rig.root.join("new.basalt").display().to_string();
+        rig.app.go_first(first::First::Another(new), false, &snap);
+        let snap = rig.after_refusal();
+        rig.unchanged(&snap, model, "old.basalt");
+        assert!(!rig.disk().started.contains("new.basalt"), "not marked as started");
+    }
+
+    #[test]
+    fn a_stop_that_goes_well_changes_the_model_and_starts_it() {
+        let mut rig = Rig::new("stopped");
+        let snap = rig.app.ctrl.snapshot();
+        let new = rig.root.join("new.basalt").display().to_string();
+        rig.app.cfg.started.insert("new.basalt".into());
+        rig.server.close(); // nothing on the port when the stop looks: there is nothing to refuse
+        rig.app.change_model(&new, None, &snap);
+        let since = Instant::now();
+        let snap = loop {
+            let snap = rig.app.ctrl.snapshot();
+            step(&mut rig.app, &snap);
+            if snap.stops >= 1 && snap.starts >= 1 {
+                break snap;
+            }
+            assert!(since.elapsed() < Duration::from_secs(30), "{:?} {:?}", snap.phase, snap.message);
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(model(&rig.disk()), "new.basalt");
+        assert_eq!(model(&rig.app.ctrl.config()), "new.basalt");
+        // (the engine is missing: the start fails, but it was asked for with the new model)
+        assert_eq!(snap.phase, Phase::Error);
+        assert!(!snap.refused && waiting(&rig.app).is_none());
     }
 }

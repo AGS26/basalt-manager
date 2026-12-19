@@ -642,6 +642,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "pf_no_python" => s!("No existe el Python de Basalt", "Basalt's Python not found"),
         "pf_no_model" => s!("No hay modelo configurado", "No model set"),
         "pf_model_missing" => s!("No existe el modelo", "Model file not found"),
+        "change_not_made" => s!("El cambio no se ha hecho.", "The change wasn't made."),
         "port_busy" => s!("El puerto ya está en uso", "The port is already in use"),
         "port_foreign" => s!("Magma no pudo verificar que Basalt escuchara en la dirección y el puerto configurados. Se ha cancelado el cierre.", "Magma couldn't verify that Basalt was listening at the configured address and port. Shutdown was canceled."),
         "skipped" => s!("Omitido (esta versión de Basalt no lo admite)", "Skipped (not supported by this Basalt version)"),
