@@ -476,8 +476,9 @@ fn socket_owner(inodes: &[String], unique: bool) -> Option<u32> {
     owner
 }
 
-/// A parallel test can fork while a fixture owns a socket. Until exec, the child
-/// is a second owner and must cause the same refusal as any other process.
+/// A parallel test can fork while a fixture owns a socket, a lock, a lease or a file open for writing. Until exec, the
+/// child is a second owner and must cause the same refusal as any other process, so a test that checks one of them right
+/// after closing it runs alone in a process of its own.
 #[cfg(test)]
 pub fn run_socket_test_in_child() -> bool {
     const MARKER: &str = "MAGMA_ISOLATED_SOCKET_TEST";
@@ -988,6 +989,7 @@ mod tests {
 
     #[test]
     fn update_probe_blocks_writes_after_verification() {
+        if run_socket_test_in_child() { return; }
         use std::fs::{self, File};
         use std::os::unix::fs::OpenOptionsExt;
         let path = std::env::temp_dir().join(super::super::staging_name());
@@ -1148,6 +1150,7 @@ mod tests {
 
     #[test]
     fn only_one_instance() {
+        if run_socket_test_in_child() { return; }
         let file = std::env::temp_dir().join(format!("magma-lock-{}", std::process::id()));
         let first = lock(&file).unwrap();
         assert!(first.0.is_some() && lock(&file).is_none());
