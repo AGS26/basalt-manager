@@ -2990,6 +2990,25 @@ mod tests {
     use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 
     #[test]
+    fn save_copy_help_fits_in_a_popup() {
+        let ctx = egui::Context::default();
+        load_fonts(&ctx, 0);
+        for lang in [Lang::Es, Lang::En] {
+            let help = t(lang, "file_copy_help");
+            assert!(help.contains("Windows"), "Indexing exclusion is Windows-specific");
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.scope(|ui| {
+                        ui.set_width(300.0);
+                        help_body(ui, t(lang, "file_save_copy"), help);
+                    }).response.rect;
+                    assert!(rect.width() <= 301.0 && rect.height() < 360.0, "{lang:?}: {rect:?}");
+                });
+            });
+        }
+    }
+
+    #[test]
     fn launch_help_fits_in_a_popup() {
         let ctx = egui::Context::default();
         load_fonts(&ctx, 0);
