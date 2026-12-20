@@ -243,7 +243,7 @@ pub struct Request {
 
 impl Request {
     /// One that does not talk to anybody (tests and `--snapshot`).
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     pub fn demo(thoughts: &str, text: &str, prompt: Option<(u64, u64)>) -> Self {
         let first = Instant::now().checked_sub(Duration::from_secs(4)).filter(|_| !thoughts.is_empty());
         let started = first;
