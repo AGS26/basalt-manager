@@ -73,13 +73,80 @@ pub fn part_path(dest: &Path, sha256: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// One lock per destination, independent of the release hash. Keep it through publication
+/// and any immediate use of the downloaded file.
+#[derive(Debug)]
+pub struct Guard {
+    _file: File,
+    #[cfg(target_os = "linux")]
+    created: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(path) = &self.created {
+            if same_file(&self._file, path) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn same_file(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((file.metadata(), path.symlink_metadata()), (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+pub fn lock(dest: &Path) -> Result<Guard, String> {
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(".magma-lock");
+    let path = PathBuf::from(name);
+    let busy = || "download destination busy".to_string();
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+        let file = options.share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(path)
+            .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { busy() } else { e.to_string() })?;
+        Ok(Guard { _file: file })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A crash can leave the name behind. Reuse the kernel lock without deleting a pre-existing file.
+        let (file, created) = match options.open(&path) {
+            Ok(file) => (file, true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let file = OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&path).map_err(|e| e.to_string())?;
+                (file, false)
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        file.try_lock().map_err(|_| busy())?;
+        // The previous owner may have unlinked the name between open and try_lock.
+        if !same_file(&file, &path) {
+            return Err(busy());
+        }
+        Ok(Guard { _file: file, created: created.then_some(path) })
+    }
+}
+
+pub fn is_part(name: &str, dest: &str) -> bool {
+    name.strip_prefix(dest).and_then(|s| s.strip_prefix('.')).and_then(|s| s.strip_suffix(".part"))
+        .is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Deletes the pieces of other versions of the same file.
 fn remove_old_parts(dest: &Path, current: &Path) {
     let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) else { return };
-    let start = format!("{}.", name.to_string_lossy());
+    let Some(name) = name.to_str() else { return };
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let n = e.file_name().to_string_lossy().to_string();
-        if n.starts_with(&start) && n.ends_with(".part") && e.path() != current {
+        if e.file_name().to_str().is_some_and(|n| is_part(n, name)) && e.path() != current {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -90,8 +157,7 @@ fn hex(h: Sha256) -> String {
 }
 
 /// Feeds a file to the hasher and returns its length.
-fn hash_into(path: &Path, h: &mut Sha256, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<u64, Error> {
-    let mut f = File::open(path)?;
+fn hash_into(mut f: &File, h: &mut Sha256, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<u64, Error> {
     let size = f.metadata()?.len();
     let mut buf = vec![0u8; 1 << 20];
     let mut total = 0;
@@ -110,8 +176,13 @@ fn hash_into(path: &Path, h: &mut Sha256, cancel: &AtomicBool, progress: &dyn Fn
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    sha256_open(&file)
+}
+
+pub fn sha256_open(file: &File) -> Result<String, String> {
     let mut h = Sha256::new();
-    match hash_into(path, &mut h, &AtomicBool::new(false), &|_| {}) {
+    match hash_into(file, &mut h, &AtomicBool::new(false), &|_| {}) {
         Ok(_) => Ok(hex(h)),
         Err(Error::Failed(e)) => Err(e),
         Err(Error::Cancelled) => Err("cancelled".into()),
@@ -119,49 +190,55 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 /// Downloads `job`. If `dest` is already there with the right hash, nothing is downloaded. Cancelling or losing the
-/// connection keeps the `.part` file, so the next call goes on from there.
-pub fn fetch(job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<(), Error> {
-    if std::fs::metadata(job.dest).is_ok_and(|m| m.is_file() && m.len() == job.size) {
-        let mut h = Sha256::new();
-        hash_into(job.dest, &mut h, cancel, progress)?;
-        if hex(h) == job.sha256 {
-            progress(Step::Downloading(job.size));
-            return Ok(());
-        }
+/// connection keeps the `.part` file, so the next call goes on from there. Keep the guard
+/// while using the result if another download must not replace it.
+pub fn fetch(job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<Guard, Error> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Error::Cancelled);
+    }
+    let guard = lock(job.dest).map_err(Error::Failed)?;
+    if job.dest.try_exists()? && reuse(job, cancel, progress)? {
+        return Ok(guard);
     }
     let agent = agent().map_err(Error::Failed)?;
     let part = part_path(job.dest, job.sha256);
     remove_old_parts(job.dest, &part);
-    // what is already on the disk is only read once, not on every retry
-    let mut state = Partial::default();
-    if part.is_file() {
-        state.done = hash_into(&part, &mut state.hasher, cancel, progress)?;
-        if state.done > job.size {
+    let mut done = 0;
+    match part.symlink_metadata() {
+        Ok(m) if !m.is_file() => return Err(Error::Failed("invalid download file".into())),
+        Ok(m) if m.len() > job.size => {
             std::fs::remove_file(&part)?;
-            state = Partial::default();
         }
+        Ok(m) => done = m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     let mut failed = 0;
     loop {
-        let before = state.done;
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Error::Cancelled);
+        }
+        let before = done;
         progress(Step::Connecting(before));
-        match transfer(&agent, job, &part, &mut state, cancel, progress) {
-            Ok(()) if hex(std::mem::take(&mut state.hasher)) == job.sha256 => {
-                std::fs::rename(&part, job.dest)?;
-                return Ok(());
-            }
+        match transfer(&agent, job, &part, &mut done, cancel, progress) {
             Ok(()) => {
-                // corrupt data: never resume from it
-                let _ = std::fs::remove_file(&part);
+                if crate::platform::publish_download(&part, job.dest, |file| {
+                    use crate::platform::Publication;
+                    matches_download(file, job, cancel, progress).map(|valid| {
+                        if valid { Publication::Replace } else { Publication::Discard }
+                    })
+                })? {
+                    return Ok(guard);
+                }
                 return Err(Error::Failed("SHA-256 mismatch".into()));
             }
             Err(Attempt::Stop(e)) => return Err(e),
             Err(Attempt::Retry(e)) => {
-                failed = if state.done > before { 1 } else { failed + 1 };
+                failed = if done > before { 1 } else { failed + 1 };
                 if failed >= ATTEMPTS {
                     return Err(Error::Failed(e));
                 }
-                progress(Step::Connecting(state.done));
+                progress(Step::Connecting(done));
             }
         }
         // 1, 2, 4, 8 s, in short steps so that cancelling answers at once
@@ -174,11 +251,35 @@ pub fn fetch(job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<
     }
 }
 
-/// What the `.part` file has.
-#[derive(Default)]
-struct Partial {
-    hasher: Sha256,
-    done: u64,
+/// A stale download can be replaced. If the file changes during verification,
+/// stop instead of trusting or overwriting the new occupant of the path.
+fn reuse(job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<bool, Error> {
+    let before = job.dest.symlink_metadata()?;
+    if !before.is_file() || before.len() != job.size {
+        return Ok(false);
+    }
+    let cached = crate::platform::CheckedDownload::open(job.dest)?;
+    let valid = matches_download(&cached.file, job, cancel, progress)?;
+    if !cached.still_present()? {
+        return Err(Error::Failed("invalid download file".into()));
+    }
+    if !valid {
+        return Ok(false);
+    }
+    progress(Step::Downloading(job.size));
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Error::Cancelled);
+    }
+    if !cached.still_present()? {
+        return Err(Error::Failed("invalid download file".into()));
+    }
+    Ok(true)
+}
+
+pub fn matches_download(file: &File, job: &Job, cancel: &AtomicBool, progress: &dyn Fn(Step)) -> Result<bool, Error> {
+    let mut h = Sha256::new();
+    let size = hash_into(file, &mut h, cancel, progress)?;
+    Ok(size == job.size && hex(h) == job.sha256)
 }
 
 enum Attempt {
@@ -199,16 +300,16 @@ impl From<std::io::Error> for Attempt {
     }
 }
 
-/// One connection: goes on from `state` until the file is complete.
+/// One connection, starting at the last byte count.
 fn transfer(
     agent: &ureq::Agent,
     job: &Job,
     part: &Path,
-    state: &mut Partial,
+    count: &mut u64,
     cancel: &AtomicBool,
     progress: &dyn Fn(Step),
 ) -> Result<(), Attempt> {
-    let done = state.done;
+    let done = *count;
     if done == job.size && done > 0 {
         return Ok(());
     }
@@ -233,25 +334,27 @@ fn transfer(
     let mut file = if done > 0 && resumed {
         OpenOptions::new().append(true).open(part)?
     } else {
-        *state = Partial::default();
-        File::create(part)?
+        *count = 0;
+        if part.try_exists()? {
+            std::fs::remove_file(part)?;
+        }
+        File::create_new(part)?
     };
     let mut body = resp.into_reader();
     let mut buf = vec![0u8; 256 << 10];
-    progress(Step::Downloading(state.done));
-    while state.done < job.size {
+    progress(Step::Downloading(*count));
+    while *count < job.size {
         if cancel.load(Ordering::SeqCst) {
             return Err(Error::Cancelled.into());
         }
         let n = match body.read(&mut buf) {
             Ok(0) => return Err(Attempt::Retry("the connection was closed early".into())),
-            Ok(n) => n.min((job.size - state.done) as usize),
+            Ok(n) => n.min((job.size - *count) as usize),
             Err(e) => return Err(Attempt::Retry(e.to_string())),
         };
         file.write_all(&buf[..n])?;
-        state.hasher.update(&buf[..n]);
-        state.done += n as u64;
-        progress(Step::Downloading(state.done));
+        *count += n as u64;
+        progress(Step::Downloading(*count));
     }
     file.sync_all()?;
     Ok(())
@@ -322,6 +425,183 @@ pub mod tests {
     }
 
     #[test]
+    fn existing_download_must_still_match_at_completion() {
+        let d = dir("reuse");
+        let dest = d.join("existing.bin");
+        let (url, asked) = serve(b"verified".to_vec(), &[]);
+        let job = Job { url: &url, dest: &dest, size: 8, sha256: &sha(b"verified") };
+        let cancel = AtomicBool::new(false);
+        for step in [Step::Checking(8, 8), Step::Downloading(8)] {
+            std::fs::write(&dest, b"verified").unwrap();
+            let other = d.join("other");
+            std::fs::write(&other, b"switched").unwrap();
+            File::options().write(true).open(&other).unwrap()
+                .set_modified(dest.metadata().unwrap().modified().unwrap()).unwrap();
+            let tried = Cell::new(false);
+            let replaced = Cell::new(false);
+            let result = fetch(&job, &cancel, &|s| {
+                if s == step && !tried.replace(true) {
+                    replaced.set(std::fs::rename(&other, &dest).is_ok());
+                }
+            });
+            assert!(tried.get());
+            if replaced.get() {
+                assert!(matches!(result, Err(Error::Failed(_))), "{step:?}");
+                assert_eq!(std::fs::read(&dest).unwrap(), b"switched");
+            } else {
+                result.unwrap();
+                assert_eq!(std::fs::read(&dest).unwrap(), b"verified");
+            }
+            assert!(asked.try_recv().is_err());
+        }
+        std::fs::write(&dest, b"outdated").unwrap();
+        fetch(&job, &cancel, &|_| {}).unwrap();
+        assert_eq!(asked.try_recv(), Ok(0));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"verified");
+        let result = fetch(&job, &cancel, &|s| {
+            if s == Step::Downloading(8) {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"verified");
+        fetch(&job, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert!(asked.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn publication_uses_the_checked_file() {
+        let d = dir("publish");
+        let dest = d.join("f.bin");
+        let hash = sha(b"verified");
+        let job = Job { url: "", dest: &dest, size: 8, sha256: &hash };
+        let part = part_path(&dest, &hash);
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::write(&part, b"verified").unwrap();
+        let time = part.metadata().unwrap().modified().unwrap();
+        let tried = Cell::new(false);
+        let result = fetch(&job, &AtomicBool::new(false), &|s| {
+            if s == Step::Checking(8, 8) && !tried.replace(true) {
+                if part.exists() && std::fs::rename(&part, d.join("saved")).is_err() {
+                    return;
+                }
+                let mut other = File::create_new(&part).unwrap();
+                other.write_all(b"switched").unwrap();
+                other.set_modified(time).unwrap();
+            }
+        });
+        assert!(tried.get());
+        drop(result.unwrap());
+        assert_eq!(std::fs::read(dest).unwrap(), b"verified");
+        if part.exists() {
+            assert_eq!(std::fs::read(part).unwrap(), b"switched");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn failed_publication_keeps_the_verified_part_for_retry() {
+        let d = dir("publish-retry");
+        let dest = d.join("f.bin");
+        let hash = sha(b"verified");
+        let job = Job { url: "", dest: &dest, size: 8, sha256: &hash };
+        let part = part_path(&dest, &hash);
+        let cancel = AtomicBool::new(false);
+        std::fs::write(&part, b"verified").unwrap();
+        let result = fetch(&job, &cancel, &|s| {
+            if s == Step::Checking(8, 8) {
+                std::fs::create_dir(&dest).unwrap();
+            }
+        });
+        assert!(matches!(result, Err(Error::Failed(_))));
+        assert_eq!(std::fs::read(&part).unwrap(), b"verified");
+        std::fs::remove_dir(&dest).unwrap();
+        fetch(&job, &cancel, &|_| {}).unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), b"verified");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn changed_partial_is_not_published() {
+        let (body, d) = (data(), dir("changed-part"));
+        let dest = d.join("f.bin");
+        let (url, asked) = serve(body.clone(), &[]);
+        let hash = sha(&body);
+        let job = Job { url: &url, dest: &dest, size: body.len() as u64, sha256: &hash };
+        let part = part_path(&dest, &hash);
+        std::fs::write(&dest, b"previous").unwrap();
+        std::fs::write(&part, &body[..50_000]).unwrap();
+        let result = fetch(&job, &AtomicBool::new(false), &|s| {
+            if s == Step::Connecting(50_000) {
+                std::fs::write(&part, [3; 50_000]).unwrap();
+            }
+        });
+        assert_eq!(asked.try_recv(), Ok(50_000));
+        assert!(matches!(result, Err(Error::Failed(e)) if e == "SHA-256 mismatch"));
+        assert_eq!(std::fs::read(dest).unwrap(), b"previous");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn competing_download_cannot_remove_an_active_part() {
+        let (body, d) = (data(), dir("competing"));
+        let dest = d.join("f.bin");
+        let (url, asked) = serve(body.clone(), &[]);
+        let hash = sha(&body);
+        let job = Job { url: &url, dest: &dest, size: body.len() as u64, sha256: &hash };
+        let cancel = AtomicBool::new(false);
+        let tried = Cell::new(false);
+        let notes = d.join("f.bin.notes.part");
+        std::fs::write(&notes, b"notes").unwrap();
+        let guard = fetch(&job, &cancel, &|s| {
+            if matches!(s, Step::Downloading(n) if n > 0) && !tried.replace(true) {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        for digest in [&sha(b"other"), &hash] {
+                            let other = Job { sha256: digest, ..job };
+                            let result = fetch(&other, &cancel, &|_| panic!("second writer"));
+                            assert!(matches!(result, Err(Error::Failed(e)) if e == "download destination busy"));
+                        }
+                        lock(&d.join("other.bin")).unwrap();
+                    });
+                });
+            }
+        }).unwrap();
+        assert!(tried.get());
+        assert!(lock(&dest).is_err());
+        drop(guard);
+        lock(&dest).unwrap();
+        assert_eq!(std::fs::read(notes).unwrap(), b"notes");
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [0]);
+        assert_eq!(std::fs::read(dest).unwrap(), body);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn cancelled_verification_resumes_without_another_request() {
+        let (body, d) = (data(), dir("cancel-check"));
+        let dest = d.join("f.bin");
+        let (url, asked) = serve(body.clone(), &[]);
+        let hash = sha(&body);
+        let job = Job { url: &url, dest: &dest, size: body.len() as u64, sha256: &hash };
+        let cancel = AtomicBool::new(false);
+        let result = fetch(&job, &cancel, &|s| {
+            if matches!(s, Step::Checking(..)) {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read(part_path(&dest, &hash)).unwrap(), body);
+        fetch(&job, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), body);
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [0]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn resumes_after_a_cut_and_verifies() {
         let (body, d) = (data(), dir("resume"));
         let dest = d.join("f.bin");
@@ -388,7 +668,7 @@ pub mod tests {
                 cancel.store(true, Ordering::SeqCst)
             }
         });
-        assert_eq!(r, Err(Error::Cancelled));
+        assert!(matches!(r, Err(Error::Cancelled)));
         assert!(!dest.exists() && part_path(&dest, job.sha256).exists());
         let _ = std::fs::remove_dir_all(d);
     }
@@ -407,7 +687,7 @@ pub mod tests {
         };
         let cancel = AtomicBool::new(false);
         let r = fetch(&job, &cancel, &|s| cancel.store(bytes(s) > 10_000_000, Ordering::SeqCst));
-        assert_eq!(r, Err(Error::Cancelled));
+        assert!(matches!(r, Err(Error::Cancelled)));
         let first = Cell::new(None);
         fetch(&job, &AtomicBool::new(false), &|s| {
             if let (None, Step::Downloading(n)) = (first.get(), s) {

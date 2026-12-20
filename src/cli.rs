@@ -160,7 +160,7 @@ pub fn run(args: &[String]) -> i32 {
             if stopped {
                 args = crate::launcher::with_ram_cap(&cfg, args);
             }
-            out(&format!("command:    {}", args.join(" ")));
+            out(&format!("command:    {}", config::diagnostic_command(&args)));
             if !skipped.is_empty() {
                 out(&format!("{}: {}", t(lang, "skipped"), skipped.join(", ")));
             }
@@ -292,7 +292,7 @@ pub fn run(args: &[String]) -> i32 {
                 }
             });
             match result {
-                Ok(dir) => {
+                Ok((dir, _)) => {
                     let version = match &target {
                         versions::Target::Release(r) => r.version,
                         versions::Target::Folder(v, _) => *v,

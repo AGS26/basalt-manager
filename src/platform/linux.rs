@@ -1,8 +1,9 @@
 //! Linux, with what is only for Wayland in `wayland.rs`.
 
-use super::{path_in, wayland, ProcInfo};
+use super::{wayland, ProcInfo};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,119 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const WINDOW_TITLE: &str = "Magma";
+
+/// The caller has already resolved allowed links. Reject new ones in any component.
+pub fn open_resolved(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    let access = if write { libc::O_RDWR } else { libc::O_RDONLY };
+    open_without_links(path, access | libc::O_NONBLOCK)
+}
+
+pub fn open_parent(path: &Path) -> std::io::Result<std::fs::File> {
+    open_without_links(path, libc::O_PATH | libc::O_DIRECTORY)
+}
+
+pub fn list_resolved(path: &Path, limit: usize) -> std::io::Result<Vec<super::FolderEntry>> {
+    let dir = open_parent(path)?;
+    // Keep the descriptor alive while read_dir opens the directory it points to.
+    let entries = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+    entries.take(limit).map(|entry| {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        Ok(super::FolderEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            directory: (!kind.is_symlink()).then(|| kind.is_dir()),
+        })
+    }).collect()
+}
+
+fn open_without_links(path: &Path, flags: i32) -> std::io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (flags | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    let fd = unsafe {
+        libc::syscall(libc::SYS_openat2, libc::AT_FDCWD, path.as_ptr(), &how, std::mem::size_of_val(&how))
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) })
+}
+
+pub(super) fn create_child(parent: &std::fs::File, name: &std::ffi::OsStr, directory: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    let parent = parent.as_raw_fd();
+    let flags = if directory {
+        if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o777) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // A link may have replaced the directory since mkdirat.
+        libc::O_PATH | libc::O_DIRECTORY
+    } else {
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
+    };
+    let fd = unsafe { libc::openat(parent, name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o666 as libc::mode_t) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+pub fn backup_id(file: &std::fs::File) -> std::io::Result<u128> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((u128::from(meta.dev()) << 64) | u128::from(meta.ino()))
+}
+
+pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink() == 1)
+}
+
+// unlinkat cannot require the inode we checked. Keep new files until undo can recover a swapped entry.
+pub const CAN_UNDO_CREATION: bool = false;
+
+pub mod recovery;
+mod replace;
+pub use replace::{copy_carry, create_private, publish_download, replace_checked};
+
+/// Independent of the selected project, portable settings and chat lifetime.
+pub fn recovery_path() -> Option<PathBuf> {
+    dirs::data_dir().filter(|p| p.is_absolute()).map(|p| p.join("magma/recovery"))
+}
+
+/// Inspect the store without creating it or opening any of its contents.
+pub fn recovery_folder(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dir) = open_parent(path) else { return false };
+    let Ok(info) = dir.metadata() else { return false };
+    if info.uid() != unsafe { libc::geteuid() } || info.mode() & 0o777 != 0o700 {
+        return false;
+    }
+    let Ok(mut entries) = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())) else { return false };
+    entries.any(|e| e.is_ok_and(|entry| entry.file_type().is_ok_and(|t| t.is_dir())))
+}
+
+pub fn remove_resolved(_: &Path, _: impl FnOnce(&std::fs::File) -> bool) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Move within the update folder only if the destination is free.
+pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    let result = unsafe {
+        libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE)
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 pub fn no_window(_cmd: &mut Command) {}
 
@@ -52,42 +166,36 @@ pub fn exe_path(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
-/// Does it run something of `dir`? Its executable or, if it is Python, its code: `basalt serve` becomes the Python of its
-/// server (`exec`: `python -m serve.server`, from that folder), which can be anywhere. Only Python, and only with code of
-/// that folder: a terminal opened there, or an editor with one of its files, is not Basalt.
-pub fn runs_from(pid: u32, dir: &Path) -> bool {
-    if dir.as_os_str().is_empty() {
-        return false;
-    }
+/// After exec, /proc shows the system Python. Check both the entry point and the project.
+pub fn python_server(pid: u32, dir: &Path) -> bool {
     let Some(exe) = exe_path(pid) else { return false };
-    // (/proc has the real paths, without symbolic links)
-    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    if path_in(&exe, &dir) {
-        return true;
-    }
-    if !exe.file_name().is_some_and(|n| n.to_string_lossy().starts_with("python")) {
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else { return false };
+    if !name.strip_prefix("python").is_some_and(|v| v.bytes().all(|c| c.is_ascii_digit() || c == b'.')) {
         return false;
     }
-    let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
-    python_code(&line).and_then(|s| cwd.join(s).canonicalize().ok()).is_some_and(|s| path_in(&s, &dir))
+    let Ok(dir) = dir.canonicalize() else { return false };
+    let Ok(cwd) = std::fs::read_link(format!("/proc/{pid}/cwd")) else { return false };
+    let Ok(line) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
+    server_command(&line, &cwd, &dir)
 }
 
-/// What a Python runs, from its command line: its script, or the first folder of its module (`serve` in `-m serve.server`).
-fn python_code(line: &[u8]) -> Option<PathBuf> {
-    let mut args = line.split(|b| *b == 0).skip(1).map(String::from_utf8_lossy);
+fn server_command(line: &[u8], cwd: &Path, dir: &Path) -> bool {
+    let mut args = line.split(|b| *b == 0).skip(1);
     while let Some(a) = args.next() {
-        match a.as_ref() {
-            "-c" | "-" | "" => return None,
-            "-m" => return args.next()?.split('.').next().map(PathBuf::from),
-            "-X" | "-W" => {
+        match a {
+            b"-c" | b"-" | b"" => return false,
+            b"-m" => return args.next() == Some(b"serve.server".as_slice()) && cwd == dir,
+            b"-X" | b"-W" => {
                 args.next();
             }
-            a if a.starts_with('-') => {}
-            a => return Some(a.into()),
+            a if a.starts_with(b"-") => {}
+            a => {
+                use std::os::unix::ffi::OsStrExt;
+                return cwd.join(std::ffi::OsStr::from_bytes(a)) == dir.join("serve/server.py");
+            }
         }
     }
-    None
+    false
 }
 
 pub fn process_alive(pid: u32) -> bool {
@@ -150,7 +258,79 @@ pub fn can_update() -> bool {
     cfg!(target_arch = "x86_64") && image().is_some()
 }
 
-pub fn make_runnable(file: &Path) -> std::io::Result<()> {
+/// How long a lease waits for writers to go before it refuses. A child that another thread of any program has just
+/// forked keeps the file open until it runs its program: a moment, even with the processor busy.
+const LEASE_WAIT: Duration = Duration::from_millis(500);
+
+pub struct CheckedDownload {
+    pub file: std::fs::File,
+    path: PathBuf,
+    original: std::fs::Metadata,
+}
+
+impl CheckedDownload {
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        let file = open_resolved(path, false)?;
+        let original = file.metadata()?;
+        if !original.is_file() || !single_link(&file)? {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        // A read lease refuses existing writers and delays new ones until
+        // close or the kernel's lease break timeout.
+        // Request the normally ignored SIGURG instead of the fatal default SIGIO
+        // for this descriptor only. libc omits F_SETSIG on Linux x86-64.
+        const F_SETSIG: libc::c_int = 10;
+        let fd = file.as_raw_fd();
+        if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // A writer refuses it with EAGAIN: wait a moment for one that is going (see LEASE_WAIT).
+        let until = Instant::now() + LEASE_WAIT;
+        while unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EAGAIN) || Instant::now() >= until {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(Self { file, path: path.into(), original })
+    }
+
+    pub fn command(&self) -> std::io::Result<Command> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let now = self.file.metadata()?;
+        if now.ctime() != self.original.ctime() || now.ctime_nsec() != self.original.ctime_nsec()
+            || !self.still_present()? {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        self.file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        // Keep the descriptor alive in the command. A writer can request a
+        // lease break, so check again in the child immediately before exec.
+        let file = self.file.try_clone()?;
+        let mut cmd = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(file.as_raw_fd(), libc::F_GETLEASE) != libc::F_RDLCK {
+                    return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+                }
+                Ok(())
+            });
+        }
+        Ok(cmd)
+    }
+
+    pub fn still_present(&self) -> std::io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GETLEASE) } != libc::F_RDLCK {
+            return Ok(false);
+        }
+        let now = self.path.symlink_metadata()?;
+        Ok(now.dev() == self.original.dev() && now.ino() == self.original.ino()
+            && now.nlink() == 1 && now.len() == self.original.len() && now.modified()? == self.original.modified()?)
+    }
+}
+
+fn make_runnable(file: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))
 }
@@ -190,17 +370,52 @@ pub fn font_file(name: &str) -> Option<PathBuf> {
     fonts.get(name).cloned()
 }
 
-pub fn kill(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, libc::SIGKILL) == 0 }
+pub struct StopTarget(OwnedFd);
+
+impl StopTarget {
+    pub fn open(pid: u32) -> Option<Self> {
+        // Never fall back to a numeric PID on kernels without pidfds.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        (fd >= 0).then(|| Self(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
+    }
+
+    pub fn alive(&self) -> bool {
+        let mut fd = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut fd, 1, 0) == 0 }
+    }
+
+    pub fn kill(&self) -> bool {
+        unsafe {
+            libc::syscall(libc::SYS_pidfd_send_signal, self.0.as_raw_fd(), libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(), 0u32) == 0
+        }
+    }
 }
 
 /// PID listening on the port: socket inode from /proc/net/tcp{,6}, then a search in /proc/*/fd.
 pub fn listener_pid(port: u16) -> Option<u32> {
+    find_listener(port, None)
+}
+
+pub fn local_listener(port: u16, address: std::net::Ipv4Addr) -> Option<u32> {
+    find_listener(port, Some(address))
+}
+
+fn find_listener(port: u16, address: Option<std::net::Ipv4Addr>) -> Option<u32> {
+    let texts: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"].iter().filter_map(|f| std::fs::read_to_string(f).ok()).collect();
+    let inodes = listening_inodes(&texts, port, address)?;
+    if inodes.is_empty() {
+        return None;
+    }
+    socket_owner(&inodes, address.is_some())
+}
+
+/// Sockets listening on `port` in the texts of /proc/net/tcp and tcp6. With `address`, only one IPv4 socket bound to it
+/// or to all interfaces may listen there: anything else gives `None`. The kernel writes those files in pieces while the
+/// table changes, so one read can show a socket twice: it is still one.
+fn listening_inodes(texts: &[String], port: u16, address: Option<std::net::Ipv4Addr>) -> Option<Vec<String>> {
     let mut inodes = vec![];
-    for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(text) = std::fs::read_to_string(file) else {
-            continue;
-        };
+    for text in texts {
         for line in text.lines().skip(1) {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() < 10 || cols[3] != "0A" {
@@ -211,13 +426,30 @@ pub fn listener_pid(port: u16) -> Option<u32> {
                 .next()
                 .and_then(|h| u16::from_str_radix(h, 16).ok());
             if p == Some(port) {
-                inodes.push(format!("socket:[{}]", cols[9]));
+                let inode = format!("socket:[{}]", cols[9]);
+                if inodes.contains(&inode) {
+                    continue;
+                }
+                if let Some(addr) = address {
+                    // Require one IPv4 socket bound to this address or all interfaces.
+                    let (ip, _) = cols[1].split_once(':')?;
+                    if !inodes.is_empty() || ip.len() != 8 {
+                        return None;
+                    }
+                    let bound = u32::from_str_radix(ip, 16).ok()?;
+                    if bound != 0 && bound.to_ne_bytes() != addr.octets() {
+                        return None;
+                    }
+                }
+                inodes.push(inode);
             }
         }
     }
-    if inodes.is_empty() {
-        return None;
-    }
+    Some(inodes)
+}
+
+fn socket_owner(inodes: &[String], unique: bool) -> Option<u32> {
+    let mut owner = None;
     for e in std::fs::read_dir("/proc").ok()?.flatten() {
         let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
             continue;
@@ -229,12 +461,73 @@ pub fn listener_pid(port: u16) -> Option<u32> {
         {
             if let Ok(target) = std::fs::read_link(fd.path()) {
                 if inodes.iter().any(|i| target.to_string_lossy() == *i) {
-                    return Some(pid);
+                    if !unique {
+                        return Some(pid);
+                    }
+                    if owner.is_some_and(|other| other != pid) {
+                        return None;
+                    }
+                    owner = Some(pid);
+                    break;
                 }
             }
         }
     }
-    None
+    owner
+}
+
+/// A parallel test can fork while a fixture owns a socket, a lock, a lease or a file open for writing. Until exec, the
+/// child is a second owner and must cause the same refusal as any other process, so a test that checks one of them right
+/// after closing it runs alone in a process of its own.
+#[cfg(test)]
+pub fn run_socket_test_in_child() -> bool {
+    const MARKER: &str = "MAGMA_ISOLATED_SOCKET_TEST";
+    let thread = std::thread::current();
+    let name = thread.name().expect("named test thread");
+    if std::env::var(MARKER).as_deref() == Ok(name) {
+        return false;
+    }
+    let output = Command::new(exe_path(std::process::id()).unwrap())
+        .args(["--exact", name])
+        .env(MARKER, name)
+        .output().unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && log.contains("1 passed"), "{log}{}", String::from_utf8_lossy(&output.stderr));
+    true
+}
+
+pub fn connection_peer(server: std::net::SocketAddrV4, client: std::net::SocketAddrV4) -> Option<super::Peer> {
+    let endpoint = |addr: std::net::SocketAddrV4| {
+        format!("{:08X}:{:04X}", u32::from_ne_bytes(addr.ip().octets()), addr.port())
+    };
+    let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    // The TCP snapshot may precede publication of the accepted socket.
+    let Some(inode) = established_inode(&table, &endpoint(server), &endpoint(client))? else {
+        return Some(super::Peer::AwaitingAccept);
+    };
+    socket_owner(&[format!("socket:[{inode}]")], true).map(super::Peer::Process)
+}
+
+/// Inode of the server side of the established connection `local` ← `remote` in a text of /proc/net/tcp: `Some(None)`
+/// while it is not listed or not accepted yet (inode 0), `None` when the text cannot tell which socket it is.
+/// The kernel writes that file in pieces while the table changes, so one read can show the connection twice, also once
+/// before accept and once after. One connection is one socket: only two different inodes are a doubt.
+fn established_inode<'a>(table: &'a str, local: &str, remote: &str) -> Option<Option<&'a str>> {
+    let matches = table.lines().skip(1).filter_map(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        if fields.next()? != local || fields.next()? != remote || fields.next()? != "01" {
+            return None;
+        }
+        fields.nth(5) // inode of the established server socket
+    });
+    let mut found = None;
+    for inode in matches.filter(|i| *i != "0") {
+        match found {
+            Some(seen) if seen != inode => return None,
+            _ => found = Some(inode),
+        }
+    }
+    Some(found)
 }
 
 pub fn local_timestamp() -> (String, String) {
@@ -286,26 +579,38 @@ pub fn disk_free(dir: &std::path::Path) -> Option<u64> {
 }
 
 pub fn map_file(path: &Path) -> Option<&'static [u8]> {
-    map(path).map(|b| &*b)
+    font_bytes(path, None)
 }
 
-/// What is written there stays in the memory of this program: the file does not change.
-fn map(path: &Path) -> Option<&'static mut [u8]> {
-    use std::os::fd::AsRawFd;
-    let file = std::fs::File::open(path).ok()?;
-    let len = usize::try_from(file.metadata().ok()?.len()).ok().filter(|n| *n > 0)?;
-    unsafe {
-        let at = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE, file.as_raw_fd(), 0);
-        (at != libc::MAP_FAILED).then(|| std::slice::from_raw_parts_mut(at as *mut u8, len))
+/// Even a private mapping can raise SIGBUS if the file is truncated. Keep one snapshot
+/// per variant for the life of the app, reused when another script is loaded.
+fn font_bytes(path: &Path, row: Option<(f32, f32)>) -> Option<&'static [u8]> {
+    type Key = (PathBuf, Option<(u32, u32)>);
+    static CACHE: OnceLock<Mutex<HashMap<Key, &'static [u8]>>> = OnceLock::new();
+    let key = (path.to_owned(), row.map(|(a, b)| (a.to_bits(), b.to_bits())));
+    let mut fonts = CACHE.get_or_init(Default::default).lock().ok()?;
+    if let Some(bytes) = fonts.get(&key) {
+        return Some(*bytes);
     }
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len == 0 || len > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = vec![0; len];
+    file.read_exact(&mut bytes).ok()?;
+    if let Some(row) = row {
+        set_row(&mut bytes, row);
+    }
+    let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    fonts.insert(key, bytes);
+    Some(bytes)
 }
 
 /// A font with rows of another height: what they have over and under the line, for letters of size 1. egui takes it from the
 /// font, and it is the only way to change it.
 pub fn map_font(path: &Path, row: (f32, f32)) -> Option<&'static [u8]> {
-    let font = map(path)?;
-    set_row(font, row);
-    Some(font)
+    font_bytes(path, Some(row))
 }
 
 /// If it is not as expected, the font stays as it is.
@@ -601,21 +906,166 @@ fn entry(exe: &Path, icon: &Path, place: super::Shortcut) -> String {
 mod tests {
     use super::*;
 
+    /// Rows as the kernel writes them (W/run01): 127.0.0.1:36363 listening and its connection from 127.0.0.1:33606.
+    const HEADER: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode";
+    fn row(local: &str, remote: &str, state: &str, inode: &str) -> String {
+        format!("   1: {local} {remote} {state} 00000000:00000000 00:00000000 00000000  1000        0 {inode} 1 0000000000000000 20 0 0 10 -1")
+    }
+    fn table(rows: &[String]) -> String {
+        std::iter::once(HEADER.to_string()).chain(rows.iter().cloned()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The kernel writes /proc/net/tcp in pieces while the table changes: one read can show a socket twice,
+    /// or before accept (inode 0) and after it. Either way it is one socket.
     #[test]
-    fn the_code_of_python() {
-        let of = |line: &str| python_code(line.replace(' ', "\0").as_bytes());
-        assert_eq!(of("python3 /b/serve/server.py --port 8080"), Some("/b/serve/server.py".into()));
-        assert_eq!(of("python3 -u -X utf8 -W ignore serve/server.py"), Some("serve/server.py".into()));
-        assert_eq!(of("/b/.venv/bin/python -m serve.server --engine-bin /b/bin/basalt"), Some("serve".into()));
-        assert_eq!((of("python3 -c x /b/a.py"), of("python3"), of("python3 -m")), (None, None, None));
+    fn a_connection_listed_twice_in_one_read_is_one_socket() {
+        let (server, client) = ("0100007F:8E0D", "0100007F:8346");
+        let established = |inode| row(server, client, "01", inode);
+        let found = |rows: &[String]| established_inode(&table(rows), server, client).map(|i| i.map(str::to_owned));
+        assert_eq!(found(&[]), Some(None));
+        assert_eq!(found(&[established("0")]), Some(None));
+        assert_eq!(found(&[established("616477")]), Some(Some("616477".into())));
+        assert_eq!(found(&[established("616477"), established("616477")]), Some(Some("616477".into())));
+        assert_eq!(found(&[established("0"), established("616477")]), Some(Some("616477".into())));
+        assert_eq!(found(&[established("616477"), established("0")]), Some(Some("616477".into())));
+        assert_eq!(found(&[established("0"), established("0")]), Some(None));
+        // other states and the client side are other sockets
+        assert_eq!(found(&[row(server, client, "06", "0"), row(client, server, "01", "616478"), established("616477")]),
+            Some(Some("616477".into())));
+        // two sockets cannot share one connection: nothing to trust
+        assert_eq!(found(&[established("616477"), established("616999")]), None);
     }
 
     #[test]
-    fn what_runs_from_a_folder() {
-        let me = std::process::id();
-        let exe = std::env::current_exe().unwrap();
-        assert!(runs_from(me, exe.parent().unwrap()));
-        assert!(!runs_from(me, Path::new("/nowhere")) && !runs_from(me, Path::new("")));
+    fn a_listener_listed_twice_in_one_read_is_one_socket() {
+        let localhost = std::net::Ipv4Addr::LOCALHOST;
+        let listening = |address: &str, inode| row(&format!("{address}:8E0D"), "00000000:0000", "0A", inode);
+        let found = |rows: &[String], address| listening_inodes(&[table(rows)], 0x8E0D, address);
+        assert_eq!(found(&[listening("0100007F", "616400")], Some(localhost)), Some(vec!["socket:[616400]".into()]));
+        assert_eq!(found(&[listening("0100007F", "616400"), listening("0100007F", "616400")], Some(localhost)),
+            Some(vec!["socket:[616400]".into()]));
+        assert_eq!(found(&[listening("0100007F", "616400"), listening("00000000", "616401")], Some(localhost)), None);
+        assert_eq!(found(&[listening("0200007F", "616400")], Some(localhost)), None);
+        assert_eq!(found(&[listening("0100007F", "616400"), listening("0100007F", "616400")], None),
+            Some(vec!["socket:[616400]".into()]));
+        assert_eq!(found(&[listening("0100007F", "616400"), listening("00000000", "616401")], None).map(|v| v.len()), Some(2));
+    }
+
+    fn write_held_for(path: &Path, held: Duration) -> std::thread::JoinHandle<()> {
+        let writer = std::fs::File::options().write(true).open(path).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(held);
+            drop(writer);
+        })
+    }
+
+    /// A writer that goes soon (W02, W08: a child between fork and exec) does not make the lease fail.
+    #[test]
+    fn the_lease_waits_for_a_writer_that_closes_soon() {
+        let path = std::env::temp_dir().join(super::super::staging_name());
+        std::fs::write(&path, b"verified").unwrap();
+        let writer = write_held_for(&path, Duration::from_millis(50));
+        let checked = CheckedDownload::open(&path);
+        writer.join().unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.err());
+        drop(checked);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// One that stays is refused as before, only later.
+    #[test]
+    fn the_lease_still_refuses_a_writer_that_stays() {
+        let path = std::env::temp_dir().join(super::super::staging_name());
+        std::fs::write(&path, b"verified").unwrap();
+        let writer = write_held_for(&path, LEASE_WAIT + Duration::from_millis(500));
+        let start = Instant::now();
+        let checked = CheckedDownload::open(&path);
+        let waited = start.elapsed();
+        writer.join().unwrap();
+        assert_eq!(checked.err().map(|e| e.kind()), Some(std::io::ErrorKind::WouldBlock));
+        assert!(waited >= LEASE_WAIT && waited < LEASE_WAIT + Duration::from_millis(400), "{waited:?}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn update_probe_blocks_writes_after_verification() {
+        if run_socket_test_in_child() { return; }
+        use std::fs::{self, File};
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(super::super::staging_name());
+        File::create_new(&path).unwrap().write_all(b"verified").unwrap();
+        let writer = || File::options().write(true).custom_flags(libc::O_NONBLOCK).open(&path);
+        let probe = CheckedDownload::open(&path).unwrap();
+        let hash = crate::download::sha256_open(&probe.file).unwrap();
+        let mut cmd = probe.command().unwrap();
+        assert_eq!(writer().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(!probe.still_present().unwrap());
+        assert_eq!(fs::read(cmd.get_program()).unwrap(), b"verified");
+        assert_eq!(crate::download::sha256_file(&path).unwrap(), hash);
+        assert_eq!(cmd.spawn().unwrap_err().raw_os_error(), Some(libc::EBUSY));
+        drop(cmd);
+        drop(probe);
+        let held = writer().unwrap();
+        assert!(CheckedDownload::open(&path).is_err());
+        drop(held);
+        assert!(CheckedDownload::open(&path).is_ok());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn font_survives_file_changes() {
+        use std::fs;
+        if std::env::var_os("MAGMA_FONT_TEST").is_some() {
+            let fonts = eframe::egui::FontDefinitions::default();
+            let original = fonts.font_data.values().max_by_key(|f| f.font.len()).unwrap().font.as_ref();
+            let path = Path::new("font.ttf");
+            let mut file = fs::File::create_new(path).unwrap();
+            assert!(map_file(path).is_none());
+            file.set_len(64 * 1024 * 1024 + 1).unwrap();
+            assert!(map_file(path).is_none());
+            file.set_len(0).unwrap();
+            file.write_all(original).unwrap();
+            let plain = map_file(path).unwrap();
+            let row = (1.079, 0.251);
+            let adjusted = map_font(path, row).unwrap();
+            let mut expected = original.to_vec();
+            set_row(&mut expected, row).unwrap();
+            assert!(fs::read(path).unwrap() == original);
+            fs::File::create_new("other").unwrap();
+            fs::rename("other", path).unwrap();
+            assert!(adjusted == expected);
+            assert!(plain == original);
+            file.set_len(0).unwrap();
+            assert!(adjusted == expected);
+            assert!(plain == original);
+            assert!(std::ptr::eq(map_file(path).unwrap(), plain));
+            assert!(std::ptr::eq(map_font(path, row).unwrap(), adjusted));
+            return;
+        }
+
+        // A truncated file mapping can kill the reader with SIGBUS. Keep it out of the test runner.
+        let dir = std::env::temp_dir().join(format!("magma-font-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let status = Command::new(program_file().unwrap())
+            .args(["--exact", "platform::linux::tests::font_survives_file_changes"])
+            .env("MAGMA_FONT_TEST", "1")
+            .current_dir(&dir)
+            .status().unwrap();
+        fs::remove_file(dir.join("font.ttf")).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    #[test]
+    fn the_code_of_python() {
+        let of = |line: &str, cwd: &str| server_command(line.replace(' ', "\0").as_bytes(), Path::new(cwd), Path::new("/b"));
+        assert!(of("python3 /b/serve/server.py --port 8080", "/tmp"));
+        assert!(of("python3 -u -X utf8 -W ignore serve/server.py", "/b"));
+        assert!(of("/b/.venv/bin/python -m serve.server --engine-bin /b/bin/basalt", "/b"));
+        assert!(!of("python3 -m serve.server", "/other"));
+        for line in ["python3 -m serve.other", "python3 -c x /b/serve/server.py", "python3", "python3 -m", "python3 /b/other.py"] {
+            assert!(!of(line, "/b"));
+        }
     }
 
     /// A process that has ended stays in the list until its parent asks: it does not count.
@@ -700,6 +1150,7 @@ mod tests {
 
     #[test]
     fn only_one_instance() {
+        if run_socket_test_in_child() { return; }
         let file = std::env::temp_dir().join(format!("magma-lock-{}", std::process::id()));
         let first = lock(&file).unwrap();
         assert!(first.0.is_some() && lock(&file).is_none());

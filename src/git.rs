@@ -1,5 +1,5 @@
 //! The git of a folder, through the `git` program of the computer: how it is, starting it, changing the branch and saving
-//! the changes. Only what is inside the folder: it may be a part of something bigger. Nothing here is in the hands of the
+//! the changes. Status and commits cover only the folder. Switching affects the whole repository. Nothing here is in the hands of the
 //! model, which cannot write in `.git` either.
 
 use crate::folder::shown;
@@ -51,8 +51,38 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     Err(if why.trim().is_empty() { text(&out.stdout) } else { why }.trim().to_string())
 }
 
+/// Status can run a clean or long-running process filter to compare a file with
+/// the index. Override the effective drivers for this command only, including
+/// those from included and global config. Never recurse into another config.
+fn status(dir: &Path) -> std::io::Result<std::process::Output> {
+    let config = run(dir, &["config", "--includes", "--null", "--name-only", "--list"])?;
+    if !config.status.success() {
+        return Ok(config);
+    }
+    let mut overrides = Vec::new();
+    for key in config.stdout.split(|&b| b == 0).filter(|k| k.starts_with(b"filter.")) {
+        let key = std::str::from_utf8(key).map_err(std::io::Error::other)?;
+        let value = match key.rsplit_once('.') {
+            Some((_, "clean" | "process")) => "",
+            Some((_, "required")) => "false",
+            _ => continue,
+        };
+        // A subsection containing '=' cannot be passed as a -c key.
+        if key.contains('=') {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        overrides.push(format!("{key}={value}"));
+    }
+    let mut args = Vec::new();
+    for setting in &overrides {
+        args.extend(["-c", setting.as_str()]);
+    }
+    args.extend(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignore-submodules=dirty", "--", "."]);
+    run(dir, &args)
+}
+
 pub fn look(dir: &Path) -> State {
-    let out = match run(dir, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--", "."]) {
+    let out = match status(dir) {
         Ok(out) => out,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return State { kind: Kind::Missing, ..Default::default() },
         Err(e) => return State { kind: Kind::Broken(e.to_string()), ..Default::default() },
@@ -139,9 +169,22 @@ pub fn commit(dir: &Path, message: &str) -> Result<(), String> {
     git(dir, args).map(|_| ())
 }
 
-/// Git refuses if it would lose something that is not in a commit.
-pub fn switch(dir: &Path, branch: &str) -> Result<(), String> {
-    git(dir, &["switch", branch]).map(|_| ())
+#[derive(Debug, PartialEq)]
+pub struct Confirmation {
+    pub branch: String,
+    pub root: String,
+}
+
+/// Return the scope to confirm without switching. Check it again when the user answers.
+pub fn switch(dir: &Path, branch: &str, confirmed: Option<&Confirmation>) -> Result<Option<Confirmation>, String> {
+    if git(dir, &["rev-parse", "--show-prefix"])? != "\n" || confirmed.is_some() {
+        let root = git(dir, &["rev-parse", "--show-toplevel"])?;
+        let request = Confirmation { branch: branch.into(), root: root.strip_suffix('\n').unwrap_or(&root).into() };
+        if confirmed != Some(&request) {
+            return Ok(Some(request));
+        }
+    }
+    git(dir, &["switch", "--", branch]).map(|_| None)
 }
 
 #[cfg(test)]
@@ -169,6 +212,40 @@ mod tests {
         assert_eq!(found, [('M', "src/a b.rs"), ('N', "new.rs"), ('D', "gone.rs"), ('M', "to.rs"), ('!', "both.rs"), ('N', "docs/")]);
         let s = parse("# branch.oid 1234567890abcdef\0# branch.head (detached)\0");
         assert_eq!((s.branch.as_str(), s.detached), ("1234567", true));
+    }
+
+    #[test]
+    fn looking_does_not_run_filters() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("magma-filter-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        if look(&dir).kind == Kind::Missing {
+            std::fs::remove_dir(dir).unwrap();
+            return;
+        }
+        init(&dir, "trunk").unwrap();
+        for (key, value) in [("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] {
+            git(&dir, &["config", key, value]).unwrap();
+        }
+        let marker = dir.join(".git/invoked");
+        let file = dir.join("tracked.txt");
+        std::fs::write(dir.join(".gitattributes"), "*.txt filter=Test.driver\n").unwrap();
+        std::fs::write(&file, "first").unwrap();
+        commit(&dir, "first").unwrap();
+        git(&dir, &["config", "filter.Test.driver.clean", "echo clean >> .git/invoked; cat"]).unwrap();
+        git(&dir, &["config", "filter.Test.driver.required", "true"]).unwrap();
+        // A different size lets Git report the change without reading the file.
+        std::fs::write(&file, "other").unwrap();
+        let state = look(&dir);
+        assert!(!marker.exists());
+        assert_eq!(state.changes, [('M', "tracked.txt".into())]);
+        git(&dir, &["config", "filter.Test.driver.process", "echo process >> .git/invoked; exit 1"]).unwrap();
+        assert_eq!(look(&dir), state);
+        assert!(!marker.exists());
+        git(&dir, &["config", "--unset", "filter.Test.driver.process"]).unwrap();
+        commit(&dir, "second").unwrap();
+        assert!(marker.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// With the git of this computer; without it there is nothing to try.
@@ -209,10 +286,18 @@ mod tests {
         let first = s.branch;
         commit(&dir, "a").unwrap();
         git(&dir, &["branch", "old", "HEAD~2"]).unwrap();
+        let part = dir.join("part");
+        let request = switch(&part, "old", None).unwrap().unwrap();
+        let stale = Confirmation { branch: "old".into(), root: "another repository".into() };
+        assert_eq!(switch(&part, "old", Some(&stale)).unwrap().as_ref(), Some(&request));
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "2");
         put("a.txt", "3");
-        assert!(switch(&dir, "old").is_err() && look(&dir).branch == first);
+        assert!(switch(&dir, "old", None).is_err() && look(&dir).branch == first);
         commit(&dir, "b").unwrap();
-        switch(&dir, "old").unwrap();
+        assert!(switch(&part, "old", Some(&request)).unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "1");
+        assert!(switch(&dir, &first, None).unwrap().is_none());
+        assert!(switch(&dir, "old", None).unwrap().is_none());
         let s = look(&dir);
         assert!(s.branch == "old" && s.branches.len() == 2);
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "1");

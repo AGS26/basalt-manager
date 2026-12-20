@@ -3,6 +3,7 @@
 use super::ProcInfo;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,6 +15,229 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::System::Threading::*;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+mod replace;
+pub use replace::{copy_carry, create_private, publish_download, replace_checked};
+
+/// Compare the open handle with the validated canonical path before reading or replacing.
+pub fn open_resolved(path: &std::path::Path, write: bool) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    if write {
+        use windows_sys::Win32::Storage::FileSystem::*;
+        options.share_mode(FILE_SHARE_READ).access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE);
+    }
+    let file = options.read(true).write(write).open(path)?;
+    check_path(file, path)
+}
+
+pub fn open_parent(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    open_directory(path, windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE)
+}
+
+pub fn open_version(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_TRAVERSE};
+    open_directory(path, FILE_TRAVERSE | DELETE)
+}
+
+pub(super) fn move_version(dir: &std::fs::File, parent: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    replace::rename(dir, parent, name)
+}
+
+fn open_directory(path: &std::path::Path, access: u32) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let dir = std::fs::OpenOptions::new().access_mode(access | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    check_path(dir, path)
+}
+
+pub fn list_resolved(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<super::FolderEntry>> {
+    use std::io::{Error, ErrorKind};
+    use std::mem::offset_of;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let dir = open_directory(path, FILE_LIST_DIRECTORY)?;
+    let mut entries = Vec::new();
+    // Each call continues from the previous batch on this same checked handle.
+    #[repr(align(8))]
+    struct Batch([u8; 16384]);
+    let mut batch = Batch([0; 16384]);
+    while entries.len() < limit {
+        let ok = unsafe {
+            GetFileInformationByHandleEx(dir.as_raw_handle(), FileIdBothDirectoryInfo,
+                batch.0.as_mut_ptr().cast(), batch.0.len() as u32)
+        };
+        if ok == 0 {
+            let e = Error::last_os_error();
+            if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                break;
+            }
+            return Err(e);
+        }
+        let mut record = &batch.0[..];
+        loop {
+            let header = record.first_chunk::<{ std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>() }>().ok_or(ErrorKind::InvalidData)?;
+            // The final field is a variable-length UTF-16 name, measured in bytes.
+            let info = unsafe { header.as_ptr().cast::<FILE_ID_BOTH_DIR_INFO>().read_unaligned() };
+            let start = offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+            let next = info.NextEntryOffset as usize;
+            let end = if next == 0 { record.len() } else { next };
+            let raw = record.get(start..end).and_then(|b| b.get(..info.FileNameLength as usize)).ok_or(ErrorKind::InvalidData)?;
+            if raw.is_empty() || raw.len() % 2 != 0 {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let name = String::from_utf16_lossy(&raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
+            if name != "." && name != ".." {
+                let directory = (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+                    .then(|| info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0);
+                entries.push(super::FolderEntry { name, directory });
+            }
+            if next == 0 || entries.len() == limit {
+                break;
+            }
+            record = &record[next..];
+        }
+    }
+    Ok(entries)
+}
+
+pub(super) fn check_path(file: std::fs::File, path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    // Backup paths can use ordinary drive or UNC spelling. Normalize the spelling
+    // without resolving links again. GetFinalPathNameByHandleW uses verbatim paths.
+    let path = std::path::absolute(path)?;
+    let mut expected = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        match prefix.kind() {
+            std::path::Prefix::UNC(..) => { expected.splice(..2, r"\\?\UNC\".encode_utf16()); }
+            std::path::Prefix::Disk(_) => { expected.splice(..0, r"\\?\".encode_utf16()); }
+            _ => {}
+        }
+    }
+    let mut buffer = vec![0u16; expected.len() + 1];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buffer.as_mut_ptr(), buffer.len() as u32, 0)
+    } as usize;
+    if len == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if len != expected.len() || buffer[..len] != expected {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
+/// FILE_CREATE returns a handle to the new entry and fails if the name is taken.
+pub(super) fn create_child(parent: &std::fs::File, name: &std::ffi::OsStr, directory: bool) -> std::io::Result<std::fs::File> {
+    create_entry(parent, name, directory, false)
+}
+
+fn create_entry(parent: &std::fs::File, name: &std::ffi::OsStr, directory: bool, staging: bool) -> std::io::Result<std::fs::File> {
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
+    let mut wide: Vec<u16> = name.encode_wide().collect();
+    let len = u16::try_from(wide.len() * 2).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let name = UNICODE_STRING { Length: len, MaximumLength: len, Buffer: wide.as_mut_ptr() };
+    let attrs = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: (OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE) as u32,
+        SecurityDescriptor: std::ptr::null_mut(),
+        SecurityQualityOfService: std::ptr::null_mut(),
+    };
+    let (access, kind) = if directory {
+        (FILE_TRAVERSE | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)
+    } else if staging {
+        (FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE, FILE_NON_DIRECTORY_FILE)
+    } else {
+        (FILE_GENERIC_WRITE, FILE_NON_DIRECTORY_FILE)
+    };
+    let mut handle = std::ptr::null_mut();
+    let mut io = std::mem::MaybeUninit::uninit();
+    // The parent and single component stay alive through this synchronous call.
+    let status = unsafe {
+        NtCreateFile(&mut handle, access | SYNCHRONIZE, &attrs, io.as_mut_ptr(), std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL, if staging { 0 } else { FILE_SHARE_READ | FILE_SHARE_WRITE }, FILE_CREATE,
+            kind | FILE_SYNCHRONOUS_IO_NONALERT, std::ptr::null(), 0)
+    };
+    if status < 0 {
+        return Err(std::io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32));
+    }
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+pub fn single_link(file: &std::fs::File) -> std::io::Result<bool> {
+    Ok(file_info(file)?.nNumberOfLinks == 1)
+}
+
+pub fn backup_id(file: &std::fs::File) -> std::io::Result<u128> {
+    let info = file_info(file)?;
+    Ok((u128::from(info.dwVolumeSerialNumber) << 64)
+        | (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow))
+}
+
+fn file_info(file: &std::fs::File) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+pub const CAN_UNDO_CREATION: bool = true;
+
+pub fn recovery_path() -> Option<PathBuf> {
+    None
+}
+
+pub fn recovery_folder(_: &std::path::Path) -> bool {
+    false
+}
+
+/// Check and mark the same file for deletion, excluding writers and renames.
+pub fn remove_resolved(path: &std::path::Path, matches: impl FnOnce(&std::fs::File) -> bool) -> std::io::Result<()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let file = std::fs::OpenOptions::new().access_mode(FILE_GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let file = check_path(file, path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !matches(&file) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    discard(&file)
+}
+
+fn discard(file: &std::fs::File) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfo,
+            std::ptr::from_ref(&disposition).cast(), std::mem::size_of_val(&disposition) as u32)
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Move within the update folder only if the destination is free.
+pub fn rename_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let path = |p: &std::path::Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    // Both paths come from the program path. Omit MOVEFILE_REPLACE_EXISTING.
+    if unsafe { MoveFileExW(path(from).as_ptr(), path(to).as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 fn wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s)
@@ -83,9 +307,58 @@ pub fn exe_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
-/// Is its executable inside `dir`?
-pub fn runs_from(pid: u32, dir: &std::path::Path) -> bool {
-    exe_path(pid).is_some_and(|e| super::path_in(&e, dir))
+/// The venv redirector and the interpreter both carry the server arguments.
+/// Their parent chain must also lead to the configured Basalt executable.
+pub fn python_server(pid: u32, _dir: &std::path::Path) -> bool {
+    let Some(exe) = exe_path(pid) else { return false };
+    if !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("python.exe")) {
+        return false;
+    }
+    command_line(pid).is_some_and(|line| server_command(&line))
+}
+
+fn server_command(line: &str) -> bool {
+    let line = line.trim_start();
+    let args = if let Some(quoted) = line.strip_prefix('"') {
+        quoted.split_once('"')
+    } else {
+        line.split_once(char::is_whitespace)
+    };
+    let Some((_, args)) = args else { return false };
+    let mut args = args.split_whitespace().map(|s| s.trim_matches('"'));
+    args.next() == Some("-m") && args.next() == Some("serve.server")
+}
+
+fn command_line(pid: u32) -> Option<String> {
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
+
+    // A UNICODE_STRING followed by up to 32767 UTF-16 code units. Keep the buffer aligned.
+    let mut buf = vec![0usize; 65536 / size_of::<usize>() + 2];
+    let mut len = 0;
+    let status = unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let status = NtQueryInformationProcess(
+            h, ProcessCommandLineInformation, buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(buf.as_slice()) as u32, &mut len,
+        );
+        CloseHandle(h);
+        status
+    };
+    if status < 0 || (len as usize) < size_of::<UNICODE_STRING>() {
+        return None;
+    }
+    // Validate the returned address before reading any text.
+    let line = unsafe { &*buf.as_ptr().cast::<UNICODE_STRING>() };
+    let offset = (line.Buffer as usize).checked_sub(buf.as_ptr() as usize)?;
+    let end = offset.checked_add(line.Length as usize)?;
+    if offset % 2 != 0 || line.Length % 2 != 0 || end > len as usize || end > std::mem::size_of_val(buf.as_slice()) {
+        return None;
+    }
+    let units = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u16>(), end / 2) };
+    String::from_utf16(&units[offset / 2..]).ok()
 }
 
 /// What finds the libraries of a program besides its own folder.
@@ -109,8 +382,35 @@ pub fn can_update() -> bool {
     cfg!(target_arch = "x86_64")
 }
 
-pub fn make_runnable(_file: &std::path::Path) -> std::io::Result<()> {
-    Ok(())
+pub struct CheckedDownload {
+    pub file: std::fs::File,
+    path: PathBuf,
+    _parent: std::fs::File,
+}
+
+impl CheckedDownload {
+    pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let parent = open_parent(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+        let file = std::fs::File::options().read(true).share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        let file = check_path(file, path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !single_link(&file)? {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Self { file, path: path.into(), _parent: parent })
+    }
+
+    pub fn command(&self) -> std::io::Result<Command> {
+        check_path(self.file.try_clone()?, &self.path)?;
+        Ok(Command::new(&self.path))
+    }
+
+    pub fn still_present(&self) -> std::io::Result<bool> {
+        Ok(check_path(self.file.try_clone()?, &self.path).is_ok())
+    }
 }
 
 /// Name of a Linux, and version of its C library.
@@ -136,20 +436,61 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
-pub fn kill(pid: u32) -> bool {
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if h.is_null() {
-            return false;
-        }
-        let ok = TerminateProcess(h, 1) != 0;
-        CloseHandle(h);
-        ok
+pub struct StopTarget(OwnedHandle);
+
+impl StopTarget {
+    pub fn open(pid: u32) -> Option<Self> {
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+        (!h.is_null()).then(|| Self(unsafe { OwnedHandle::from_raw_handle(h) }))
+    }
+
+    pub fn alive(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
+
+    pub fn kill(&self) -> bool {
+        unsafe { TerminateProcess(self.0.as_raw_handle(), 1) != 0 }
     }
 }
 
 /// PID listening on the TCP port (IPv4).
 pub fn listener_pid(port: u16) -> Option<u32> {
+    find_listener(port, None)
+}
+
+pub fn local_listener(port: u16, address: std::net::Ipv4Addr) -> Option<u32> {
+    find_listener(port, Some(address))
+}
+
+fn find_listener(port: u16, address: Option<std::net::Ipv4Addr>) -> Option<u32> {
+    tcp_rows(TCP_TABLE_OWNER_PID_LISTENER, |rows| {
+        let mut matching = rows.iter().filter(|r| u16::from_be((r.dwLocalPort & 0xffff) as u16) == port);
+        let row = matching.next()?;
+        if let Some(addr) = address {
+            if matching.next().is_some() || (row.dwLocalAddr != 0 && row.dwLocalAddr.to_ne_bytes() != addr.octets()) {
+                return None;
+            }
+        }
+        Some(row.dwOwningPid)
+    })
+}
+
+pub fn connection_peer(server: std::net::SocketAddrV4, client: std::net::SocketAddrV4) -> Option<super::Peer> {
+    let endpoint = |ip: u32, port: u32, addr: std::net::SocketAddrV4| {
+        ip.to_ne_bytes() == addr.ip().octets() && u16::from_be(port as u16) == addr.port()
+    };
+    tcp_rows(TCP_TABLE_OWNER_PID_CONNECTIONS, |rows| {
+        let mut matching = rows.iter().filter(|r| {
+            r.dwState == MIB_TCP_STATE_ESTAB as u32
+                && endpoint(r.dwLocalAddr, r.dwLocalPort, server)
+                && endpoint(r.dwRemoteAddr, r.dwRemotePort, client)
+        });
+        let Some(row) = matching.next() else { return Some(super::Peer::AwaitingAccept) };
+        matching.next().is_none().then_some(super::Peer::Process(row.dwOwningPid))
+    })
+}
+
+fn tcp_rows<T>(class: TCP_TABLE_CLASS, select: impl FnOnce(&[MIB_TCPROW_OWNER_PID]) -> Option<T>) -> Option<T> {
     unsafe {
         let mut size = 0u32;
         let af = windows_sys::Win32::Networking::WinSock::AF_INET as u32;
@@ -158,30 +499,31 @@ pub fn listener_pid(port: u16) -> Option<u32> {
             &mut size,
             0,
             af,
-            TCP_TABLE_OWNER_PID_LISTENER,
+            class,
             0,
         );
         if size == 0 {
             return None;
         }
-        let mut buf = vec![0u8; size as usize + 1024];
-        size = buf.len() as u32;
+        // The IPv4 owner table is a DWORD count followed by DWORD-aligned rows.
+        let mut buf = vec![0u32; (size as usize).div_ceil(4) + 256];
+        size = u32::try_from(buf.len() * 4).ok()?;
         if GetExtendedTcpTable(
             buf.as_mut_ptr() as *mut c_void,
             &mut size,
             0,
             af,
-            TCP_TABLE_OWNER_PID_LISTENER,
+            class,
             0,
         ) != 0
         {
             return None;
         }
-        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-        rows.iter()
-            .find(|r| u16::from_be((r.dwLocalPort & 0xffff) as u16) == port)
-            .map(|r| r.dwOwningPid)
+        let count = buf[0] as usize;
+        if count > std::mem::size_of_val(&buf[1..]) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>() {
+            return None;
+        }
+        select(std::slice::from_raw_parts(buf[1..].as_ptr().cast(), count))
     }
 }
 
@@ -272,6 +614,7 @@ pub fn waits_for_screen() -> bool {
 pub fn copy_text(text: &str) -> bool {
     use windows_sys::Win32::System::DataExchange::*;
     use windows_sys::Win32::System::Memory::*;
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
     let data: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
@@ -280,19 +623,35 @@ pub fn copy_text(text: &str) -> bool {
         EmptyClipboard();
         let bytes = data.len() * 2;
         let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        let mut ok = false;
-        if !mem.is_null() {
-            let p = GlobalLock(mem) as *mut u16;
-            if !p.is_null() {
+        let ok = !mem.is_null() && transfer_clipboard(
+            || {
+                let p = GlobalLock(mem) as *mut u16;
+                if p.is_null() {
+                    return false;
+                }
                 std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
                 GlobalUnlock(mem);
-                ok = !SetClipboardData(windows_sys::Win32::System::Ole::CF_UNICODETEXT as u32, mem)
-                    .is_null();
-            }
-        }
+                true
+            },
+            || !SetClipboardData(CF_UNICODETEXT as u32, mem).is_null(),
+            || { GlobalFree(mem); },
+        );
         CloseClipboard();
         ok
     }
+}
+
+fn transfer_clipboard(
+    fill: impl FnOnce() -> bool,
+    publish: impl FnOnce() -> bool,
+    free: impl FnOnce(),
+) -> bool {
+    // Windows takes ownership only when SetClipboardData succeeds.
+    let transferred = fill() && publish();
+    if !transferred {
+        free();
+    }
+    transferred
 }
 
 /// Runs `read` with the data of the clipboard in that format.
@@ -772,6 +1131,35 @@ fn link(file: &std::path::Path, to: &std::path::Path, arguments: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_frees_only_untransferred_memory() {
+        for (locked, accepted) in [(false, false), (true, false), (true, true)] {
+            let mut published = false;
+            let mut freed = false;
+            let ok = transfer_clipboard(
+                || locked,
+                || {
+                    published = true;
+                    accepted
+                },
+                || freed = true,
+            );
+            assert_eq!(published, locked);
+            assert_eq!(ok, accepted);
+            assert_eq!(freed, !accepted, "locked={locked}, accepted={accepted}");
+        }
+    }
+
+    #[test]
+    fn only_the_server_command_matches() {
+        let line = command_line(std::process::id()).unwrap();
+        assert!(line.contains("Magma"));
+        assert!(!server_command(&line));
+        assert!(server_command(r#""C:\Program Files\python.exe" -m serve.server --port 8080"#));
+        assert!(!server_command("python.exe other.py -m serve.server"));
+        assert!(!server_command("python.exe -m serve.other"));
+    }
 
     #[test]
     fn the_folder_of_the_camera_before_the_first_photo() {

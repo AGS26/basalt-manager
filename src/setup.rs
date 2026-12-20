@@ -311,7 +311,7 @@ fn model_files(dir: &Path, names: &[String]) -> Vec<PathBuf> {
     names
         .iter()
         .flat_map(|m| {
-            let parts: Vec<PathBuf> = all.iter().filter(|p| name(p).starts_with(&format!("{m}.")) && name(p).ends_with(".part")).cloned().collect();
+            let parts: Vec<PathBuf> = all.iter().filter(|p| crate::download::is_part(&name(p), m)).cloned().collect();
             if parts.is_empty() { all.iter().filter(|p| name(p) == *m).cloned().collect() } else { parts }
         })
         .collect()
@@ -330,8 +330,16 @@ pub fn undo(cfg: &Config) -> Result<Config, String> {
     let home = PathBuf::from(&cfg.setup.folder);
     let there = at(cfg, &home);
     let (models, logs) = (there.models_dir(), there.log_dir());
-    for f in model_files(&models, &cfg.setup.new_models) {
-        std::fs::remove_file(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+    if models.is_dir() {
+        let mut guards = Vec::new();
+        for name in &cfg.setup.new_models {
+            if Path::new(name).file_name().is_some_and(|n| n == name.as_str()) {
+                guards.push(crate::download::lock(&models.join(name))?);
+            }
+        }
+        for f in model_files(&models, &cfg.setup.new_models) {
+            std::fs::remove_file(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
     }
     let mut c = cfg.clone();
     if !c.model.trim().is_empty() && !Path::new(c.model.trim()).is_file() && c.setup.new_models.contains(&crate::config::file_name(&c.model)) {
@@ -503,6 +511,7 @@ mod tests {
         // half way: Basalt is there, the model is not complete
         let exe = if cfg!(windows) { "basalt.exe" } else { "basalt" };
         write(&format!("basalt-v0.7.3-windows-x64/bin/{exe}"));
+        versions::Env::of(&cfg).writable().unwrap();
         write("env/cuda/a.dll");
         write("models/New.basalt.abababab.part");
         write("logs/basalt-1.log");
@@ -513,12 +522,21 @@ mod tests {
         let again = begin(&half, &home, "Other.basalt", Local::Ready);
         assert!(again.new_basalt && again.new_models == ["New.basalt"] && again.model == "Other.basalt");
         assert_eq!(downloaded(&half), 15);
+        let guard = crate::download::lock(&home.join("models/New.basalt")).unwrap();
+        assert!(undo(&half).is_err());
+        assert_eq!(downloaded(&half), 15);
+        drop(guard);
         let after = undo(&half).unwrap();
         assert!(after.basalt_dir.is_empty() && after.python.is_empty() && after.log_dir.is_empty() && after.setup == SetupCfg::default());
         let mut left: Vec<String> = std::fs::read_dir(&home).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         left.sort();
         assert_eq!(left, ["models", "notes.txt"]);
         assert!(home.join("models/Other.basalt").is_file() && !home.join("models/New.basalt.abababab.part").exists());
+
+        // An unrelated environment can appear between choosing the folder and cancelling.
+        write("env/tmp/user");
+        undo(&cfg).unwrap();
+        assert_eq!(std::fs::read(home.join("env/tmp/user")).unwrap(), b"12345");
 
         // where there was a Basalt, only the model goes
         write(&format!("basalt-v0.7.3-windows-x64/bin/{exe}"));

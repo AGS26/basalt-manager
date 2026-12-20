@@ -5,6 +5,9 @@ use crate::config::{Config, StatusField};
 use serde_json::Value;
 use std::time::Duration;
 
+mod local;
+pub(crate) use local::{answer_now, chat_stream, unload};
+
 #[derive(Clone, Debug, Default)]
 pub struct Health {
     /// Something answers HTTP on the port.
@@ -27,14 +30,6 @@ impl Health {
 
 fn agent(timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(timeout).build()
-}
-
-/// Adds the API key when one is configured (with a key, Basalt refuses /v1/* requests without it).
-pub fn with_key(cfg: &Config, req: ureq::Request) -> ureq::Request {
-    match cfg.api_key() {
-        Some(k) => req.set("Authorization", &format!("Bearer {k}")),
-        None => req,
-    }
 }
 
 fn body_json(resp: ureq::Response) -> Value {
@@ -64,17 +59,10 @@ pub fn health(cfg: &Config) -> Health {
         h.reachable = true;
         return h;
     }
-    // Plan B: the OpenAI endpoint. If it answers, the server is up even if we know nothing else.
-    match with_key(cfg, a.get(&format!("{base}/v1/models"))).call() {
-        Ok(_) => Health {
-            reachable: true,
-            ..Default::default()
-        },
-        Err(ureq::Error::Status(..)) => Health {
-            reachable: true,
-            ..Default::default()
-        },
-        Err(_) => Health::default(),
+    // Any HTTP response, including 401, proves reachability. Never send a key to discover a server.
+    Health {
+        reachable: matches!(a.get(&format!("{base}/v1/models")).call(), Ok(_) | Err(ureq::Error::Status(..))),
+        ..Default::default()
     }
 }
 
@@ -90,21 +78,36 @@ pub fn from_health_json(v: &Value) -> Health {
     }
 }
 
+/// Pin one process and read the key once for the whole query, including the optional /props.
+fn automatic_get(cfg: &Config, timeout: Duration) -> Option<impl Fn(&'static str) -> Option<Value> + '_> {
+    enum Client {
+        Authenticated(crate::launcher::PinnedListener, String),
+        Plain(ureq::Agent),
+    }
+    let client = match cfg.api_key() {
+        Some(key) => Client::Authenticated(crate::launcher::pin_listener(cfg)?, key),
+        None => Client::Plain(agent(timeout)),
+    };
+    Some(move |path: &'static str| match &client {
+        Client::Authenticated(listener, key) => local::metadata(listener, key, path, timeout),
+        Client::Plain(agent) => {
+            let response = agent.get(&format!("{}{path}", cfg.base_url())).call().ok()?;
+            (200..300).contains(&response.status()).then(|| body_json(response))
+        }
+    })
+}
+
 pub fn status(cfg: &Config) -> Option<Value> {
-    let a = agent(Duration::from_millis(2000));
-    with_key(cfg, a.get(&format!("{}/v1/status", cfg.base_url())))
-        .call()
-        .ok()
-        .map(body_json)
+    automatic_get(cfg, Duration::from_secs(2))?("/v1/status")
 }
 
 /// Tokens that some messages (whether it is of the user, and its text) take with the loaded model.
 pub fn count_tokens(cfg: &Config, model: &str, messages: &[(bool, &str)]) -> Option<u64> {
+    // Imported conversations are private even when the server needs no API key.
+    let listener = crate::launcher::pin_listener(cfg)?;
     let of = |(mine, text): &(bool, &str)| serde_json::json!({"role": if *mine { "user" } else { "assistant" }, "content": text});
-    let body = serde_json::json!({"model": model, "messages": messages.iter().map(of).collect::<Vec<_>>()});
-    let a = agent(Duration::from_secs(20));
-    let request = with_key(cfg, a.post(&format!("{}/v1/messages/count_tokens", cfg.base_url())));
-    let answer = body_json(request.set("Content-Type", "application/json").send_string(&body.to_string()).ok()?);
+    let body = serde_json::json!({"model": model, "messages": messages.iter().map(of).collect::<Vec<_>>()}).to_string();
+    let answer = local::token_count(&listener, cfg.api_key(), body.as_bytes())?;
     answer.get("input_tokens")?.as_u64().filter(|n| *n > 0)
 }
 
@@ -124,8 +127,7 @@ pub struct Abilities {
 }
 
 pub fn abilities(cfg: &Config, model: &str) -> Option<Abilities> {
-    let a = agent(Duration::from_secs(5));
-    let get = |path: &str| with_key(cfg, a.get(&format!("{}{path}", cfg.base_url()))).call().ok().map(body_json);
+    let get = automatic_get(cfg, Duration::from_secs(5))?;
     Some(read_abilities(&get("/v1/models")?, &get("/props").unwrap_or_default(), model))
 }
 
@@ -160,48 +162,31 @@ fn offered(efforts: &[String]) -> Vec<String> {
 
 #[derive(Debug, PartialEq)]
 pub enum Unload {
+    Unverified,
     Done,
     Busy,
     NotFound,
-    Failed(String),
+    Failed,
 }
 
-fn post(cfg: &Config, url: &str, body: &str, timeout: Duration) -> Unload {
-    match with_key(cfg, agent(timeout).post(url))
-        .set("Content-Type", "application/json")
-        .send_string(body)
-    {
-        Ok(_) => Unload::Done,
-        Err(ureq::Error::Status(409, _)) => Unload::Busy,
-        Err(ureq::Error::Status(404, _)) | Err(ureq::Error::Status(405, _)) => Unload::NotFound,
-        Err(ureq::Error::Status(code, r)) => Unload::Failed(format!(
-            "HTTP {code}: {}",
-            r.into_string().unwrap_or_default()
-        )),
-        Err(e) => Unload::Failed(e.to_string()),
-    }
-}
-
-/// Unloads the model (the engine saves its profile). /unload and, if missing, /v1/unload (the one Basalt's web UI uses).
-pub fn unload(cfg: &Config, model: Option<&str>) -> Unload {
-    let base = cfg.base_url();
-    match post(cfg, &format!("{base}/unload"), "{}", Duration::from_secs(120)) {
-        Unload::NotFound => {
-            let body = serde_json::json!({ "model": model.unwrap_or("") }).to_string();
-            post(
-                cfg,
-                &format!("{base}/v1/unload"),
-                &body,
-                Duration::from_secs(120),
-            )
-        }
-        other => other,
-    }
+pub enum SpeedError {
+    Unverified,
+    LowRam,
+    Http(u16),
+    Timeout,
+    NoReply,
 }
 
 /// Sends a message (no streaming, temperature 0, no reasoning) and returns the generation speed in tok/s.
 /// Uses `timings.predicted_per_second` when the server provides it (llama.cpp and Basalt); otherwise generated tokens / total time.
-pub fn chat_speed(cfg: &Config, model: &str, prompt: &str, max_tokens: u32) -> Result<f64, String> {
+pub fn chat_speed(
+    listener: &crate::launcher::PinnedListener,
+    key: Option<&str>,
+    model: &str,
+    prompt: &str,
+    max_tokens: u32,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<f64, SpeedError> {
     let body = serde_json::json!({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -210,17 +195,8 @@ pub fn chat_speed(cfg: &Config, model: &str, prompt: &str, max_tokens: u32) -> R
         "reasoning_effort": "none",
         "stream": false,
     });
-    let t0 = std::time::Instant::now();
-    let a = agent(Duration::from_secs(300));
-    let resp = with_key(cfg, a.post(&format!("{}/v1/chat/completions", cfg.base_url())))
-        .set("Content-Type", "application/json")
-        .send_string(&body.to_string())
-        .map_err(|e| match e {
-            ureq::Error::Status(code, r) => format!("HTTP {code}: {}", error_text(&r.into_string().unwrap_or_default())),
-            e => e.to_string(),
-        })?;
-    let wall = t0.elapsed().as_secs_f64();
-    let v = body_json(resp);
+    let (v, elapsed) = local::speed(listener, key, body.to_string().as_bytes(), cancelled)?;
+    let wall = elapsed.as_secs_f64();
     if let Some(tps) = lookup(&v, "timings.predicted_per_second")
         .and_then(num)
         .filter(|x| *x > 0.0)
@@ -233,7 +209,7 @@ pub fn chat_speed(cfg: &Config, model: &str, prompt: &str, max_tokens: u32) -> R
     if n > 0.0 && wall > 0.0 {
         Ok(n / wall)
     } else {
-        Err("response without tokens".into())
+        Err(SpeedError::NoReply)
     }
 }
 
@@ -430,6 +406,359 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_field(&v, &f, true), "—");
+    }
+
+    fn read_local_request(stream: &std::net::TcpStream) -> Option<(String, Vec<u8>)> {
+        use std::io::{BufRead, BufReader, Read};
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+        if headers.is_empty() {
+            return None;
+        }
+        let headers = headers.to_ascii_lowercase();
+        let len = headers.lines().find_map(|s| s.strip_prefix("content-length: ")).unwrap_or("0");
+        let mut bytes = vec![0; len.parse().unwrap()];
+        reader.read_exact(&mut bytes).unwrap();
+        Some((headers, bytes))
+    }
+
+    fn accept_local(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok((stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn checked_http_requests_use_the_server_side_of_each_connection() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+        const SERVER: &str = "MAGMA_LOCAL_HTTP_FIXTURE";
+        if std::env::var_os(SERVER).is_some() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            println!("\nport={}", listener.local_addr().unwrap().port());
+            assert!(read_local_request(&accept_local(&listener)).is_none());
+            for (method, body) in [
+                ("post /v1/messages/count_tokens", r#"{"input_tokens":37}"#),
+                ("get /v1/status", r#"{"free":23}"#),
+                ("get /v1/models", r#"{"data":[{"id":"model","architecture":{"input_modalities":["image"]}}]}"#),
+                ("get /props", r#"{"basalt":{"capabilities":["documents"]}}"#),
+                ("post /unload", "{}"),
+                ("post /v1/chat/completions", "data: [DONE]\n\n"),
+                ("post /v1/answer_now", "{}"),
+            ] {
+                let mut stream = accept_local(&listener);
+                let (headers, bytes) = read_local_request(&stream).unwrap();
+                assert!(headers.starts_with(&format!("{method} http/1.1\r\n")));
+                assert!(headers.contains("authorization: bearer dummy\r\n"));
+                assert_eq!(bytes.is_empty(), method.starts_with("get"));
+                write!(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len()).unwrap();
+            }
+            // Keep the process alive until the client has consumed the response.
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            return;
+        }
+        let exe = crate::platform::exe_path(std::process::id()).unwrap();
+        let mut cmd = Command::new(&exe);
+        crate::platform::no_window(&mut cmd);
+        let mut child = cmd.args(["--exact", "api::tests::checked_http_requests_use_the_server_side_of_each_connection", "--nocapture"])
+            .env(SERVER, "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let port = (&mut output).lines().map(Result::unwrap).find_map(|s| s.strip_prefix("port=").map(str::to_owned)).unwrap();
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port;
+        cfg.executable = exe.display().to_string();
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+        let listener = crate::launcher::pin_listener(&cfg).unwrap();
+        let checked = std::cell::Cell::new(false);
+        assert!(listener.connect(Instant::now() + Duration::from_secs(2), &|| checked.replace(true)).is_none());
+        let count = count_tokens(&cfg, "model", &[(true, "test")]);
+        let metadata = status(&cfg);
+        let can = abilities(&cfg, "model");
+        let unloaded = unload(&listener, Some("dummy"), Some("model"));
+        let mut event = String::new();
+        let stream = chat_stream(&listener, Some("dummy"), b"{}", &|| false).unwrap();
+        BufReader::new(stream).read_line(&mut event).unwrap();
+        answer_now(&listener, Some("dummy"), "test-id", &|| false);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(count, Some(37));
+        assert_eq!(metadata.unwrap()["free"], 23);
+        assert!(can.is_some_and(|a| a.images && a.documents));
+        assert_eq!(unloaded, Unload::Done);
+        assert_eq!(event, "data: [DONE]\n");
+    }
+
+    #[test]
+    fn token_count_framing_and_limits() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        use std::io::Write;
+        let json = r#"{"input_tokens":42}"#;
+        let chunk = format!("{:x}\r\n{json}\r\n", json.len());
+        let large = format!("{json}{}", " ".repeat(65536));
+        for (response, expected) in [
+            (format!("Connection: close\r\n\r\n{json}"), Some(42)),
+            (format!("Transfer-Encoding: chunked\r\n\r\n{chunk}0\r\n\r\n"), Some(42)),
+            (format!("Content-Length: {}\r\n\r\n{large}", large.len()), None),
+            (format!("Transfer-Encoding: chunked\r\n\r\n{chunk}"), None),
+            (format!("Content-Length: 500\r\n\r\n{json}"), None),
+            (format!("Content-Length: {}\r\nTransfer-Encoding: chunked\r\n\r\n{chunk}0\r\n\r\n", json.len()), None),
+            (format!("Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{large}\r\n0\r\n\r\n", large.len()), None),
+            (format!("X-Padding: {}\r\n\r\n{json}", "a".repeat(32768)), None),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut cfg = Config::default();
+            cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = listener.local_addr().unwrap().port().to_string();
+            cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+            let server = std::thread::spawn(move || {
+                let mut stream = accept_local(&listener);
+                read_local_request(&stream).unwrap();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\n{response}");
+            });
+            let count = count_tokens(&cfg, "model", &[(true, "test")]);
+            server.join().unwrap();
+            assert_eq!(count, expected);
+        }
+    }
+
+    #[test]
+    fn token_counts_only_send_imported_messages_to_the_configured_server() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        use std::io::Write;
+        for keyed in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut cfg = Config::default();
+            cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = addr.port().to_string();
+            if keyed {
+                cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+            }
+            let server = std::thread::spawn(move || {
+                let mut requests = Vec::new();
+                loop {
+                    let mut stream = accept_local(&listener);
+                    let Some((headers, bytes)) = read_local_request(&stream) else { return requests };
+                    let status = if requests.len() == 1 { "307 Temporary Redirect\r\nLocation: /other" } else { "200 OK" };
+                    requests.push((headers, bytes));
+                    let body = r#"{"input_tokens":42}"#;
+                    write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let count = |cfg: &Config| count_tokens(cfg, "model", &[(true, "private"), (false, "reply")]);
+            cfg.executable = "missing-test-engine".into();
+            let foreign = count(&cfg);
+            cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+            let trusted = count(&cfg);
+            let redirected = count(&cfg);
+            drop(std::net::TcpStream::connect(addr).unwrap());
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 2, "keyed={keyed}");
+            assert_eq!((foreign, trusted, redirected), (None, Some(42), None));
+            for (headers, bytes) in requests {
+                assert!(headers.starts_with("post /v1/messages/count_tokens "));
+                assert_eq!(headers.contains("authorization: bearer dummy\r\n"), keyed);
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), serde_json::json!({
+                    "model": "model", "messages": [
+                        {"role": "user", "content": "private"}, {"role": "assistant", "content": "reply"}
+                    ]
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn unload_rechecks_the_original_listener_before_fallback() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        for (conflict, code, expected, result) in [
+            (Some(0), "404 Not Found", 0, Unload::Unverified),
+            (Some(1), "404 Not Found", 1, Unload::Unverified),
+            (None, "302 Found", 1, Unload::Failed),
+            (None, "409 Conflict", 1, Unload::Busy),
+            (None, "204 No Content", 1, Unload::Done),
+            (None, "405 Method Not Allowed", 2, Unload::Done),
+        ] {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = socket.local_addr().unwrap();
+            let mut cfg = Config::default();
+            cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = addr.port().to_string();
+            cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+            let pinned = crate::launcher::pin_listener(&cfg).unwrap();
+            let second = || TcpListener::bind(("127.0.0.2", addr.port())).unwrap();
+            let _early = (conflict == Some(0)).then(second);
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let mut requests = Vec::new();
+                    let mut _late = None;
+                    for status in [code, "200 OK"] {
+                        let mut stream = accept_local(&socket);
+                        let Some(request) = read_local_request(&stream) else { break };
+                        requests.push(request);
+                        if conflict == Some(1) && requests.len() == 1 {
+                            _late = Some(second());
+                        }
+                        let location = if status == "302 Found" { "Location: /other\r\n" } else { "" };
+                        write!(stream, "HTTP/1.1 {status}\r\n{location}Connection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    }
+                    requests
+                });
+                let actual = unload(&pinned, Some("dummy"), Some("model"));
+                drop(std::net::TcpStream::connect(addr).unwrap());
+                let requests = server.join().unwrap();
+                assert_eq!(requests.len(), expected, "{code}");
+                assert_eq!(actual, result);
+                for ((headers, body), path) in requests.iter().zip(["/unload", "/v1/unload"]) {
+                    assert!(headers.starts_with(&format!("post {path} ")));
+                    assert!(headers.contains("authorization: bearer dummy\r\n"));
+                    assert!(headers.contains("connection: close\r\n"));
+                    assert_eq!(body.as_slice(), if path == "/unload" { b"{}".as_slice() } else { br#"{"model":"model"}"# });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn discovery_keeps_the_key_for_authenticated_requests() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = addr.port().to_string();
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (code, body) in [
+                ("200 OK", "{}"),
+                ("401 Unauthorized", ""),
+                ("200 OK", r#"{"loaded":true}"#),
+                ("200 OK", r#"{"free":42}"#),
+                ("200 OK", r#"{"data":[{"id":"model","architecture":{"input_modalities":["image"]}}]}"#),
+                ("200 OK", r#"{"basalt":{"capabilities":["answer_now"]}}"#),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut headers = String::new();
+                let mut reader = BufReader::new(&stream);
+                while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+                if headers.is_empty() {
+                    break;
+                }
+                requests.push(headers.to_ascii_lowercase());
+                write!(stream, "HTTP/1.1 {code}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+            (requests, listener)
+        });
+        let unknown = health(&cfg);
+        assert!(unknown.reachable && !unknown.is_basalt());
+        assert_eq!(unknown.loaded, None);
+        assert_eq!(health(&cfg).loaded, Some(true));
+        cfg.executable = "missing-test-engine".into();
+        let foreign_status = status(&cfg);
+        let foreign_abilities = abilities(&cfg, "model");
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+        let trusted_status = status(&cfg);
+        let trusted_abilities = abilities(&cfg, "model");
+        let _ = std::net::TcpStream::connect(addr);
+        let (requests, _) = server.join().unwrap();
+        assert!(foreign_status.is_none() && foreign_abilities.is_none());
+        assert_eq!(trusted_status.unwrap()["free"], 42);
+        assert!(trusted_abilities.is_some_and(|a| a.images && a.answer_now));
+        assert!(requests[1].starts_with("get /v1/models "));
+        assert!(requests[..3].iter().all(|r| !r.contains("authorization:")));
+        assert!(requests[3].starts_with("get /v1/status "));
+        assert!(requests[4].starts_with("get /v1/models "));
+        assert!(requests[5].starts_with("get /props "));
+        assert!(requests[3..].iter().all(|r| r.contains("authorization: bearer dummy\r\n")));
+        assert!(requests[3..].iter().all(|r| r.contains("connection: close\r\n")));
+    }
+
+    #[test]
+    fn authenticated_queries_require_an_unambiguous_local_address() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port.to_string();
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+        cfg.host = "127.0.0.2".into();
+        assert!(automatic_get(&cfg, Duration::from_secs(1)).is_some());
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+        assert!(automatic_get(&cfg, Duration::from_secs(1)).is_none());
+        cfg.host = "127.0.0.1".into();
+        let verified = crate::launcher::pin_listener(&cfg).unwrap();
+        assert!(verified.current());
+        let _other = std::net::TcpListener::bind(("127.0.0.2", port)).unwrap();
+        assert!(!verified.current());
+        assert!(automatic_get(&cfg, Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn authenticated_status_rejects_redirects_and_incomplete_json_responses() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = listener.local_addr().unwrap().port().to_string();
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+        let server = std::thread::spawn(move || {
+            for response in [
+                "302 Found\r\nLocation: /other\r\nContent-Length: 2",
+                "200 OK\r\nContent-Length: 100",
+            ] {
+                let mut stream = accept_local(&listener);
+                let (headers, _) = read_local_request(&stream).unwrap();
+                assert!(headers.starts_with("get /v1/status "));
+                write!(stream, "HTTP/1.1 {response}\r\n\r\n{{}}").unwrap();
+            }
+        });
+        assert!(status(&cfg).is_none());
+        assert!(status(&cfg).is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn no_props_after_the_listener_disappears_even_on_keep_alive() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = addr.port().to_string();
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut headers = String::new();
+            while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+            assert!(headers.starts_with("GET /v1/models "));
+            drop(listener);
+            let body = r#"{"data":[{"id":"model","architecture":{"input_modalities":["image"]}}]}"#;
+            write!(&stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        });
+        let partial = abilities(&cfg, "model").unwrap();
+        assert!(partial.images && !partial.answer_now);
+        server.join().unwrap();
     }
 
     #[test]

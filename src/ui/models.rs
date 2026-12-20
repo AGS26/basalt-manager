@@ -581,14 +581,10 @@ impl BasaltApp {
         if up && self.asks_first(path) {
             return self.ask_first(first::First::Another(path.into()));
         }
-        // the controller does them in order: it stops the old model before it hears of the new one
         if up {
-            self.ctrl.send(Cmd::Stop);
+            return self.stop_then(Change::Model(path.into(), pack.cloned()), snap);
         }
         self.switch_model(path, pack, snap);
-        if up {
-            self.ctrl.send(Cmd::Start);
-        }
     }
 
     /// With no model selected, the first one that finishes downloading is the one.

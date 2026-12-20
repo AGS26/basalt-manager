@@ -24,8 +24,7 @@ fn read_at(f: &mut File, at: u64, len: usize) -> Result<Vec<u8>> {
 }
 
 /// Err(Interrupted): cancelled.
-pub fn unpack(wheel: &Path, to: &Path, cancel: &AtomicBool) -> Result<()> {
-    let mut f = File::open(wheel)?;
+pub fn unpack(mut f: File, to: &Path, cancel: &AtomicBool) -> Result<()> {
     // the list of files is at the end, and where it begins, after it
     let size = f.metadata()?.len();
     let tail = read_at(&mut f, size.saturating_sub(65_557), size.min(65_557) as usize)?;
@@ -88,12 +87,12 @@ fn copy(mut from: impl Read, to: &Path, cancel: &AtomicBool) -> Result<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use flate2::{write::DeflateEncoder, Compression};
 
     /// A zip with these files, compressed or not.
-    fn zip(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    pub(crate) fn zip(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
         let (mut out, mut list) = (vec![], vec![]);
         let le = |n: usize, len: usize| n.to_le_bytes()[..len].to_vec();
         for (name, data, compress) in files {
@@ -117,6 +116,7 @@ mod tests {
 
     #[test]
     fn unpacks_and_stays_in_its_folder() {
+        let unpack = |path: &Path, to: &Path, cancel: &AtomicBool| super::unpack(File::open(path)?, to, cancel);
         let d = std::env::temp_dir().join(format!("magma-test-wheel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();

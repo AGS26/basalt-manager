@@ -39,9 +39,9 @@ pub struct Line {
 }
 
 const DATA: (&str, &str) = ("<script type=\"application/json\" id=\"magma-chat\">", "</script>");
-const END: (&str, &str) = ("<!-- magma-chat ", " -->");
-const QUESTION: &str = "<!-- magma: question -->";
-const REPLY: &str = "<!-- magma: reply -->";
+const HEADER: &str = "<!-- magma-markdown ";
+const PREFIX: &str = "<!-- magma";
+const SUFFIX: &str = " -->";
 /// More than any chat, so that a wrong file does not fill the memory.
 const MAX_SIZE: u64 = 64 << 20;
 
@@ -57,15 +57,23 @@ pub fn read(path: &Path) -> Option<(Vec<Saved>, u64)> {
 }
 
 fn parse(text: &str) -> Option<Portable> {
-    let mut chat = match text.split_once(DATA.0) {
-        Some((_, rest)) => serde_json::from_str(rest.split_once(DATA.1)?.0).ok()?,
-        None => from_markdown(text),
+    let mut chat = if let Some(header) = text.strip_prefix(HEADER) {
+        let (id, body) = header.split_once('\n')?;
+        let id = id.strip_suffix(SUFFIX)?.parse::<usize>().ok()?;
+        from_markdown(body, &format!("{PREFIX}-{id}"))
+    } else if let Some((_, rest)) = text.split_once(DATA.0).filter(|_| !text.starts_with("# ")) {
+        serde_json::from_str(rest.split_once(DATA.1)?.0).ok()?
+    } else {
+        from_markdown(text, PREFIX)
     };
     chat.messages.retain(|m| !m.text.trim().is_empty());
     chat.messages.iter().any(|m| m.mine).then_some(chat)
 }
 
-fn from_markdown(text: &str) -> Portable {
+fn from_markdown(text: &str, prefix: &str) -> Portable {
+    let question = format!("{prefix}: question{SUFFIX}");
+    let reply = format!("{prefix}: reply{SUFFIX}");
+    let footer = format!("{prefix}-chat ");
     let mut chat = Portable::default();
     let mut body: Vec<&str> = vec![];
     let close = |chat: &mut Portable, body: &mut Vec<&str>| {
@@ -80,10 +88,10 @@ fn from_markdown(text: &str) -> Portable {
     };
     for line in text.lines() {
         let mark = line.trim_end();
-        if mark == QUESTION || mark == REPLY {
+        if mark == question || mark == reply {
             close(&mut chat, &mut body);
-            chat.messages.push(Line { mine: mark == QUESTION, ..Default::default() });
-        } else if let Some(end) = mark.strip_prefix(END.0).and_then(|x| x.strip_suffix(END.1)) {
+            chat.messages.push(Line { mine: mark == question, ..Default::default() });
+        } else if let Some(end) = mark.strip_prefix(&footer).and_then(|x| x.strip_suffix(SUFFIX)) {
             chat.used = serde_json::from_str::<Portable>(end).unwrap_or_default().used;
             break;
         } else {
@@ -167,18 +175,45 @@ impl Chat {
         self.at.get(..16).unwrap_or(&self.at)
     }
 
-    pub fn markdown(&self) -> String {
-        let mut out = format!("# {}\n\n{} · Magma\n", self.title, self.date());
+    // Keep the original format unless a literal comment could be mistaken for a marker.
+    // A quoted export may already use numbered markers.
+    fn marker_id(&self, title: &str) -> Option<usize> {
+        let mut used = std::collections::HashSet::new();
+        let mut needs_id = false;
+        let mut check = |text: &str| {
+            for rest in text.lines().filter_map(|line| line.strip_prefix(PREFIX)) {
+                needs_id = true;
+                if let Some(id) = rest.strip_prefix('-').and_then(|s| s.split([':', '-']).next()?.parse::<usize>().ok()) {
+                    used.insert(id);
+                }
+            }
+        };
+        check(title);
         for m in &self.messages {
-            let mark = if m.mine { QUESTION } else { REPLY };
-            out += &format!("\n---\n\n{mark}\n**{}**\n\n", self.who(m));
+            check(self.who(m));
+            check(&self.files(m).unwrap_or_default());
+            check(m.text.trim());
+        }
+        if needs_id { (0..).find(|n| !used.contains(n)) } else { None }
+    }
+
+    pub fn markdown(&self) -> String {
+        let title = format!("# {}\n\n{} · Magma\n", self.title, self.date());
+        let (mut out, prefix) = if let Some(id) = self.marker_id(&title) {
+            (format!("{HEADER}{id}{SUFFIX}\n{title}"), format!("{PREFIX}-{id}"))
+        } else {
+            (title, PREFIX.to_owned())
+        };
+        for m in &self.messages {
+            let role = if m.mine { "question" } else { "reply" };
+            out += &format!("\n---\n\n{prefix}: {role}{SUFFIX}\n**{}**\n\n", self.who(m));
             if let Some(files) = self.files(m) {
                 out += &format!("*{files}*\n\n");
             }
             out += m.text.trim();
             out.push('\n');
         }
-        out + &format!("\n{}{}{}\n", END.0, self.data(false), END.1)
+        out + &format!("\n{prefix}-chat {}{SUFFIX}\n", self.data(false))
     }
 
     /// The chat to read it back, as JSON that cannot close what it is inside of. The files of a message are only a line of
@@ -267,6 +302,30 @@ mod tests {
         assert_eq!(page.matches("</script").count(), 1);
         let page = page.split_once(DATA.0).unwrap().0;
         assert!( !page.contains("<img") && !page.contains("javascript:") && !page.contains("file:///"), "{page}");
+    }
+
+    #[test]
+    fn markdown_keeps_literal_markers() {
+        let markers = "<!-- magma: question -->\n<!-- magma: reply -->  \n<!-- magma-chat {\"used\":99} -->";
+        let question = format!("Before\n{markers}\nAfter");
+        let reply = format!("```html\n{markers}\n```\nStill here");
+        let mut c = chat(&question, &reply);
+        c.messages.push(Saved { mine: true, text: "Next".into(), ..Default::default() });
+        assert!(c.markdown().contains(&reply));
+        assert_eq!(parse(&c.markdown()), parse(&c.page()));
+        c.messages[1].text = c.markdown();
+        assert_eq!(parse(&c.markdown()), parse(&c.page()));
+        let c = chat("Script?", &format!("{}{{}}{}", DATA.0, DATA.1));
+        assert_eq!(parse(&c.markdown()), parse(&c.page()));
+    }
+
+    #[test]
+    fn legacy_markdown() {
+        let md = "# Title\n\n<!-- magma: question -->\n**You**\n\nHi\n\n---\n\n<!-- magma: reply -->\n**Model**\n\nHello\n\n<!-- magma-chat {\"used\":42} -->";
+        let chat = parse(md).unwrap();
+        assert_eq!((chat.used, chat.messages.len()), (42, 2));
+        assert_eq!(chat.messages[0].text, "Hi");
+        assert_eq!(chat.messages[1].text, "Hello");
     }
 
     #[test]

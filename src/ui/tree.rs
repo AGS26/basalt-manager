@@ -72,7 +72,7 @@ impl Tree {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect, folder: &Folder, marks: &BTreeMap<String, char>, open: Option<&str>, busy: bool, lang: Lang) -> Option<Clicked> {
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, folder: &Folder, marks: &BTreeMap<String, char>, open: Option<&str>, undoable: bool, retain: bool, lang: Lang) -> Option<Clicked> {
         self.refresh(folder);
         ui.ctx().request_repaint_after(FRESH);
         let ctx = ui.ctx().clone();
@@ -199,8 +199,18 @@ impl Tree {
         let say = |(n, key): &(usize, &str)| if *n == 1 { t(lang, &format!("{key}_1")).to_string() } else { t(lang, key).replace("{n}", &n.to_string()) };
         let text: Vec<String> = parts.iter().filter(|p| p.0 > 0).map(say).collect();
         let mut line = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(rect.left() + 16.0, foot + 4.0), rect.max - Vec2::new(14.0, 6.0))).layout(Layout::right_to_left(Align::Center)));
-        if changed + new > 0 && !busy && text_button(&mut line, t(lang, "folder_undo_all"), fg2()).clicked() {
-            clicked = Some(Clicked::UndoAll);
+        if undoable {
+            let edits_only = new > 0 && !retain && !crate::platform::CAN_UNDO_CREATION;
+            let key = if edits_only { "folder_undo_edits" } else { "folder_undo_all" };
+            let button = text_button(&mut line, t(lang, key), fg2());
+            if button.clicked() {
+                clicked = Some(Clicked::UndoAll);
+            }
+            if edits_only {
+                button.on_hover_text(t(lang, "folder_keep_new_hint"));
+            } else if retain && new > 0 {
+                button.on_hover_text(t(lang, "folder_retain_hint"));
+            }
         }
         line.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(text.join(" · ")).size(11.5).color(fg3())).selectable(false).truncate()));
         clicked
@@ -316,10 +326,18 @@ pub(super) fn steps(ui: &mut Ui, steps: &[Step], shown: &mut Shown, undo: &BTree
         let mut see = false;
         let (clicked, undone) = head(ui, i, &text, open, width, |ui| {
             let mut used = false;
-            if s.undone {
-                ui.add(egui::Label::new(RichText::new(t(lang, "folder_undone")).size(12.5).color(fg3())).selectable(false));
+            if let Some(folder::Undo::Review(place)) = &s.outcome {
+                ui.label(RichText::new(t(lang, "folder_check")).size(12.5).color(error_color()))
+                    .on_hover_text(t(lang, "folder_review").replace("{place}", place));
+            } else if s.undone {
+                let label = ui.add(egui::Label::new(RichText::new(t(lang, "folder_undone")).size(12.5).color(fg3())).selectable(false));
+                if let Some(folder::Undo::Retained(place)) = &s.outcome {
+                    label.on_hover_text(place);
+                }
             } else if undo.contains(&i) {
-                used = text_button(ui, t(lang, "folder_undo"), fg2()).clicked();
+                used = changes::undo_button(ui, change, lang);
+            } else if !change.supports_undo() {
+                changes::kept(ui, lang);
             }
             ui.add_space(6.0);
             let numbers = ui.painter().layout_job(changes::amounts(*new, *gone, 12.0));

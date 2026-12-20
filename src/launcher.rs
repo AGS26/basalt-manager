@@ -10,6 +10,7 @@ use crate::probe::{self, ProbeResult};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct Started {
@@ -56,7 +57,7 @@ pub fn start(cfg: &Config, probe: &ProbeResult, lang: Lang) -> Result<Started, S
         f,
         "[magma] {iso}  {} {}",
         exe.display(),
-        args.join(" ")
+        crate::config::diagnostic_command(&args)
     );
     if !skipped.is_empty() {
         let _ = writeln!(
@@ -92,25 +93,84 @@ pub fn with_ram_cap(cfg: &Config, args: Vec<String>) -> Vec<String> {
     }
 }
 
-/// Folders that count as "Basalt's" when deciding which processes may be closed.
-fn owned_dirs(cfg: &Config) -> Vec<PathBuf> {
-    let mut v = vec![];
-    if !cfg.basalt_dir.trim().is_empty() {
-        v.push(PathBuf::from(cfg.basalt_dir.trim()));
-    }
-    if let Some(dir) = cfg
-        .executable()
-        .and_then(|e| e.parent().map(Path::to_path_buf))
-    {
-        v.push(dir);
-    }
-    v
+/// An executable directory can be shared with a shell or even the entire system.
+fn is_engine(pid: u32, exe: Option<&Path>) -> bool {
+    let Some(exe) = exe else { return false };
+    platform::exe_path(pid).and_then(|p| p.canonicalize().ok()).as_deref() == Some(exe)
 }
 
-fn owned_top(pid: u32, cfg: &Config, procs: &[platform::ProcInfo]) -> Option<u32> {
-    owned_dirs(cfg)
-        .iter()
-        .find_map(|d| platform::top_owned_ancestor(pid, d, procs))
+/// A benchmark must measure the child it started, including when Python owns the socket.
+pub fn benchmark_listener(cfg: &Config, child: u32) -> Option<PinnedListener> {
+    verified_listener(cfg, Some(child))
+}
+
+fn loopback_address(cfg: &Config) -> Option<std::net::Ipv4Addr> {
+    cfg.host().parse::<std::net::Ipv4Addr>().ok().filter(|a| a.is_loopback())
+}
+
+pub struct PinnedListener {
+    address: std::net::SocketAddrV4,
+    pid: u32,
+    target: Arc<platform::StopTarget>,
+    launcher: Option<Arc<platform::StopTarget>>,
+}
+
+pub fn pin_listener(cfg: &Config) -> Option<PinnedListener> {
+    verified_listener(cfg, None)
+}
+
+impl PinnedListener {
+    pub fn alive(&self) -> bool {
+        self.target.alive() && self.launcher.as_deref().is_none_or(platform::StopTarget::alive)
+    }
+
+    pub fn current(&self) -> bool {
+        platform::local_listener(self.address.port(), *self.address.ip()) == Some(self.pid) && self.alive()
+    }
+
+    /// Validate the reverse TCP tuple of this socket before handing it to the HTTP writer.
+    pub fn connect(&self, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Option<std::net::TcpStream> {
+        if cancelled() || !self.current() {
+            return None;
+        }
+        let timeout = deadline.checked_duration_since(Instant::now())?.min(Duration::from_secs(5));
+        let stream = std::net::TcpStream::connect_timeout(&self.address.into(), timeout).ok()?;
+        let std::net::SocketAddr::V4(client) = stream.local_addr().ok()? else { return None };
+        let until = deadline.min(Instant::now() + Duration::from_millis(500));
+        while !cancelled() && Instant::now() < until && self.alive() {
+            // A doubt (a read of the table caught while it changed, or a child of the server between fork and exec)
+            // is read again until the deadline; only an answer for this process lets the stream through.
+            let Some(peer) = platform::connection_peer(self.address, client) else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            match peer {
+                platform::Peer::Process(pid) => {
+                    return (pid == self.pid && self.current() && Instant::now() < until && !cancelled()).then_some(stream);
+                }
+                // Linux has no socket inode for the owner until accept.
+                platform::Peer::AwaitingAccept => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        None
+    }
+}
+
+fn verified_listener(cfg: &Config, child: Option<u32>) -> Option<PinnedListener> {
+    let address = loopback_address(cfg)?;
+    let port = cfg.port();
+    let pid = platform::local_listener(port, address)?;
+    let target = platform::StopTarget::open(pid)?;
+    let exe = cfg.executable().and_then(|p| p.canonicalize().ok());
+    let dir = Path::new(cfg.basalt_dir.trim());
+    let root = platform::basalt_root(Some(pid), None, &platform::processes(),
+        &|p| is_engine(p, exe.as_deref()), &|p| platform::python_server(p, dir))?;
+    let launcher = match child {
+        Some(expected) if expected != root => return None,
+        Some(_) if root != pid => Some(Arc::new(platform::StopTarget::open(root)?)),
+        _ => None,
+    };
+    Some(PinnedListener { address: std::net::SocketAddrV4::new(address, port), pid, target: Arc::new(target), launcher })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -183,6 +243,24 @@ pub struct StopReport {
     pub still_listening: bool,
 }
 
+fn stop_targets<T>(
+    top: u32,
+    procs: &[platform::ProcInfo],
+    open: impl Fn(u32) -> Option<T>,
+    benchmark: Option<(u32, impl FnOnce() -> bool)>,
+) -> Vec<(u32, T)> {
+    if benchmark.as_ref().is_some_and(|(pid, _)| *pid != top) {
+        return Vec::new();
+    }
+    let targets = platform::basalt_tree(top, procs, open);
+    // Check the original Child after pinning. A replacement with the same PID
+    // cannot pass this check, and later signals use only the pinned handles.
+    if benchmark.is_some_and(|(_, running)| !running()) {
+        return Vec::new();
+    }
+    targets
+}
+
 /// Stops Basalt: clean unload (the engine saves its profile), retries while busy, then closes the process tree.
 /// `known_pid`: the process this app started, if any (useful even before it listens on the port).
 pub fn stop(
@@ -190,36 +268,94 @@ pub fn stop(
     known_pid: Option<u32>,
     progress: &dyn Fn(StopStage),
 ) -> StopReport {
+    stop_inner(cfg, known_pid, progress, None)
+}
+
+/// A stopped test child never authorizes a fresh lookup by its old PID.
+pub fn stop_benchmark(cfg: &Config, child: &mut Child) -> StopReport {
+    match child.try_wait() {
+        Ok(Some(_)) => StopReport { foreign: platform::listener_pid(cfg.port()).is_some(), ..Default::default() },
+        Err(_) => StopReport { foreign: true, ..Default::default() },
+        Ok(None) => stop_inner(cfg, Some(child.id()), &|_| {}, Some(child)),
+    }
+}
+
+/// Use the handles already selected for shutdown. Never reopen a PID for a retry.
+fn unload_listener(
+    cfg: &Config, pid: u32, top: u32, original: impl Fn(u32) -> Option<Arc<platform::StopTarget>>,
+) -> Option<PinnedListener> {
+    let listener = PinnedListener {
+        address: std::net::SocketAddrV4::new(loopback_address(cfg)?, cfg.port()),
+        pid,
+        target: original(pid)?,
+        launcher: if top == pid { None } else { Some(original(top)?) },
+    };
+    listener.current().then_some(listener)
+}
+
+fn stop_inner(
+    cfg: &Config,
+    known_pid: Option<u32>,
+    progress: &dyn Fn(StopStage),
+    benchmark: Option<&mut Child>,
+) -> StopReport {
     let mut r = StopReport::default();
     let port = cfg.port();
     let listener = platform::listener_pid(port);
     let procs = platform::processes();
-    let top = listener
-        .and_then(|p| owned_top(p, cfg, &procs))
-        .or_else(|| {
-            known_pid
-                .filter(|p| platform::process_alive(*p))
-                .and_then(|p| owned_top(p, cfg, &procs).or(Some(p)))
-        });
+    let exe = cfg.executable().and_then(|p| p.canonicalize().ok());
+    let dir = Path::new(cfg.basalt_dir.trim());
+    let engine = |pid| is_engine(pid, exe.as_deref());
+    let server = |pid| platform::python_server(pid, dir);
+    let top = platform::basalt_root(listener, known_pid, &procs, &engine, &server);
     if listener.is_some() && top.is_none() {
         r.foreign = true;
         return r;
     }
     let Some(top) = top else { return r };
+    // Pin each process before checking ownership. A PID can change hands during unload.
+    let owned = |pid| if pid == top {
+        platform::basalt_root(Some(pid), None, &procs, &engine, &server) == Some(top)
+    } else {
+        engine(pid) || server(pid)
+    };
+    let expected = benchmark.map(|child| (child.id(), move || matches!(child.try_wait(), Ok(None))));
+    let targets = stop_targets(top, &procs, |pid| {
+        let target = platform::StopTarget::open(pid)?;
+        (owned(pid) && target.alive()).then(|| Arc::new(target))
+    }, expected);
+    let original = |pid| platform::original_target(&targets, pid, |target| target.alive());
+    if original(listener.unwrap_or(top)).is_none() {
+        r.foreign = true;
+        return r;
+    }
     r.was_running = true;
 
-    if listener.is_some() {
+    if let Some(pid) = listener {
+        let Some(pinned) = unload_listener(cfg, pid, top, |p| original(p).cloned()) else {
+            r.foreign = true;
+            return r;
+        };
+        let key = cfg.api_key();
         progress(StopStage::Unloading);
         let model = api::health(cfg).model;
         let start = Instant::now();
         loop {
+            if !pinned.current() {
+                r.foreign = true;
+                return r;
+            }
             // while it loads, Basalt does not unload until it ends; nothing has been used yet, so it is just closed
             let h = api::health(cfg);
             if h.reachable && (h.loading == Some(true) || h.starting) {
                 r.loading = true;
                 break;
             }
-            match api::unload(cfg, model.as_deref()) {
+            match api::unload(&pinned, key.as_deref(), model.as_deref()) {
+                Unload::Unverified => {
+                    r.foreign = true;
+                    return r;
+                }
                 Unload::Done => {
                     r.unloaded = true;
                     break;
@@ -234,7 +370,7 @@ pub fn stop(
         if r.unloaded {
             // the engine exits and saves its profile: wait until the model shows as unloaded
             let t0 = Instant::now();
-            while t0.elapsed() < Duration::from_secs(30) && api::health(cfg).loaded == Some(true) {
+            while t0.elapsed() < Duration::from_secs(30) && pinned.current() && api::health(cfg).loaded == Some(true) {
                 std::thread::sleep(Duration::from_millis(500));
             }
             std::thread::sleep(Duration::from_secs(1));
@@ -244,17 +380,15 @@ pub fn stop(
     if !r.loading {
         progress(StopStage::Closing);
     }
-    let procs = platform::processes();
-    let mut ids = platform::tree(top, &procs);
-    ids.reverse(); // children first
-    for id in &ids {
-        if platform::kill(*id) {
+    let closing = platform::basalt_tree(top, &platform::processes(), |pid| original(pid).filter(|_| owned(pid)));
+    for (_, target) in closing.iter().rev() {
+        if target.kill() {
             r.killed += 1;
         }
     }
     // closed with the model in memory, the system takes some time to take it back
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(15) && platform::processes().iter().any(|p| ids.contains(&p.pid)) {
+    while t0.elapsed() < Duration::from_secs(15) && closing.iter().any(|(_, target)| target.alive()) {
         std::thread::sleep(Duration::from_millis(100));
     }
     progress(StopStage::Closing);
@@ -453,6 +587,74 @@ fn cut_details(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_unload_requires_the_original_listener_at_the_configured_address() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        use std::net::TcpListener;
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let pid = std::process::id();
+        let top = pid + 1;
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port.to_string();
+        let target = Arc::new(platform::StopTarget::open(pid).unwrap());
+        let verified = |cfg: &Config| unload_listener(cfg, pid, top, |_| Some(target.clone())).is_some();
+        assert!(verified(&cfg));
+        for host in ["127.0.0.2", "localhost", "192.0.2.1", "0.0.0.0", "[::1]"] {
+            cfg.host = host.into();
+            assert!(!verified(&cfg), "accepted {host}");
+        }
+        cfg.host = "127.0.0.1".into();
+        assert!(unload_listener(&cfg, pid, top, |p| (p == pid).then(|| target.clone())).is_none());
+        assert!(unload_listener(&cfg, pid, top, |p| (p == top).then(|| target.clone())).is_none());
+        assert!(unload_listener(&cfg, top, top, |_| Some(target.clone())).is_none());
+        let conflict = TcpListener::bind(("127.0.0.2", port)).unwrap();
+        assert!(!verified(&cfg));
+        drop(conflict);
+        assert!(verified(&cfg));
+        drop(socket);
+        assert!(!verified(&cfg));
+    }
+
+    #[test]
+    fn benchmark_stop_only_targets_the_original_child() {
+        let process = |pid, ppid| platform::ProcInfo { pid, ppid };
+        let procs = [process(11, 1), process(12, 11), process(21, 1), process(22, 21)];
+        let engine = |pid| matches!(pid, 11 | 21);
+        let server = |pid| matches!(pid, 12 | 22);
+        let select = |listener, running| {
+            let top = platform::basalt_root(listener, Some(11), &procs, &engine, &server).unwrap();
+            stop_targets(top, &procs, Some, Some((11, || running)))
+        };
+        assert!(select(Some(21), true).is_empty(), "another instance took the port");
+        assert!(select(Some(22), true).is_empty(), "another Python server took the port");
+        assert!(select(Some(11), false).is_empty(), "the original PID was reused");
+        assert!(select(None, false).is_empty());
+        assert_eq!(select(Some(11), true), [(11, 11), (12, 12)]);
+        assert_eq!(select(None, true), [(11, 11), (12, 12)]);
+        #[cfg(windows)]
+        assert_eq!(select(Some(12), true), [(11, 11), (12, 12)]);
+
+        let running = std::cell::Cell::new(true);
+        let targets = stop_targets(11, &procs, |pid| {
+            if pid == 12 {
+                running.set(false);
+            }
+            Some(pid)
+        }, Some((11, || running.get())));
+        assert!(targets.is_empty(), "the launcher exited while pinning its tree");
+    }
+
+    #[test]
+    fn only_the_configured_executable_matches() {
+        let me = std::process::id();
+        let exe = platform::exe_path(me).unwrap().canonicalize().unwrap();
+        assert!(is_engine(me, Some(&exe)));
+        assert!(!is_engine(me, exe.parent()));
+        assert!(!is_engine(me, None));
+    }
 
     /// The end of a real log (0.7.3), with an option that does not exist.
     #[test]

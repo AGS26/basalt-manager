@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 pub enum Problem {
     /// Nothing answers at that address.
     Unreachable,
+    /// The configured server could not be verified before sending a round.
+    Unverified,
     /// The connection ended in the middle.
     Cut,
     /// Basalt stopped the request: hardly any RAM left.
@@ -31,7 +33,7 @@ pub enum Problem {
 }
 
 impl Problem {
-    fn from_text(text: &str) -> Self {
+    pub(crate) fn from_text(text: &str) -> Self {
         if api::is_low_ram(text) {
             Problem::LowRam
         } else if text.contains("exceeds the context") {
@@ -40,6 +42,12 @@ impl Problem {
             Problem::Other(text.trim().to_string())
         }
     }
+}
+
+/// Keep the same server and credentials for the stream and its control request.
+struct ActiveRound {
+    listener: Arc<crate::launcher::PinnedListener>,
+    key: Option<String>,
 }
 
 /// What has arrived of a reply.
@@ -57,6 +65,7 @@ pub struct Reply {
     calls: Vec<Call>,
     /// Name of the request, to ask for the answer now.
     id: String,
+    active: Option<Arc<ActiveRound>>,
     /// Tokens of the prompt: (read, total).
     pub prompt: Option<(u64, u64)>,
     /// Tokens written, the thinking too. Basalt sends one in each piece; its own count comes at the end.
@@ -106,7 +115,11 @@ impl Reply {
             self.round = Some(Ok(()));
             return true;
         }
-        let Ok(v) = serde_json::from_str::<Value>(data) else { return false };
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            // Skipping a damaged delta could change the arguments of a tool.
+            self.round = Some(Err(Problem::Cut));
+            return true;
+        };
         if v.get("error").is_some_and(|e| !e.is_null()) {
             self.round = Some(Err(Problem::from_text(&api::error_text(data))));
             return true;
@@ -240,16 +253,25 @@ impl Request {
     }
 
     /// No more thinking: the answer, with what it has.
-    pub fn answer_now(&self, cfg: &Config) {
-        let id = self.reply.lock().unwrap_or_else(|e| e.into_inner()).id.clone();
-        let cfg = cfg.clone();
-        // (if it was already answering, Basalt refuses and nothing happens)
-        let ask = move || {
-            let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
-            let request = api::with_key(&cfg, agent.post(&format!("{}/v1/answer_now", cfg.base_url())));
-            let _ = request.set("Content-Type", "application/json").send_string(&json!({"request_id": id}).to_string());
+    pub fn answer_now(&self) -> Option<std::thread::JoinHandle<()>> {
+        let (round, id) = {
+            let r = self.reply.lock().unwrap_or_else(|e| e.into_inner());
+            if r.id.is_empty() || r.answered.is_some() {
+                return None;
+            }
+            (r.active.clone()?, r.id.clone())
         };
-        let _ = std::thread::Builder::new().name("answer-now".into()).spawn(ask);
+        let reply = self.reply.clone();
+        let stop = self.stop.clone();
+        let ask = move || {
+            // The connection check can outlast the round. Never hold the reply lock over HTTP.
+            let stale = || {
+                let r = reply.lock().unwrap_or_else(|e| e.into_inner());
+                stop.load(Ordering::SeqCst) || r.answered.is_some() || !r.active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &round))
+            };
+            api::answer_now(&round.listener, round.key.as_deref(), &id, &stale);
+        };
+        std::thread::Builder::new().name("answer-now".into()).spawn(ask).ok()
     }
 
     /// What there is until now. The next piece will call `wake` again.
@@ -349,6 +371,8 @@ const MOST_ROUNDS: usize = 40;
 
 /// Asks, does in the folder what the model wants and asks again with what came out, until it answers.
 fn converse(cfg: &Config, mut body: Value, mut messages: Vec<Value>, folder: Option<&Folder>, reply: &Mutex<Reply>, stop: &AtomicBool, wake: &dyn Fn()) -> Result<(), Problem> {
+    // Tool results must go back to the same process, even without an API key.
+    let listener = Arc::new(crate::launcher::pin_listener(cfg).ok_or(Problem::Unverified)?);
     let lock = || reply.lock().unwrap_or_else(|e| e.into_inner());
     let stopped = || stop.load(Ordering::SeqCst);
     for round in 0.. {
@@ -359,11 +383,9 @@ fn converse(cfg: &Config, mut body: Value, mut messages: Vec<Value>, folder: Opt
             }
         }
         body["messages"] = messages.clone().into();
-        read(cfg, &body.to_string(), reply, stop, wake)?;
+        let active = Arc::new(ActiveRound { listener: listener.clone(), key: cfg.api_key() });
+        read(active, &body.to_string(), reply, stop, wake)?;
         let mut r = lock();
-        if let Some(Err(p)) = r.round.take() {
-            return Err(p);
-        }
         let calls: Vec<Call> = std::mem::take(&mut r.calls).into_iter().filter(|c| !c.name.is_empty()).collect();
         let Some(folder) = folder.filter(|_| !calls.is_empty() && !stopped() && round < MOST_ROUNDS) else { return Ok(()) };
         let of_round = |c: &Call| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}});
@@ -402,38 +424,76 @@ fn converse(cfg: &Config, mut body: Value, mut messages: Vec<Value>, folder: Opt
     Ok(())
 }
 
-fn read(cfg: &Config, body: &str, reply: &Mutex<Reply>, stop: &AtomicBool, wake: &dyn Fn()) -> Result<(), Problem> {
-    // (short of RAM, Basalt waits up to 30 s before it refuses; while it works it always sends something)
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(180)).build();
-    let request = api::with_key(cfg, agent.post(&format!("{}/v1/chat/completions", cfg.base_url())));
-    let answer = request.set("Content-Type", "application/json").send_string(body).map_err(|e| match e {
-        ureq::Error::Status(401 | 403, _) => Problem::Key,
-        ureq::Error::Status(_, r) => Problem::from_text(&api::error_text(&r.into_string().unwrap_or_default())),
-        ureq::Error::Transport(e) if e.kind() == ureq::ErrorKind::ConnectionFailed => Problem::Unreachable,
-        ureq::Error::Transport(_) => Problem::Cut,
-    })?;
-    let mut lines = BufReader::new(answer.into_reader());
+fn read(round: Arc<ActiveRound>, body: &str, reply: &Mutex<Reply>, stop: &AtomicBool, wake: &dyn Fn()) -> Result<(), Problem> {
+    let cancelled = || stop.load(Ordering::SeqCst);
+    let stream = match api::chat_stream(&round.listener, round.key.as_deref(), body.as_bytes(), &cancelled) {
+        Ok(stream) => stream,
+        Err(_) if cancelled() => return Ok(()),
+        Err(problem) => return Err(problem),
+    };
+    reply.lock().unwrap_or_else(|e| e.into_inner()).active = Some(round.clone());
+    read_stream(BufReader::new(stream), reply, stop, wake)
+}
+
+// Basalt sends one data line per event. Allow room for large tool arguments.
+const MAX_EVENT: usize = 4 << 20;
+
+fn read_stream(mut lines: impl BufRead, reply: &Mutex<Reply>, stop: &AtomicBool, wake: &dyn Fn()) -> Result<(), Problem> {
     let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = lines.read_until(b'\n', &mut line).map_err(|_| Problem::Cut)?;
+    let result = loop {
         if stop.load(Ordering::SeqCst) {
-            return Ok(());
+            break Ok(());
         }
-        if n == 0 {
-            return Err(Problem::Cut); // it always says when it has finished
+        let chunk = lines.fill_buf();
+        if stop.load(Ordering::SeqCst) {
+            break Ok(());
         }
+        let Ok(bytes) = chunk else { break Err(Problem::Cut) };
+        if bytes.is_empty() {
+            break Err(Problem::Cut); // it always says when it has finished
+        }
+        let left = MAX_EVENT - line.len();
+        let bytes = &bytes[..bytes.len().min(left + 1)];
+        let newline = bytes.iter().position(|&b| b == b'\n');
+        let n = newline.unwrap_or(bytes.len());
+        if n > left {
+            break Err(Problem::Cut);
+        }
+        line.extend_from_slice(&bytes[..n]);
+        lines.consume(n + usize::from(newline.is_some()));
+        if newline.is_none() {
+            continue;
+        }
+        let Ok(event) = std::str::from_utf8(&line) else { break Err(Problem::Cut) };
         let mut reply = reply.lock().unwrap_or_else(|e| e.into_inner());
-        let new = reply.line(&String::from_utf8_lossy(&line), Instant::now());
-        let end = reply.round.is_some();
-        drop(reply);
-        if end {
-            return Ok(()); // `round` already says how
+        let new = reply.line(event, Instant::now());
+        line.clear();
+        if let Some(end) = reply.round.take() {
+            reply.active = None;
+            break end;
         }
+        drop(reply);
         if new {
             wake();
         }
+    };
+    if result.is_err() || stop.load(Ordering::SeqCst) {
+        let mut reply = reply.lock().unwrap_or_else(|e| e.into_inner());
+        reply.active = None;
+        reply.calls.clear();
+        reply.doing = None;
     }
+    result
+}
+
+#[cfg(test)]
+pub(crate) fn real_chat_config() -> Config {
+    let installed = crate::config::load(std::path::Path::new(&std::env::var("MAGMA_TEST_CONFIG").unwrap())).unwrap();
+    let mut cfg = Config::default();
+    cfg.basalt_dir = installed.basalt_dir;
+    cfg.executable = installed.executable;
+    cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = std::env::var("MAGMA_TEST_PORT").unwrap();
+    cfg
 }
 
 #[cfg(test)]
@@ -444,6 +504,52 @@ mod tests {
 
     fn piece(delta: &str) -> String {
         format!(r#"data: {{"id": "chatcmpl-1", "choices": [{{"index": 0, "delta": {delta}, "finish_reason": null}}]}}"#)
+    }
+
+    #[test]
+    fn streaming_event_limit() {
+        let text = piece(r#"{"content":"ñ"}"#);
+        let exact = format!("{text}{}\n", " ".repeat(MAX_EVENT - text.len()));
+        let input = format!(": keep-alive\r\n{exact}data: [DONE]\n");
+        let reply = Mutex::new(Reply::default());
+        let stop = AtomicBool::new(false);
+        let reader = BufReader::with_capacity(127, input.as_bytes());
+        assert_eq!(read_stream(reader, &reply, &stop, &|| {}), Ok(()));
+        assert_eq!(reply.lock().unwrap().text, "ñ");
+
+        let call = piece(r#"{"tool_calls":[{"function":{"name":"replace","arguments":"{"}}]}"#);
+        let prefix = format!("{text}\n{call}\n");
+        for tail in [format!(" {exact}data: [DONE]\n"), "x".repeat(MAX_EVENT * 2), "data: {broken\ndata: [DONE]\n".into()] {
+            let input = format!("{prefix}{tail}");
+            let mut reader = input.as_bytes();
+            let reply = Mutex::new(Reply::default());
+            assert_eq!(read_stream(&mut reader, &reply, &stop, &|| {}), Err(Problem::Cut));
+            assert!(input.len() - reader.len() <= prefix.len() + MAX_EVENT + 1);
+            let r = reply.lock().unwrap();
+            assert_eq!(r.text, "ñ");
+            assert!(r.calls.is_empty() && r.doing.is_none());
+        }
+    }
+
+    #[test]
+    fn cancellation_during_an_unfinished_line() {
+        struct Fragment<'a>(&'a AtomicBool);
+        impl Read for Fragment<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.0.swap(true, Ordering::SeqCst), "read again after cancellation");
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let reply = Mutex::new(Reply::default());
+        let call = piece(r#"{"content":"ok","tool_calls":[{"function":{"name":"replace"}}]}"#);
+        let input = format!("{call}\nunfinished");
+        let reader = BufReader::new(input.as_bytes().chain(Fragment(&stop)));
+        assert_eq!(read_stream(reader, &reply, &stop, &|| {}), Ok(()));
+        let r = reply.lock().unwrap();
+        assert_eq!(r.text, "ok");
+        assert!(stop.load(Ordering::SeqCst) && r.calls.is_empty() && r.doing.is_none());
     }
 
     #[test]
@@ -481,7 +587,7 @@ mod tests {
         let ram = r#"data: {"error": {"type": "server_error", "message": "RAM low (1997 MiB free < 2048 MiB guard): request stopped"}}"#;
         assert_eq!(end(ram), Some(Err(Problem::LowRam)));
         assert_eq!(end(r#"data: {"error": {"message": "odd"}}"#), Some(Err(Problem::Other("odd".into()))));
-        assert_eq!(end("data: {broken"), None);
+        assert_eq!(end("data: {broken"), Some(Err(Problem::Cut)));
         assert_eq!(end(r#"data: {"error": null, "choices": []}"#), None);
         let long = "request exceeds the context window: prompt (280024 tokens) leaves no room to answer in the context (131072)";
         assert_eq!(Problem::from_text(long), Problem::TooLong);
@@ -490,22 +596,37 @@ mod tests {
         assert!(r.full);
     }
 
+    fn read_post(s: &mut std::net::TcpStream) -> String {
+        let mut asked = Vec::new();
+        let mut buf = [0; 4096];
+        loop {
+            let n = s.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            asked.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&asked).split_once("\r\n\r\n").is_some_and(|(_, body)| serde_json::from_str::<Value>(body).is_ok()) {
+                break;
+            }
+        }
+        String::from_utf8(asked).unwrap()
+    }
+
     /// A server that answers `text` to whatever it is asked, and the port it listens on.
     fn server(text: String) -> (Config, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut cfg = Config::default();
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
         let port = listener.local_addr().unwrap().port().to_string();
         cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port;
         let served = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut asked = Vec::new();
-            let mut buf = [0; 4096];
-            while !String::from_utf8_lossy(&asked).contains("\"stream\":true") {
-                let n = s.read(&mut buf).unwrap();
-                asked.extend_from_slice(&buf[..n]);
+            let asked = read_post(&mut s);
+            drop(listener);
+            if !asked.is_empty() {
+                s.write_all(text.as_bytes()).unwrap();
             }
-            s.write_all(text.as_bytes()).unwrap();
-            String::from_utf8_lossy(&asked).into()
+            asked
         });
         (cfg, served)
     }
@@ -532,6 +653,7 @@ mod tests {
     fn server_of_rounds(answers: Vec<String>) -> (Config, std::thread::JoinHandle<Vec<Value>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut cfg = Config::default();
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
         cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = listener.local_addr().unwrap().port().to_string();
         let served = std::thread::spawn(move || {
             let mut asked = vec![];
@@ -556,6 +678,8 @@ mod tests {
 
     #[test]
     fn working_in_a_folder() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
         let dir = std::env::temp_dir().join(format!("magma-test-loop-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("project")).unwrap();
         std::fs::write(dir.join("project/a.txt"), "one\n").unwrap();
@@ -593,13 +717,158 @@ mod tests {
     }
 
     #[test]
+    fn chat_decodes_events_across_http_chunks_and_rejects_truncation() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let event = piece(r#"{"content":"ñandú"}"#) + "\n\n";
+        let (left, right) = event.split_at(12);
+        let chunks = format!("{:x}\r\n{left}\r\n{:x}\r\n{right}\r\n", left.len(), right.len());
+        for (tail, expected) in [
+            ("E\r\ndata: [DONE]\n\n\r\n0\r\n\r\n", Ok(())),
+            ("E\r\ndata: [DO", Err(Problem::Cut)),
+        ] {
+            let (cfg, served) = server(format!("{head}{chunks}{tail}"));
+            let r = ask(&cfg, plain(said(&["hello"])), || {});
+            assert_eq!(wait(&r), expected);
+            assert_eq!(r.look().text, "ñandú");
+            assert!(served.join().unwrap().to_ascii_lowercase().contains("connection: close\r\n"));
+        }
+        let (cfg, _) = server("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".into());
+        assert_eq!(wait(&ask(&cfg, plain(said(&["hello"])), || {})), Err(Problem::Key));
+    }
+
+    #[test]
+    fn dropping_a_chat_interrupts_a_stalled_chunked_reply() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = Config::default();
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = listener.local_addr().unwrap().port().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = ask(&cfg, plain(said(&["question"])), move || { let _ = tx.send(()); });
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert!(read_post(&mut stream).starts_with("POST /v1/chat/completions "));
+        let event = piece(r#"{"content":"first"}"#) + "\n\n";
+        write!(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n", event.len()).unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(r.look().text, "first");
+        std::thread::sleep(Duration::from_millis(50));
+        drop(r);
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn answer_now_stays_with_the_active_chat() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        let original = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        original.set_nonblocking(true).unwrap();
+        other.set_nonblocking(true).unwrap();
+        let accept = || {
+            let start = Instant::now();
+            loop {
+                if let Ok((s, _)) = original.accept() {
+                    s.set_nonblocking(false).unwrap();
+                    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    return s;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let mut cfg = Config::default();
+        cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = original.local_addr().unwrap().port().to_string();
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = ask(&cfg, plain(said(&["question"])), move || { let _ = tx.send(()); });
+        let mut stream = accept();
+        assert!(r.answer_now().is_none());
+        assert!(read_post(&mut stream).starts_with("POST /v1/chat/completions "));
+        let thought = piece(r#"{"reasoning_content":"thinking"}"#);
+        write!(stream, "HTTP/1.0 200 OK\r\n\r\n{thought}\n\n").unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = other.local_addr().unwrap().port().to_string();
+        cfg.extra_args.clear();
+        // A second binding makes ownership ambiguous even though the stream is still open.
+        let conflict = TcpListener::bind(("127.0.0.2", original.local_addr().unwrap().port())).unwrap();
+        r.answer_now().unwrap().join().unwrap();
+        assert!(original.accept().is_err());
+        drop(conflict);
+        let worker = r.answer_now().unwrap();
+        let mut control = accept();
+        let sent = read_post(&mut control);
+        assert!(sent.starts_with("POST /v1/answer_now "));
+        assert!(sent.to_ascii_lowercase().contains("authorization: bearer dummy\r\n"));
+        assert!(sent.to_ascii_lowercase().contains("connection: close\r\n"));
+        assert!(sent.ends_with(r#"{"request_id":"chatcmpl-1"}"#));
+        write!(control, "HTTP/1.0 302 Found\r\nLocation: {}/other\r\nContent-Length: 0\r\n\r\n", cfg.base_url()).unwrap();
+        worker.join().unwrap();
+        assert!(other.accept().is_err(), "answer_now reached the new port");
+        write!(stream, "data: [DONE]\n\n").unwrap();
+        assert_eq!(wait(&r), Ok(()));
+        assert!(r.answer_now().is_none());
+    }
+
+    #[test]
+    fn a_foreign_listener_gets_no_conversation() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        for keyed in [true, false] {
+            let (mut cfg, served) = server("HTTP/1.0 200 OK\r\n\r\ndata: [DONE]\n\n".into());
+            cfg.executable = "missing-test-engine".into();
+            if keyed {
+                cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+            }
+            let result = wait(&ask(&cfg, plain(said(&["private history", "reply", "question"])), || {}));
+            if result.is_err() {
+                // Wake the fixture when the client refused to connect.
+                drop(std::net::TcpStream::connect(("127.0.0.1", cfg.port())).unwrap());
+            }
+            assert!(served.join().unwrap().is_empty(), "sent a request with keyed={keyed}");
+            assert_eq!(result, Err(Problem::Unverified));
+        }
+    }
+
+    #[test]
+    fn a_tool_round_requires_the_original_listener() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        let call = piece(r#"{"tool_calls":[{"index":0,"id":"c0","function":{"name":"read_file","arguments":"{}"}}]}"#);
+        let (cfg, served) = server(format!("HTTP/1.0 200 OK\r\n\r\n{call}\n\ndata: [DONE]\n\n"));
+        // A missing path produces a tool result without touching any files.
+        let folder = Folder::open(std::path::Path::new("src"), false, Default::default(), &[]).ok().unwrap();
+        let r = ask(&cfg, Ask { folder: Some(folder), ..plain(said(&["question"])) }, || {});
+        assert_eq!(wait(&r), Err(Problem::Unverified));
+        assert_eq!(r.look().trace.last().unwrap()["role"], "tool");
+        assert!(served.join().unwrap().starts_with("POST /v1/chat/completions "));
+    }
+
+    #[test]
+    fn a_redirect_cannot_supply_a_chat_reply() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        let (cfg, served) = server("HTTP/1.0 307 Temporary Redirect\r\nLocation: /other\r\n\r\ndata: [DONE]\n\n".into());
+        assert_eq!(wait(&ask(&cfg, plain(said(&["question"])), || {})), Err(Problem::Cut));
+        served.join().unwrap();
+    }
+
+    #[test]
     fn a_conversation_over_the_network() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
         let head = "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
-        let (cfg, served) = server(format!("{head}{}\n\ndata: [DONE]\n\n", piece(r#"{"content": "ñandú"}"#)));
+        let (mut cfg, served) = server(format!("{head}{}\n\ndata: [DONE]\n\n", piece(r#"{"content": "ñandú"}"#)));
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
         let r = ask(&cfg, Ask { instructions: " be brief\n", effort: Some("low"), ..plain(said(&["a", "b", "c"])) }, || {});
         assert_eq!(wait(&r), Ok(()));
         assert_eq!(r.look().text, "ñandú");
         let asked = served.join().unwrap();
+        assert!(asked.to_ascii_lowercase().contains("authorization: bearer dummy\r\n"));
         assert!(asked.contains(r#""messages":[{"content":"be brief","role":"system"},{"content":"a","role":"user"}"#), "{asked}");
         assert!(asked.contains(r#"{"content":"b","role":"assistant"}"#) && asked.contains(r#""reasoning_effort":"low""#), "{asked}");
 
@@ -620,18 +889,15 @@ mod tests {
         let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let mut cfg = cfg;
         cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = free.to_string();
-        assert_eq!(wait(&ask(&cfg, plain(said(&["a"])), || {})), Err(Problem::Unreachable));
+        assert_eq!(wait(&ask(&cfg, plain(said(&["a"])), || {})), Err(Problem::Unverified));
     }
 
-    /// With Basalt running (MAGMA_TEST_PORT) and a model that sees; MAGMA_TEST_FILES: folder with the files, and "what to ask|what
+    /// With Basalt running (MAGMA_TEST_PORT and MAGMA_TEST_CONFIG) and a model that sees; MAGMA_TEST_FILES: folder with the files, and "what to ask|what
     /// the answer has" in a `.ask` file beside each one.
     #[test]
     #[ignore]
     fn real_files() {
-        let mut cfg = Config::default();
-        if let Ok(port) = std::env::var("MAGMA_TEST_PORT") {
-            cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port;
-        }
+        let cfg = real_chat_config();
         let model = api::health(&cfg).model.expect("Basalt is not running");
         let can = api::abilities(&cfg, &model).unwrap();
         assert!(can.images && can.documents, "{can:?}");
@@ -656,12 +922,11 @@ mod tests {
         }
     }
 
-    /// With Basalt running (MAGMA_TEST_PORT): jobs in a folder, with what it did checked in the disk.
+    /// With Basalt running (MAGMA_TEST_PORT and MAGMA_TEST_CONFIG): jobs in a folder, with what it did checked in the disk.
     #[test]
     #[ignore]
     fn real_folder() {
-        let mut cfg = Config::default();
-        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = std::env::var("MAGMA_TEST_PORT").unwrap();
+        let cfg = real_chat_config();
         let model = api::health(&cfg).model.expect("Basalt is not running");
         assert!(api::abilities(&cfg, &model).unwrap().tools);
         let top = std::env::temp_dir().join(format!("magma-real-folder-{}", std::process::id()));
@@ -722,12 +987,11 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
-    /// With Basalt running (MAGMA_TEST_PORT): the same with two folders at once, and the tokens it counts.
+    /// With Basalt running (MAGMA_TEST_PORT and MAGMA_TEST_CONFIG for listener verification).
     #[test]
     #[ignore]
     fn real_folders() {
-        let mut cfg = Config::default();
-        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = std::env::var("MAGMA_TEST_PORT").unwrap();
+        let cfg = real_chat_config();
         let model = api::health(&cfg).model.expect("Basalt is not running");
         let long = "The quick brown fox jumps over the lazy dog. ".repeat(400);
         let count = |messages: &[(bool, &str)]| api::count_tokens(&cfg, &model, messages);

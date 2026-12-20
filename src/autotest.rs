@@ -130,11 +130,18 @@ pub fn run(
             Err(e) => row.error = e,
             Ok(started) => {
                 let mut child = started.child;
-                let pid = child.id();
                 let outcome = measure(&c, &mut child, &started.log, lang, cancel, &|f, w| step(f, w));
                 step(0.93, t(lang, "stopping_btn"));
-                launcher::stop(&c, Some(pid), &|_| {});
-                let _ = child.wait();
+                let report = launcher::stop_benchmark(&c, &mut child);
+                if report.foreign {
+                    return Err(t(lang, "test_unverified").into());
+                }
+                if report.still_listening {
+                    return Err(launcher::stop_summary(&report, lang).1);
+                }
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    return Err(t(lang, "stop_failed").into());
+                }
                 match outcome {
                     Ok((load_s, speeds)) => {
                         row.tok_s = Some(speeds.iter().sum::<f64>() / speeds.len() as f64);
@@ -269,8 +276,41 @@ fn measure(
         std::thread::sleep(Duration::from_millis(700));
     };
     let load_s = t0.elapsed().as_secs_f64();
+    let speeds = measure_speeds(cfg, child.id(), &model, lang, cancel, step)?;
+    Ok((load_s, speeds))
+}
+
+fn measure_speeds(
+    cfg: &Config,
+    pid: u32,
+    model: &str,
+    lang: Lang,
+    cancel: &AtomicBool,
+    step: &dyn Fn(f32, &str),
+) -> Result<Vec<f64>, String> {
+    let unverified = || t(lang, "test_unverified").to_string();
+    let listener = launcher::benchmark_listener(cfg, pid).ok_or_else(unverified)?;
+    let key = cfg.api_key();
+    let cancelled = || cancel.load(Ordering::SeqCst);
+    let measure = |prompt: &str, max| {
+        let result = api::chat_speed(&listener, key.as_deref(), model, prompt, max, &cancelled);
+        if cancelled() {
+            return Err(t(lang, "test_cancelled").to_string());
+        }
+        if !listener.current() {
+            return Err(unverified());
+        }
+        result.map_err(|error| match error {
+            api::SpeedError::Unverified => unverified(),
+            api::SpeedError::LowRam => t(lang, "results_low_ram").into(),
+            api::SpeedError::Http(401 | 403) => t(lang, "chat_key").into(),
+            api::SpeedError::Http(code) => crate::i18n::reason(lang, &format!("HTTP {code}")),
+            api::SpeedError::Timeout => crate::i18n::reason(lang, "timeout"),
+            api::SpeedError::NoReply => crate::i18n::reason(lang, "response without tokens"),
+        })
+    };
     step(0.62, t(lang, "test_measuring"));
-    api::chat_speed(cfg, &model, WARMUP.0, WARMUP.1)?;
+    measure(WARMUP.0, WARMUP.1)?;
     let mut speeds = vec![];
     for (k, (prompt, max)) in PROMPTS.iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
@@ -280,14 +320,114 @@ fn measure(
             0.65 + 0.27 * k as f32 / PROMPTS.len() as f32,
             t(lang, "test_measuring"),
         );
-        speeds.push(api::chat_speed(cfg, &model, prompt, *max)?);
+        speeds.push(measure(prompt, *max)?);
     }
-    Ok((load_s, speeds))
+    Ok(speeds)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speed_requests_stay_with_the_started_process() {
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
+        use std::cell::RefCell;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let me = std::process::id();
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case { WrongChild, Conflict(usize), LateConflict, Cancel, CancelRead, Redirect, BadKey, LowRam, Fallback, Normal }
+        use Case::*;
+        for (case, expected) in [
+            (CancelRead, 1), (WrongChild, 0), (Conflict(0), 0), (Conflict(1), 1), (Conflict(2), 2),
+            (LateConflict, 3), (Cancel, 1), (Redirect, 1),
+            (BadKey, 1), (LowRam, 1), (Fallback, 3), (Normal, 3),
+        ] {
+            let pid = if case == WrongChild { me + 1 } else { me };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut cfg = Config::default();
+            cfg.executable = platform::exe_path(me).unwrap().display().to_string();
+            cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = addr.port().to_string();
+            if case != Fallback {
+                cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
+            }
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let signal = cancel.clone();
+            let server = std::thread::spawn(move || {
+                let mut requests = Vec::new();
+                let mut _late = None;
+                loop {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(&stream);
+                    let mut headers = String::new();
+                    while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+                    if headers.is_empty() {
+                        return requests;
+                    }
+                    let headers = headers.to_ascii_lowercase();
+                    let len = headers.lines().find_map(|s| s.strip_prefix("content-length: ")).unwrap_or("0");
+                    let mut bytes = vec![0; len.parse().unwrap()];
+                    reader.read_exact(&mut bytes).unwrap();
+                    if case == LateConflict && requests.len() == 2 {
+                        _late = Some(TcpListener::bind(("127.0.0.2", addr.port())).unwrap());
+                    }
+                    if case == CancelRead {
+                        signal.store(true, Ordering::SeqCst);
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        assert_eq!(stream.read(&mut [0]).unwrap(), 0, "client kept waiting after cancellation");
+                        requests.push(headers);
+                        continue;
+                    }
+                    let status = match case {
+                        Redirect => "307 Temporary Redirect\r\nLocation: /other",
+                        BadKey => "401 Unauthorized",
+                        LowRam => "503 Service Unavailable",
+                        _ => "200 OK",
+                    };
+                    let body = match case {
+                        BadKey => String::new(),
+                        LowRam => r#"{"error":{"message":"RAM low"}}"#.to_string(),
+                        Fallback => r#"{"usage":{"completion_tokens":12}}"#.to_string(),
+                        _ => format!(r#"{{"timings":{{"predicted_per_second":{}}}}}"#, requests.len() + 1),
+                    };
+                    requests.push(headers);
+                    write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let conflict = RefCell::new(None);
+            let index = std::cell::Cell::new(0);
+            let result = measure_speeds(&cfg, pid, "test", Lang::Es, &cancel, &|_, _| {
+                if case == Conflict(index.get()) {
+                    conflict.replace(Some(TcpListener::bind(("127.0.0.2", addr.port())).unwrap()));
+                }
+                if case == Cancel && index.get() == 1 {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                index.set(index.get() + 1);
+            });
+            let _ = TcpStream::connect(addr);
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), expected, "{case:?}");
+            for headers in requests {
+                assert!(headers.starts_with("post /v1/chat/completions "));
+                assert_eq!(headers.contains("authorization: bearer dummy\r\n"), case != Fallback);
+                assert!(headers.contains("connection: close\r\n"));
+            }
+            match case {
+                Normal => assert_eq!(result.unwrap(), [2.0, 3.0]),
+                Cancel | CancelRead => assert_eq!(result.unwrap_err(), t(Lang::Es, "test_cancelled")),
+                LowRam => assert_eq!(result.unwrap_err(), t(Lang::Es, "results_low_ram")),
+                BadKey => assert_eq!(result.unwrap_err(), t(Lang::Es, "chat_key")),
+                Fallback => assert!(result.unwrap().iter().all(|v| v.is_finite() && *v > 0.0)),
+                Redirect => assert!(result.is_err()),
+                _ => assert_eq!(result.unwrap_err(), t(Lang::Es, "test_unverified")),
+            }
+        }
+    }
 
     fn row(d: &str, kv: &str, tps: Option<f64>) -> TestRow {
         let mut values = BTreeMap::new();

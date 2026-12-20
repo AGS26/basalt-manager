@@ -520,7 +520,9 @@ impl BasaltApp {
                 });
             },
         );
-        ui.add_space(GAP);
+        between(ui);
+        check(ui, &mut self.cfg.ui.git_switch_from_subfolder, "set_git_switch_from_subfolder");
+        between(ui);
         ui.horizontal(|ui| {
             ui.label(RichText::new(t(lang, "sec_chat_instructions")).font(semibold(13.5)).color(fg()));
             help_button(ui, "chat_instructions", t(lang, "sec_chat_instructions"), || t(lang, if self.cfg.ui.chat_instructions.trim().is_empty() { "set_instructions_empty" } else { "set_instructions_note" }), 290.0);

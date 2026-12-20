@@ -16,7 +16,7 @@ use crate::probe::{self, parse_version};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -332,7 +332,7 @@ fn folders(home: &Path, current: &Path) -> Vec<(Option<Version>, PathBuf)> {
     let named = |d: &Path| d.file_name().and_then(|n| parse_version(&n.to_string_lossy()));
     let mut found: Vec<PathBuf> =
         std::fs::read_dir(home).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| is_version_folder(d)).collect();
-    if has_exe(current) && !found.iter().any(|d| d == current) {
+    if !current.as_os_str().is_empty() && has_exe(current) && !found.iter().any(|d| d == current) {
         found.push(current.to_path_buf());
     }
     let mut out: Vec<_> = found.into_iter().map(|d| (named(&d), d)).collect();
@@ -352,7 +352,8 @@ pub struct Installed {
     pub size: u64,
 }
 
-/// What is installed, newest first. `before`: what this returned last time, to ask only the new ones for their flags.
+/// What is installed, newest first. Only the configured executable may answer probes.
+/// Other folders get their version from the name and their flags from earlier checks, if any.
 /// Without `whole`, only which ones there are: the flags and the size take a moment.
 pub fn installed(cfg: &Config, before: &[Installed], whole: bool) -> Vec<Installed> {
     let current = PathBuf::from(cfg.basalt_dir.trim());
@@ -360,20 +361,21 @@ pub fn installed(cfg: &Config, before: &[Installed], whole: bool) -> Vec<Install
     let mut out: Vec<Installed> = folders(&cfg.basalt_home(), &current)
         .into_iter()
         .filter_map(|(version, dir)| {
-            let runtime = env.runtime(cfg, &dir);
-            let mut ready = runtime.is_some() || dir == current;
-            let old = before.iter().find(|i| i.dir == dir && i.ready == ready && (!whole || i.size > 0 && (i.flags.is_some() || !ready)));
+            let selected = dir == current;
+            if !selected && version.is_none() {
+                return None;
+            }
+            let runtime_known = env.runtime(cfg, &dir).is_some();
+            let mut ready = runtime_known || selected;
+            let old = before.iter().find(|i| {
+                i.dir == dir && i.ready == ready && (!whole || i.size > 0 && (!selected || i.flags.is_some()))
+            });
             if let Some(i) = old {
                 return Some(i.clone());
             }
-            let runtime_known = runtime.is_some();
-            let mut c = cfg.clone();
-            if dir != current {
-                c.use_install(&dir, &runtime.unwrap_or_default());
-            }
-            let exe = dir.join("bin").join(EXE);
-            let version = version.or_else(|| parse_version(&probe::version(&c, &exe)?))?;
-            let flags = if whole && ready { probe::help_flags(&c, &exe) } else { None };
+            let exe = if selected { cfg.executable() } else { None };
+            let version = version.or_else(|| parse_version(&probe::version(cfg, exe.as_deref()?)?))?;
+            let flags = if whole { exe.as_deref().and_then(|p| probe::help_flags(cfg, p)) } else { None };
             // the one in use may run with a Python of the user's: it is ready if it answers
             ready = ready && (runtime_known || !whole || flags.is_some());
             let size = if whole { folder_size(&dir, &env.cuda()) } else { 0 };
@@ -459,11 +461,96 @@ fn cuda_in(root: &Path) -> PathBuf {
 
 pub struct Env {
     root: PathBuf,
+    legacy: Option<PathBuf>,
+}
+
+const OWNER: &str = ".magma-runtime-v1";
+
+fn redirected(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT includes junctions.
+        if m.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    m.is_symlink()
+}
+
+fn owned(root: &Path) -> bool {
+    root.symlink_metadata().is_ok_and(|m| m.is_dir() && !redirected(&m))
+        && root.join(OWNER).symlink_metadata().is_ok_and(|m| m.is_file() && !redirected(&m) && m.len() == 0)
 }
 
 impl Env {
     pub fn of(cfg: &Config) -> Self {
-        Env { root: cfg.basalt_home().join("env") }
+        let home = cfg.basalt_home();
+        let root = home.join("env");
+        let alternate = home.join(".magma-env");
+        // Never adopt a pre-existing directory. Older installations can still supply ready runtimes.
+        if root.symlink_metadata().is_ok_and(|m| m.is_dir() && !redirected(&m)) && !owned(&root) {
+            return Env { root: alternate, legacy: Some(root) };
+        }
+        if !root.exists() && owned(&alternate) {
+            return Env { root: alternate, legacy: None };
+        }
+        Env { root, legacy: None }
+    }
+
+    /// Only the creator may mark a new directory. Check before entering any cleanup path, including on failure.
+    pub(crate) fn writable(&self) -> Result<std::fs::File, Failure> {
+        self.ensure_root()?;
+        let parent = platform::open_parent(&self.root).map_err(|e| Failure::Other(e.to_string()))?;
+        self.validate()?;
+        Ok(parent)
+    }
+
+    fn ensure_root(&self) -> Result<(), Failure> {
+        let failed = |e: std::io::Error| Failure::Other(e.to_string());
+        if let Some(home) = self.root.parent() {
+            std::fs::create_dir_all(home).map_err(failed)?;
+        }
+        match std::fs::create_dir(&self.root) {
+            Ok(()) => {
+                std::fs::File::create_new(self.root.join(OWNER)).map_err(failed)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(failed(e)),
+        }
+        if !owned(&self.root) {
+            return Err(Failure::Other("unverified runtime folder".into()));
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), Failure> {
+        let failed = |e: std::io::Error| Failure::Other(e.to_string());
+        let unsafe_path = || Failure::Other("unverified runtime folder".into());
+        if !owned(&self.root) {
+            return Err(unsafe_path());
+        }
+        for entry in std::fs::read_dir(&self.root).map_err(failed)? {
+            let path = entry.map_err(failed)?.path();
+            if redirected(&path.symlink_metadata().map_err(failed)?) {
+                return Err(unsafe_path());
+            }
+            if path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("downloads")) {
+                for file in std::fs::read_dir(path).map_err(failed)? {
+                    let m = file.map_err(failed)?.metadata().map_err(failed)?;
+                    if !m.is_file() || redirected(&m) {
+                        return Err(unsafe_path());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ready_dir(&self, name: impl AsRef<Path>, ready: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+        owned(&self.root).then_some(&self.root).into_iter().chain(&self.legacy)
+            .map(|d| d.join(&name))
+            .find(|d| d.symlink_metadata().is_ok_and(|m| m.is_dir() && !redirected(&m)) && ready(d))
     }
 
     fn uv(&self) -> PathBuf {
@@ -483,11 +570,6 @@ impl Env {
         self.root.join("downloads")
     }
 
-    /// What is half done; emptied before and after.
-    fn tmp(&self) -> PathBuf {
-        self.root.join("tmp")
-    }
-
     /// The environment for the packages a version asks for. None if it does not say which ones.
     fn packages(&self, version: &Path) -> Option<Packages> {
         let read = |name: &str| std::fs::read(version.join(name)).ok();
@@ -501,23 +583,28 @@ impl Env {
         Some(Packages { dir: self.root.join(format!("packages-{hash}")), python, locked })
     }
 
+    fn ready_python(&self, packages: &Packages) -> Option<PathBuf> {
+        let dir = self.ready_dir(packages.dir.file_name()?, |dir| {
+            let candidate = Packages { dir: dir.to_path_buf(), ..*packages };
+            candidate.ready()
+        })?;
+        Some(venv_python(&dir))
+    }
+
     /// What a version would run with. None if something has to be installed first.
     pub fn runtime(&self, cfg: &Config, version: &Path) -> Option<Runtime> {
         let python = if venv_python(&version.join(".venv")).is_file() {
             None
         } else {
-            Some(self.packages(version).filter(Packages::ready).map(|p| p.python_exe())?)
+            Some(self.ready_python(&self.packages(version)?)?)
         };
-        let common = Some(self.cuda()).filter(|d| has_cuda(d));
+        let common = self.ready_dir("cuda", has_cuda);
         let own = || Some(cuda_in(&site_packages(&version.join(".venv")))).filter(|d| has_cuda(d));
         let cuda = common.or_else(own);
         if cuda.is_none() && !has_other_cuda(cfg, None) {
             return None;
         }
-        let msvc = (!system_msvc()).then(|| self.msvc());
-        if msvc.as_ref().is_some_and(|d| !has_msvc(d)) {
-            return None;
-        }
+        let msvc = if system_msvc() { None } else { Some(self.ready_dir("msvc", has_msvc)?) };
         Some(Runtime { python, cuda, msvc })
     }
 }
@@ -693,7 +780,7 @@ pub fn needs(cfg: &Config, target: &Target) -> Needs {
         Target::Release(r) => (n.basalt, n.disk) = (r.size, r.size * 7 / 2),
         Target::Folder(_, dir) => {
             let own = venv_python(&dir.join(".venv")).is_file();
-            packages = !own && !env.packages(dir).is_some_and(|p| p.ready());
+            packages = !own && env.packages(dir).and_then(|p| env.ready_python(&p)).is_none();
         }
     }
     if packages {
@@ -706,7 +793,7 @@ pub fn needs(cfg: &Config, target: &Target) -> Needs {
         n.cuda = CUDA.iter().map(|f| f.size).sum();
         n.disk += n.cuda + CUDA_DISK;
     }
-    if !system_msvc() && !has_msvc(&env.msvc()) {
+    if !system_msvc() && env.ready_dir("msvc", has_msvc).is_none() {
         n.msvc = MSVC.size;
         n.disk += MSVC.size + MSVC_DISK;
     }
@@ -715,7 +802,7 @@ pub fn needs(cfg: &Config, target: &Target) -> Needs {
 
 /// Where the libraries are already: nothing has to be downloaded then.
 fn cuda_source(cfg: &Config, env: &Env) -> Option<CudaSource> {
-    if has_cuda(&env.cuda()) || has_other_cuda(cfg, Some(&cfg.basalt_home())) {
+    if env.ready_dir("cuda", has_cuda).is_some() || has_other_cuda(cfg, Some(&cfg.basalt_home())) {
         return Some(CudaSource::Ready);
     }
     let set = cfg.env_path_prepend.iter().map(|p| PathBuf::from(p.trim()));
@@ -730,28 +817,100 @@ enum CudaSource {
     Version(PathBuf),
 }
 
+/// The package hash is only known after extraction. Pin existing candidates
+/// before any progress callback, then clean only the one actually needed.
+struct Components {
+    root: platform::InstallDir,
+    dirs: Vec<platform::InstallDir>,
+}
+
+impl Components {
+    fn pin(env: &Env) -> std::io::Result<Self> {
+        let root = platform::InstallDir::runtime(&env.root, None)?;
+        let mut dirs = Vec::new();
+        for entry in std::fs::read_dir(&env.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let packages = name.strip_prefix("packages-").is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+            if (matches!(name, "cuda" | "msvc") || packages) && entry.file_type()?.is_dir() {
+                dirs.push(platform::InstallDir::runtime(&entry.path(), None)?);
+            }
+        }
+        root.check()?;
+        Ok(Self { root, dirs })
+    }
+
+    fn clear(&mut self, path: &Path) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        self.root.check()?;
+        if !owned(&self.root.path) || path.parent() != Some(self.root.path.as_path()) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if let Some(i) = self.dirs.iter().position(|d| d.path == path) {
+            self.dirs.swap_remove(i).clean()?;
+        }
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        }
+    }
+}
+
 struct Work<'a> {
     cfg: &'a Config,
     env: Env,
+    tmp: &'a Path,
     cancel: &'a AtomicBool,
     report: &'a dyn Fn(Stage, u64),
 }
 
+struct Archive {
+    checked: platform::CheckedDownload,
+    _guard: download::Guard,
+    #[cfg(target_os = "linux")]
+    wheel: bool,
+}
+
+/// Prefer the Windows system tar because other versions on PATH may not read zip files.
+fn tar() -> Command {
+    let system = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("tar.exe"));
+    Command::new(system.filter(|t| t.is_file()).unwrap_or_else(|| "tar".into()))
+}
+
 impl Work<'_> {
-    fn fetch(&self, name: &str, url: &str, size: u64, sha256: &str, stage: &dyn Fn(Step) -> (Stage, u64)) -> Result<PathBuf, Stop> {
+    fn fetch(&self, name: &str, url: &str, size: u64, sha256: &str, stage: &dyn Fn(Step) -> (Stage, u64)) -> Result<Archive, Stop> {
         std::fs::create_dir_all(self.env.downloads())?;
         let dest = self.env.downloads().join(name);
-        download::fetch(&Job { url, dest: &dest, size, sha256 }, self.cancel, &|step| {
+        let job = Job { url, dest: &dest, size, sha256 };
+        let guard = download::fetch(&job, self.cancel, &|step| {
             let (stage, size) = stage(step);
             (self.report)(stage, size)
         })?;
-        Ok(dest)
+        // The lock coordinates Magma instances. Verify the exact handle that
+        // the extractor will read, even when fetch reused an existing file.
+        let mut checked = platform::CheckedDownload::open(&dest)?;
+        if !download::matches_download(&checked.file, &job, self.cancel, &|_| {})? {
+            return Err(Stop::Failed(Failure::Other("SHA-256 mismatch".into())));
+        }
+        checked.file.rewind()?;
+        Ok(Archive {
+            checked,
+            _guard: guard,
+            #[cfg(target_os = "linux")]
+            wheel: name.ends_with(".whl"),
+        })
     }
 
     /// Runs a program to its end. Its error is the line that says it.
-    fn run(&self, mut cmd: Command, timeout: Duration) -> Result<(), Stop> {
+    fn run(&self, cmd: Command, timeout: Duration) -> Result<(), Stop> {
+        self.run_with_input(cmd, timeout, Stdio::null())
+    }
+
+    fn run_with_input(&self, mut cmd: Command, timeout: Duration, input: Stdio) -> Result<(), Stop> {
         platform::no_window(&mut cmd);
-        let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+        let mut child = cmd.stdin(input).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
         let mut err = child.stderr.take();
         let reader = std::thread::spawn(move || {
             let mut bytes = vec![];
@@ -775,39 +934,47 @@ impl Work<'_> {
         if status.success() { Ok(()) } else { Err(Stop::Failed(Failure::Other(error_line(&text)))) }
     }
 
-    /// Unpacks a zip with the `tar` of Windows (10 1803 and later), not the first one of the PATH: others cannot. The one of
-    /// Linux cannot either, but there only the packages of Python are a zip.
-    fn unpack(&self, zip: &Path, to: &Path) -> Result<(), Stop> {
+    fn unpack(&self, archive: Archive, to: &Path) -> Result<(), Stop> {
+        let check = || -> Result<(), Stop> {
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(Stop::Cancelled);
+            }
+            if !archive.checked.still_present()? {
+                return Err(Stop::Failed(Failure::Other("invalid download file".into())));
+            }
+            Ok(())
+        };
+        check()?;
         std::fs::create_dir_all(to)?;
+        let input = archive.checked.file.try_clone()?;
         #[cfg(target_os = "linux")]
-        if zip.extension().is_some_and(|e| e == "whl") {
-            return crate::wheel::unpack(zip, to, self.cancel).map_err(|e| match e.kind() {
+        if archive.wheel {
+            crate::wheel::unpack(input, to, self.cancel).map_err(|e| match e.kind() {
                 std::io::ErrorKind::Interrupted => Stop::Cancelled,
                 _ => e.into(),
-            });
+            })?;
+            return check();
         }
-        let system = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("tar.exe"));
-        let mut cmd = Command::new(system.filter(|t| t.is_file()).unwrap_or_else(|| "tar".into()));
-        cmd.arg("-xf").arg(zip).arg("-C").arg(to);
-        self.run(cmd, Duration::from_secs(600))
+        // Windows tar reads zip and wheel files. Linux tar needs explicit gzip on stdin.
+        let mut cmd = tar();
+        cmd.arg(if ARCHIVE == ".tar.gz" { "-xzf" } else { "-xf" }).arg("-").arg("-C").arg(to);
+        self.run_with_input(cmd, Duration::from_secs(600), input.into())?;
+        check()
     }
 
-    fn install(&self, target: &Target) -> Result<PathBuf, Stop> {
+    fn install(&self, target: &Target, mut components: Components) -> Result<(PathBuf, HashSet<String>), Stop> {
         let needs = needs(self.cfg, target);
-        let tmp = self.env.tmp();
-        clear(&tmp)?;
-        std::fs::create_dir_all(&tmp)?;
+        let tmp = self.tmp;
         // what an earlier download left is already counted as taken
         let part = folder_size(&self.env.downloads(), Path::new(""));
         let room = (needs.disk + DISK_MARGIN).saturating_sub(part);
-        if let Some(free) = disk_free(&tmp).filter(|f| *f < room) {
+        if let Some(free) = disk_free(tmp).filter(|f| *f < room) {
             return Err(Stop::Failed(Failure::NoSpace(room - free)));
         }
-        let dir = match target {
+        let checked = match target {
             Target::Folder(_, dir) => {
-                self.prepare(dir)?;
-                self.check(dir, target.version())?;
-                dir.clone()
+                self.prepare(dir, &mut components)?;
+                (dir.clone(), self.check(dir, target.version())?)
             }
             Target::Release(r) => {
                 let place = self.cfg.basalt_home().join(&r.folder);
@@ -816,33 +983,42 @@ impl Work<'_> {
                 }
                 let zip = self.fetch(&format!("{}{ARCHIVE}", r.folder), &r.url, r.size, &r.sha256, &|s| (Stage::Basalt(s), r.size))?;
                 (self.report)(Stage::Unpack, 0);
-                self.unpack(&zip, &tmp)?;
+                self.unpack(zip, tmp)?;
                 let new = tmp.join(&r.folder);
-                self.prepare(&new)?;
-                self.check(&new, r.version)?;
+                self.prepare(&new, &mut components)?;
+                let flags = self.check(&new, r.version)?;
                 // its place at the end: what is there always works
                 rename(&new, &place)?;
-                place
+                (place, flags)
             }
         };
-        let _ = clear(&tmp);
-        let _ = clear(&self.env.downloads());
-        Ok(dir)
+        Ok(checked)
     }
 
     /// Makes sure that the Python and the CUDA a version needs are there.
-    fn prepare(&self, version: &Path) -> Result<(), Stop> {
-        match cuda_source(self.cfg, &self.env) {
-            Some(CudaSource::Ready) => {}
-            Some(CudaSource::Version(from)) => share_cuda(&from, &self.env.cuda())?,
-            None => self.download_cuda()?,
+    fn prepare(&self, version: &Path, components: &mut Components) -> Result<(), Stop> {
+        let libraries = match cuda_source(self.cfg, &self.env) {
+            Some(CudaSource::Ready) => None,
+            Some(CudaSource::Version(from)) => {
+                let to = self.tmp.join("cuda");
+                share_cuda(&from, &to)?;
+                Some(to)
+            }
+            None => Some(self.download_cuda()?),
+        };
+        if let Some(libraries) = libraries {
+            if !has_cuda(&libraries) {
+                return Err(Stop::Failed(Failure::Other("the CUDA packages do not have the libraries".into())));
+            }
+            components.clear(&self.env.cuda())?;
+            rename(&libraries, &self.env.cuda())?;
         }
-        if !system_msvc() && !has_msvc(&self.env.msvc()) {
+        if !system_msvc() && self.env.ready_dir("msvc", has_msvc).is_none() {
             (self.report)(Stage::Msvc, 0);
             let wheel = self.fetch(MSVC.name, MSVC.url, MSVC.size, MSVC.sha256, &|_| (Stage::Msvc, 0))?;
-            let to = self.env.tmp().join("msvc");
-            self.unpack(&wheel, &to)?;
-            clear(&self.env.msvc())?;
+            let to = self.tmp.join("msvc");
+            self.unpack(wheel, &to)?;
+            components.clear(&self.env.msvc())?;
             rename(&MSVC_IN_WHEEL.iter().fold(to, |d, p| d.join(p)), &self.env.msvc())?;
         }
         if venv_python(&version.join(".venv")).is_file() {
@@ -851,16 +1027,16 @@ impl Work<'_> {
         (self.report)(Stage::Python, 0);
         let none = || Stop::Failed(Failure::Other("no uv.lock or requirements.txt in this version".into()));
         let packages = self.env.packages(version).ok_or_else(none)?;
-        if packages.ready() {
+        if self.env.ready_python(&packages).is_some() {
             return Ok(());
         }
         if !self.env.uv().is_file() {
             let zip = self.fetch(UV.name, UV.url, UV.size, UV.sha256, &|_| (Stage::Python, 0))?;
-            let to = self.env.tmp().join("uv");
-            self.unpack(&zip, &to)?;
+            let to = self.tmp.join("uv");
+            self.unpack(zip, &to)?;
             rename(&to.join(UV_INSIDE), &self.env.uv())?;
         }
-        clear(&packages.dir)?; // one that was not finished
+        components.clear(&packages.dir)?; // one that was not finished
         let python = format!("{}.{}", packages.python.0, packages.python.1);
         let limit = Duration::from_secs(1800);
         if packages.locked {
@@ -878,7 +1054,6 @@ impl Work<'_> {
             self.run(pip, limit)?;
         }
         std::fs::write(packages.mark(), packages.dir.to_string_lossy().as_bytes())?;
-        let _ = clear(&self.env.root.join("cache"));
         Ok(())
     }
 
@@ -893,7 +1068,7 @@ impl Work<'_> {
         }
         cmd.current_dir(&self.env.root)
             .env("UV_PYTHON_INSTALL_DIR", self.env.root.join("python"))
-            .env("UV_CACHE_DIR", self.env.root.join("cache"))
+            .env("UV_CACHE_DIR", self.tmp.join("cache"))
             .env("UV_PYTHON_PREFERENCE", "only-managed")
             .env("UV_PYTHON_INSTALL_BIN", "0")
             .env("UV_PYTHON_INSTALL_REGISTRY", "0")
@@ -904,9 +1079,9 @@ impl Work<'_> {
         cmd
     }
 
-    fn download_cuda(&self) -> Result<(), Stop> {
+    fn download_cuda(&self) -> Result<PathBuf, Stop> {
         let total: u64 = CUDA.iter().map(|f| f.size).sum();
-        let to = self.env.tmp().join("cuda");
+        let to = self.tmp.join("cuda");
         let mut before = 0;
         for f in &CUDA {
             let add = |s: Step| match s {
@@ -915,19 +1090,14 @@ impl Work<'_> {
                 Step::Downloading(n) => Step::Downloading(before + n),
             };
             let wheel = self.fetch(f.name, f.url, f.size, f.sha256, &|s| (Stage::Cuda(add(s)), total))?;
-            self.unpack(&wheel, &to)?;
+            self.unpack(wheel, &to)?;
             before += f.size;
         }
-        let libraries = cuda_in(&to);
-        if !has_cuda(&libraries) {
-            return Err(Stop::Failed(Failure::Other("the CUDA packages do not have the libraries".into())));
-        }
-        clear(&self.env.cuda())?;
-        rename(&libraries, &self.env.cuda())
+        Ok(cuda_in(&to))
     }
 
     /// Does it run here? `serve --help` is answered by its server, so it tries Python and its packages too.
-    fn check(&self, dir: &Path, version: Version) -> Result<(), Stop> {
+    fn check(&self, dir: &Path, version: Version) -> Result<HashSet<String>, Stop> {
         (self.report)(Stage::Check, 0);
         let fail = |what: &str| Stop::Failed(Failure::DoesNotStart(what.into()));
         let runtime = self.env.runtime(self.cfg, dir).ok_or_else(|| fail("Python / CUDA"))?;
@@ -938,7 +1108,7 @@ impl Work<'_> {
             return Err(fail("--version"));
         }
         // (it ends as soon as it answers: the limit only counts when it is slow)
-        probe::help_flags_within(&cfg, &exe, Duration::from_secs(180)).map(|_| ()).ok_or_else(|| fail("serve --help"))
+        probe::help_flags_within(&cfg, &exe, Duration::from_secs(180)).ok_or_else(|| fail("serve --help"))
     }
 }
 
@@ -952,37 +1122,26 @@ fn error_line(text: &str) -> String {
 /// Puts the libraries of a version in `to`. On the same disk they are the same file with two names: no time, no room, and
 /// they stay when that version is deleted.
 fn share_cuda(from: &Path, to: &Path) -> Result<(), Stop> {
-    let half = to.with_extension("new");
-    clear(&half)?;
-    std::fs::create_dir_all(&half)?;
+    std::fs::create_dir(to)?;
     for e in std::fs::read_dir(from)?.flatten() {
         let p = e.path();
         // ("libcublas.so.13" has its version after)
         if e.file_name().to_string_lossy().to_lowercase().contains(LIBRARY) {
-            let dest = half.join(e.file_name());
+            let dest = to.join(e.file_name());
             if std::fs::hard_link(&p, &dest).is_err() {
                 std::fs::copy(&p, &dest)?;
             }
         }
     }
-    clear(to)?;
-    rename(&half, to)
-}
-
-/// Deletes a folder, if it is there.
-fn clear(dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 /// The antivirus can have something just written open for a moment.
 fn rename(from: &Path, to: &Path) -> Result<(), Stop> {
     let mut tries = 0;
     loop {
-        match std::fs::rename(from, to) {
-            Err(e) if tries >= 40 || e.kind() == std::io::ErrorKind::NotFound => return Err(e.into()),
+        match platform::rename_new(from, to) {
+            Err(e) if tries >= 40 || matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists) => return Err(e.into()),
             Err(_) => tries += 1,
             Ok(()) => return Ok(()),
         }
@@ -1098,7 +1257,11 @@ impl Versions {
                 s.active = None;
                 s.installed = now;
                 match result {
-                    Ok(dir) => {
+                    Ok((dir, flags)) => {
+                        // Keep the compatibility check for automatic switching without running the new binary again.
+                        if let Some(i) = s.installed.iter_mut().find(|i| i.dir == dir) {
+                            i.flags = Some(flags);
+                        }
                         if let Ok(mut d) = done.lock() {
                             *d = Some(dir);
                         }
@@ -1134,7 +1297,7 @@ impl Versions {
 
 /// Installs a version beside the others and returns its folder. Err(None): cancelled. Whatever happens, what was
 /// installed before stays as it was.
-pub fn install(cfg: &Config, target: &Target, cancel: &AtomicBool, progress: &dyn Fn(Active)) -> Result<PathBuf, Option<Failure>> {
+pub fn install(cfg: &Config, target: &Target, cancel: &AtomicBool, progress: &dyn Fn(Active)) -> Result<(PathBuf, HashSet<String>), Option<Failure>> {
     let meter = Mutex::new(Meter::default());
     let report = |stage: Stage, size: u64| {
         let speed = match &stage {
@@ -1146,52 +1309,120 @@ pub fn install(cfg: &Config, target: &Target, cancel: &AtomicBool, progress: &dy
         };
         progress(Active { version: target.version(), stage, size, speed });
     };
-    let work = Work { cfg, env: Env::of(cfg), cancel, report: &report };
-    let result = work.install(target);
-    if result.is_err() {
-        let _ = clear(&work.env.tmp());
+    if cancel.load(Ordering::SeqCst) {
+        return Err(None);
     }
+    let home = cfg.basalt_home();
+    std::fs::create_dir_all(&home).map_err(|e| Some(Failure::Other(e.to_string())))?;
+    // Installations share the runtime and clear all downloads on success.
+    let _guard = download::lock(&home.join(".magma-install")).map_err(|e| Some(Failure::Other(e)))?;
+    let env = Env::of(cfg);
+    env.ensure_root().map_err(Some)?;
+    let components = Components::pin(&env).map_err(|e| Some(Failure::Other(e.to_string())))?;
+    let scratch = platform::InstallDir::scratch(&env.root).map_err(|e| Some(Failure::Other(e.to_string())))?;
+    let work = Work { cfg, env, tmp: &scratch.path, cancel, report: &report };
+    let result = with_downloads(&work.env, || work.install(target, components));
+    let _ = scratch.clean();
     result.map_err(|e| match e {
         Stop::Cancelled => None,
         Stop::Failed(f) => Some(f),
     })
 }
 
+fn with_downloads<T>(env: &Env, install: impl FnOnce() -> Result<T, Stop>) -> Result<T, Stop> {
+    let downloads = platform::InstallDir::downloads(&env.root)?;
+    env.validate().map_err(Stop::Failed)?;
+    downloads.check()?;
+    let result = install()?;
+    if owned(&env.root) {
+        let _ = downloads.clean();
+    }
+    Ok(result)
+}
+
 pub fn delete(cfg: &Config, dir: &Path) -> Result<(), Failure> {
-    if dir == Path::new(cfg.basalt_dir.trim()) || !has_exe(dir) {
+    let guard = download::lock(&cfg.basalt_home().join(".magma-install")).map_err(Failure::Other)?;
+    delete_locked(cfg, dir, &guard, None)
+}
+
+fn delete_locked(cfg: &Config, dir: &Path, _guard: &download::Guard, runtime: Option<&platform::InstallDir>) -> Result<(), Failure> {
+    let failed = |e: std::io::Error| Failure::Delete(e.to_string());
+    if dir == Path::new(cfg.basalt_dir.trim()) {
+        return Err(Failure::Delete("in use".into()));
+    }
+    let version = platform::open_version(dir).map_err(failed)?;
+    if !has_exe(dir) {
         return Err(Failure::Delete("in use".into()));
     }
     if let Some(what) = belongings(cfg, dir) {
         return Err(Failure::Belongings(what));
     }
-    // with something of it open this fails at once, and nothing is left half deleted
-    let failed = |e: std::io::Error| Failure::Delete(e.to_string());
-    let gone = Env::of(cfg).tmp().join("deleted");
-    clear(&gone).map_err(failed)?;
-    gone.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(failed)?;
-    std::fs::rename(dir, &gone).map_err(failed)?;
-    clear(&gone).map_err(failed)
+    let (root, parent) = if let Some(runtime) = runtime {
+        if !owned(&runtime.path) {
+            return Err(Failure::Delete("unverified runtime folder".into()));
+        }
+        (runtime.path.clone(), runtime.checked_handle().map_err(failed)?)
+    } else {
+        let env = Env::of(cfg);
+        let parent = env.writable()?;
+        (env.root, parent)
+    };
+    let gone = platform::InstallDir::stage_version(&root, parent, dir, version).map_err(failed)?;
+    if !owned(&root) {
+        return Err(Failure::Delete("unverified runtime folder".into()));
+    }
+    gone.clean().map_err(failed)
 }
 
 /// Takes away every version in the folder of `cfg` and what they share: for an installation that is cancelled. `cfg` is
 /// no longer using any of them.
 pub fn delete_all(cfg: &Config) -> Result<(), Failure> {
-    for (_, dir) in folders(&cfg.basalt_home(), Path::new("")) {
-        delete(cfg, &dir)?;
+    delete_all_with(cfg, || {})
+}
+
+fn delete_all_with(cfg: &Config, before_cleanup: impl FnOnce()) -> Result<(), Failure> {
+    if !cfg.basalt_home().try_exists().map_err(|e| Failure::Other(e.to_string()))? {
+        return Ok(());
     }
-    clear(&Env::of(cfg).root).map_err(|e| Failure::Delete(e.to_string()))
+    let guard = download::lock(&cfg.basalt_home().join(".magma-install")).map_err(Failure::Other)?;
+    let env = Env::of(cfg);
+    let failed = |e: std::io::Error| Failure::Delete(e.to_string());
+    let existing = platform::InstallDir::runtime(&env.root, None);
+    let versions = folders(&cfg.basalt_home(), Path::new(""));
+    let runtime = match existing {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if versions.is_empty() {
+                return Ok(());
+            }
+            platform::InstallDir::runtime(&env.root, Some(OWNER)).map_err(failed)?
+        }
+        result => result.map_err(failed)?,
+    };
+    runtime.check().map_err(failed)?;
+    if versions.is_empty() && !owned(&env.root) {
+        return Ok(());
+    }
+    env.validate()?;
+    for (_, dir) in versions {
+        delete_locked(cfg, &dir, &guard, Some(&runtime))?;
+    }
+    before_cleanup();
+    runtime.check().map_err(failed)?;
+    env.validate()?;
+    runtime.clean().map_err(failed)
 }
 
 /// Bytes of everything `delete_all` deletes.
 pub fn size_of_all(cfg: &Config) -> u64 {
     let env = Env::of(cfg);
     let versions: u64 = folders(&cfg.basalt_home(), Path::new("")).iter().map(|f| folder_size(&f.1, &env.cuda())).sum();
-    versions + folder_size(&env.root, Path::new(""))
+    versions + if owned(&env.root) { folder_size(&env.root, Path::new("")) } else { 0 }
 }
 
 /// Does the folder have a version, or something they share? Then an installation there is not only its own.
 pub fn any(cfg: &Config) -> bool {
-    Env::of(cfg).root.exists() || !folders(&cfg.basalt_home(), Path::new("")).is_empty()
+    let env = Env::of(cfg);
+    env.legacy.is_some() || env.root.symlink_metadata().is_ok() || !folders(&cfg.basalt_home(), Path::new("")).is_empty()
 }
 
 /// Debug builds with `--snapshot`: `MAGMA_VERSIONS_DEMO=available|installing|failed` shows that state.
@@ -1252,6 +1483,47 @@ pub mod tests {
 
     fn libraries(dir: &Path) {
         CUDA_FILES.iter().for_each(|f| touch(&dir.join(f), f));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scans_only_probe_the_configured_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = home("scan");
+        let fake = |exe: &Path| {
+            touch(exe, "#!/bin/sh\necho \"$*\" >> calls\necho '0.7.3 --one --two --three --four --five'\n");
+            std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let unnamed = h.join("basalt-vother");
+        let sibling = version(&h, "0.8.0", "numpy==1");
+        let current = h.join("custom");
+        for dir in [&unnamed, &sibling, &current] {
+            fake(&dir.join("bin").join(EXE));
+        }
+        touch(&venv_python(&sibling.join(".venv")), "");
+        libraries(&cuda_in(&site_packages(&sibling.join(".venv"))));
+        let custom = current.join("chosen");
+        fake(&custom);
+        touch(&current.join("bin").join(EXE), "#!/bin/sh\ntouch wrong\n");
+        let cfg = Config {
+            basalt_dir: current.to_string_lossy().into(),
+            executable: custom.to_string_lossy().into(),
+            ..Config::default()
+        };
+        let quick = installed(&cfg, &[], false);
+        let full = installed(&cfg, &quick, true);
+        for dir in [&unnamed, &sibling] {
+            assert!(!dir.join("calls").exists(), "unexpected probe in {}", dir.display());
+        }
+        assert!(!current.join("wrong").exists());
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0].dir, sibling);
+        assert!(full[0].ready && full[0].flags.is_none());
+        assert_eq!(full[1].version, (0, 7, 3));
+        assert!(full[1].ready && full[1].flags.as_ref().unwrap().contains("--five"));
+        let calls = std::fs::read_to_string(current.join("calls")).unwrap();
+        assert!(calls.contains("--version") && calls.contains("serve --help"));
+        let _ = std::fs::remove_dir_all(h);
     }
 
     #[test]
@@ -1316,8 +1588,20 @@ pub mod tests {
         // nothing to download for CUDA: the ones of the old version are shared
         let target = Target::Folder((0, 8, 0), new.clone());
         assert_eq!((needs(&cfg, &target).cuda, needs(&cfg, &target).basalt), (0, 0));
-        share_cuda(&inside, &env.cuda()).unwrap();
+        let prior = env.root.join("cuda.new/personal");
+        touch(&prior, "keep");
+        let scratch = platform::InstallDir::scratch(&env.root).unwrap();
+        let staged = scratch.path.join("cuda");
+        share_cuda(&inside, &staged).unwrap();
+        std::fs::create_dir(env.cuda()).unwrap();
+        assert!(rename(&staged, &env.cuda()).is_err());
+        std::fs::remove_dir(env.cuda()).unwrap();
+        rename(&staged, &env.cuda()).unwrap();
+        scratch.clean().unwrap();
+        assert_eq!(std::fs::read(prior).unwrap(), b"keep");
         let packages = env.packages(&new).unwrap();
+        // A runtime created before ownership markers must still work without being adopted.
+        let env = Env::of(&cfg);
         touch(&packages.python_exe(), "");
         assert_eq!(env.runtime(&cfg, &new), None, "half made");
         touch(&packages.mark(), "elsewhere");
@@ -1328,13 +1612,19 @@ pub mod tests {
 
         cfg.use_install(&new, &runtime);
         assert_eq!((cfg.basalt_dir.clone(), cfg.python.clone()), (text(&new), text(&packages.python_exe())));
-        assert_eq!(cfg.env_path_prepend, [text(&env.cuda()), "D:/ffmpeg".into()]);
+        assert_eq!(cfg.env_path_prepend, [text(&h.join("env").join("cuda")), "D:/ffmpeg".into()]);
         let args = cfg.build_args(None).0;
         assert!(args.windows(2).any(|w| w[0] == "--python" && w[1] == cfg.python));
 
         // the old one can go now: the libraries stay
+        touch(&h.join("basalt-vother/bin").join(EXE), "");
         let seen = installed(&cfg, &[], false);
         assert_eq!(seen.iter().map(|i| (i.version, i.ready)).collect::<Vec<_>>(), [((0, 8, 0), true), ((0, 7, 3), true)]);
+        let mut full = installed(&cfg, &seen, true);
+        assert_eq!(full.len(), 2);
+        assert!(full[1].ready && full[1].flags.is_none());
+        full[1].flags = Some(HashSet::from(["--known".into()]));
+        assert_eq!(installed(&cfg, &full, true)[1], full[1]);
         let back = env.runtime(&cfg, &old).unwrap();
         let mut again = cfg.clone();
         again.use_install(&old, &back);
@@ -1342,7 +1632,124 @@ pub mod tests {
         assert_eq!(again.build_args(None), before.build_args(None));
         assert!(delete(&cfg, &new).is_err(), "the one in use");
         delete(&cfg, &old).unwrap();
-        assert!(!old.exists() && has_cuda(&env.cuda()) && new.exists());
+        assert!(!old.exists() && has_cuda(&h.join("env/cuda")) && new.exists());
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn version_removal_respects_the_installation_lock() {
+        let h = home("removal");
+        let cfg = Config { basalt_dir: h.join("unused").to_string_lossy().into_owned(), ..Config::default() };
+        let old = version(&h, "0.7.2", "original");
+        let other = version(&h, "0.7.3", "");
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        let pending = env.root.join("tmp/deleted/pending");
+        touch(&pending, "installing");
+
+        let guard = download::lock(&h.join(".magma-install")).unwrap();
+        assert!(delete(&cfg, &old).is_err());
+        assert!(delete_all(&cfg).is_err());
+        assert_eq!(std::fs::read_to_string(old.join("requirements.txt")).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&pending).unwrap(), "installing");
+        assert!(has_exe(&old) && has_exe(&other));
+        drop(guard);
+
+        delete(&cfg, &old).unwrap();
+        assert!(!old.exists() && has_exe(&other));
+        assert_eq!(std::fs::read_to_string(&pending).unwrap(), "installing");
+        delete_all(&cfg).unwrap();
+        assert!(!other.exists() && !env.root.exists());
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn bulk_removal_requires_the_runtime_marker_through_cleanup() {
+        let h = home("bulk-marker");
+        let cfg = Config { basalt_dir: h.join("unused").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        delete_all(&cfg).unwrap();
+        assert!(!env.root.exists());
+        let old = version(&h, "0.7.2", "");
+        delete_all(&cfg).unwrap();
+        assert!(!old.exists() && !env.root.exists());
+        env.writable().unwrap();
+        assert!(platform::InstallDir::runtime(&env.root, Some(OWNER)).is_err());
+        let file = env.root.join("cuda/library");
+        touch(&file, "keep");
+        let marker = env.root.join(OWNER);
+        let saved = h.join("marker");
+        let result = delete_all_with(&cfg, || std::fs::rename(&marker, &saved).unwrap());
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        delete_all(&cfg).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        std::fs::rename(saved, marker).unwrap();
+        delete_all(&cfg).unwrap();
+        assert!(!env.root.exists());
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn bulk_removal_preserves_a_substituted_runtime() {
+        let h = home("bulk-swap");
+        let cfg = Config { basalt_dir: h.join("unused").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        let old = version(&h, "0.7.2", "");
+        let moved = h.join("moved");
+        touch(&env.root.join("cuda/original"), "original");
+        let result = delete_all_with(&cfg, || {
+            assert!(!old.exists());
+            if std::fs::rename(&env.root, &moved).is_ok() {
+                touch(&env.root.join(OWNER), "");
+                touch(&env.root.join("personal"), "keep");
+            }
+        });
+        if moved.exists() {
+            assert_eq!(std::fs::read(env.root.join("personal")).unwrap(), b"keep");
+            assert_eq!(std::fs::read(moved.join("cuda/original")).unwrap(), b"original");
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+            assert!(!env.root.exists());
+        }
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn version_removal_checks_the_source_and_staged_directory() {
+        let h = home("version-swap");
+        let cfg = Config { basalt_dir: h.join("unused").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        let old = version(&h, "0.7.2", "original");
+        let moved = h.join("moved");
+        let parent = env.writable().unwrap();
+        let source = platform::open_version(&old).unwrap();
+        if std::fs::rename(&old, &moved).is_ok() {
+            touch(&old.join("personal"), "keep");
+            assert!(platform::InstallDir::stage_version(&env.root, parent, &old, source).is_err());
+            assert_eq!(std::fs::read(old.join("personal")).unwrap(), b"keep");
+            std::fs::rename(&old, h.join("replacement")).unwrap();
+            std::fs::rename(&moved, &old).unwrap();
+        } else {
+            drop((parent, source));
+        }
+
+        let staged = platform::InstallDir::stage_version(
+            &env.root, env.writable().unwrap(), &old, platform::open_version(&old).unwrap(),
+        ).unwrap();
+        let path = staged.path.clone();
+        assert!(!old.exists());
+        if std::fs::rename(&path, &moved).is_ok() {
+            touch(&path.join("personal"), "keep");
+            assert!(staged.clean().is_err());
+            assert_eq!(std::fs::read(path.join("personal")).unwrap(), b"keep");
+            assert_eq!(std::fs::read(moved.join("requirements.txt")).unwrap(), b"original");
+        } else {
+            staged.clean().unwrap();
+            assert!(!path.exists());
+        }
         let _ = std::fs::remove_dir_all(h);
     }
 
@@ -1392,15 +1799,290 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(h);
     }
 
-    /// Whatever goes wrong, there is no new version and nothing is left but what can be resumed.
+    #[test]
+    fn a_custom_installation_does_not_own_its_neighbor() {
+        let h = home("neighbor");
+        let cfg = Config { basalt_dir: h.join("custom").to_string_lossy().into(), ..Config::default() };
+        std::fs::create_dir(&cfg.basalt_dir).unwrap();
+        let files = ["tmp/deleted/user", "downloads/user", "cache/user"].map(|p| h.join("env").join(p));
+        for file in &files {
+            touch(file, "keep");
+        }
+        let check = || assert!(files.iter().all(|p| std::fs::read_to_string(p).as_deref().ok() == Some("keep")));
+        let r = release((0, 7, 3));
+        std::fs::create_dir(h.join(&r.folder)).unwrap();
+        let target = Target::Release(r);
+        assert!(install(&cfg, &target, &AtomicBool::new(false), &|_| {}).is_err());
+        check();
+        assert_eq!(install(&cfg, &target, &AtomicBool::new(true), &|_| {}), Err(None));
+        check();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = PathBuf::from(&cfg.basalt_dir);
+            let exe = dir.join("bin").join(EXE);
+            touch(&exe, "#!/bin/sh\necho '0.7.3 --one --two --three --four --five'\n");
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            touch(&venv_python(&dir.join(".venv")), "");
+            libraries(&Env::of(&cfg).cuda());
+            touch(&Env::of(&cfg).downloads().join("partial"), "");
+            let target = Target::Folder((0, 7, 3), dir.clone());
+            let (installed, flags) = install(&cfg, &target, &AtomicBool::new(false), &|_| {}).unwrap();
+            assert_eq!(installed, dir);
+            assert!(flags.contains("--five"));
+            assert!(!Env::of(&cfg).downloads().exists());
+            check();
+        }
+        delete(&cfg, &version(&h, "0.7.2", "")).unwrap();
+        check();
+        delete_all(&cfg).unwrap();
+        check();
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn redirected_runtime_folders_are_not_writable() {
+        let h = home("redirect");
+        let cfg = Config { basalt_dir: h.join("custom").to_string_lossy().into(), ..Config::default() };
+        let outside = h.join("other");
+        touch(&outside.join(OWNER), "");
+        touch(&outside.join("deleted/user"), "keep");
+        let link = |path: &Path| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&outside, path).unwrap();
+            #[cfg(windows)]
+            assert!(Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(path).arg(&outside).output().unwrap().status.success());
+        };
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        link(&env.root.join("tmp"));
+        let old = version(&h, "0.7.2", "");
+        assert!(delete(&cfg, &old).is_err() && old.exists());
+        assert!(outside.join("deleted/user").is_file());
+        std::fs::remove_dir_all(&env.root).unwrap();
+        link(&env.root);
+        assert!(Env::of(&cfg).writable().is_err());
+        assert!(delete_all(&cfg).is_err() && outside.join("deleted/user").is_file());
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn unpack_uses_the_verified_archive() {
+        let h = home("archive");
+        let archive = |text: &str| {
+            touch(&h.join("message"), text);
+            let path = h.join(format!("{text}{ARCHIVE}"));
+            let mut cmd = tar();
+            platform::no_window(&mut cmd);
+            assert!(cmd.current_dir(&h).arg("-acf").arg(&path).arg("message").status().unwrap().success());
+            std::fs::read(path).unwrap()
+        };
+        check_archive(&h, &format!("package{ARCHIVE}"), archive("verified"), archive("switched"));
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unpack_uses_the_verified_wheel() {
+        let h = home("wheel");
+        let wheel = |text: &[u8]| crate::wheel::tests::zip(&[("message", text, true)]);
+        check_archive(&h, "package.whl", wheel(b"verified"), wheel(b"switched"));
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    fn check_archive(h: &Path, name: &str, body: Vec<u8>, other: Vec<u8>) {
+        let cfg = Config { basalt_dir: h.join("current").to_string_lossy().into(), ..Config::default() };
+        let cancel = AtomicBool::new(false);
+        let work = Work { cfg: &cfg, env: Env::of(&cfg), tmp: h, cancel: &cancel, report: &|_, _| {} };
+        work.env.writable().unwrap();
+        let dest = work.env.downloads().join(name);
+        let hash = format!("{:x}", Sha256::digest(&body));
+        let (url, asked) = download::tests::serve(body.clone(), &[]);
+        let fetch = || work.fetch(name, &url, body.len() as u64, &hash, &|s| (Stage::Basalt(s), 0)).unwrap();
+        for case in ["fresh", "cached"] {
+            let zip = fetch();
+            assert!(download::lock(&dest).is_err());
+            let replacement = h.join("replacement");
+            std::fs::write(&replacement, &other).unwrap();
+            let replaced = std::fs::rename(&replacement, &dest).is_ok();
+            let to = h.join(case);
+            let result = work.unpack(zip, &to);
+            if replaced {
+                assert_eq!(result, Err(Stop::Failed(Failure::Other("invalid download file".into()))));
+                assert!(!to.exists());
+                assert_eq!(std::fs::read(&dest).unwrap(), other);
+                std::fs::write(&dest, &body).unwrap();
+            } else {
+                result.unwrap();
+                assert_eq!(std::fs::read(to.join("message")).unwrap(), b"verified");
+            }
+        }
+        let zip = fetch();
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(work.unpack(zip, &h.join("cancelled")), Err(Stop::Cancelled));
+        assert!(!h.join("cancelled").exists());
+        cancel.store(false, Ordering::SeqCst);
+        work.unpack(fetch(), &h.join("normal")).unwrap();
+        assert_eq!(std::fs::read(h.join("normal/message")).unwrap(), b"verified");
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [0]);
+    }
+
+    #[test]
+    fn shared_components_require_the_original_directory_and_marker() {
+        let h = home("components");
+        let cfg = Config { basalt_dir: h.join("current").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        let packages = env.root.join("packages-0123abcd");
+        for path in [env.cuda(), env.msvc(), packages.clone()] {
+            touch(&path.join("partial"), "unfinished");
+        }
+        let mut components = Components::pin(&env).unwrap();
+        let moved = h.join("moved");
+        if std::fs::rename(env.cuda(), &moved).is_ok() {
+            touch(&env.cuda().join("personal"), "keep");
+            assert!(components.clear(&env.cuda()).is_err());
+            assert_eq!(std::fs::read(env.cuda().join("personal")).unwrap(), b"keep");
+            assert_eq!(std::fs::read(moved.join("partial")).unwrap(), b"unfinished");
+        } else {
+            components.clear(&env.cuda()).unwrap();
+            assert!(!env.cuda().exists());
+        }
+        let marker = env.root.join(OWNER);
+        std::fs::rename(&marker, h.join("marker")).unwrap();
+        assert!(components.clear(&env.msvc()).is_err());
+        assert_eq!(std::fs::read(env.msvc().join("partial")).unwrap(), b"unfinished");
+        std::fs::rename(h.join("marker"), marker).unwrap();
+        components.clear(&env.msvc()).unwrap();
+        components.clear(&packages).unwrap();
+        assert!(!env.msvc().exists() && !packages.exists());
+        drop(components);
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn preparation_preserves_packages_that_appear_after_validation() {
+        let h = home("late-packages");
+        let dir = version(&h, "0.7.3", "numpy==1");
+        let cfg = Config { basalt_dir: dir.to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        libraries(&env.cuda());
+        MSVC_FILES.iter().for_each(|f| touch(&env.msvc().join(f), ""));
+        touch(&env.uv(), "not an executable");
+        let personal = env.packages(&dir).unwrap().dir.join("personal");
+        let result = install(&cfg, &Target::Folder((0, 7, 3), dir), &AtomicBool::new(false), &|active| {
+            if active.stage == Stage::Python {
+                touch(&personal, "keep");
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(personal).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn download_cleanup_requires_success_and_a_managed_folder() {
+        let h = home("download-cleanup");
+        let cfg = Config { basalt_dir: h.join("current").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        let downloads = env.downloads();
+        let partial = downloads.join("partial");
+        let personal = downloads.join("nested/personal");
+        let cancelled = with_downloads(&env, || {
+            touch(&partial, "resume");
+            Err::<(), _>(Stop::Cancelled)
+        });
+        assert_eq!(cancelled, Err(Stop::Cancelled));
+        assert_eq!(std::fs::read(&partial).unwrap(), b"resume");
+        with_downloads(&env, || Ok(())).unwrap();
+        assert!(!downloads.exists());
+        with_downloads(&env, || {
+            touch(&partial, "keep");
+            std::fs::rename(env.root.join(OWNER), h.join("marker")).unwrap();
+            Ok(())
+        }).unwrap();
+        assert_eq!(std::fs::read(&partial).unwrap(), b"keep");
+        std::fs::rename(h.join("marker"), env.root.join(OWNER)).unwrap();
+        with_downloads(&env, || {
+            touch(&personal, "keep");
+            Ok(())
+        }).unwrap();
+        assert_eq!(std::fs::read(personal).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn successful_install_preserves_substituted_downloads() {
+        let h = home("download-swap");
+        let cfg = Config { basalt_dir: h.join("current").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        let downloads = env.downloads();
+        let moved = h.join("moved");
+        touch(&downloads.join("partial"), "resume");
+        with_downloads(&env, || {
+            if std::fs::rename(&downloads, &moved).is_ok() {
+                touch(&downloads.join("personal"), "keep");
+            }
+            Ok(())
+        }).unwrap();
+        if moved.exists() {
+            assert_eq!(std::fs::read(downloads.join("personal")).unwrap(), b"keep");
+            assert_eq!(std::fs::read(moved.join("partial")).unwrap(), b"resume");
+        } else {
+            assert!(!downloads.exists());
+        }
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn cancellation_preserves_substituted_scratch() {
+        let h = home("scratch");
+        let cfg = Config { basalt_dir: h.join("current").to_string_lossy().into(), ..Config::default() };
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        let body = b"cancel before extraction";
+        let (url, _asked) = download::tests::serve(body.to_vec(), &[]);
+        let r = Release { url, size: body.len() as u64, sha256: format!("{:x}", Sha256::digest(body)), ..release((0, 7, 3)) };
+        let cancel = AtomicBool::new(false);
+        let moved = h.join("moved");
+        let result = install(&cfg, &Target::Release(r), &cancel, &|active| {
+            if active.stage == Stage::Unpack {
+                cancel.store(true, Ordering::SeqCst);
+                let scratch = std::fs::read_dir(&env.root).unwrap().flatten().map(|e| e.path())
+                    .find(|p| p.is_dir() && *p != env.downloads()).unwrap();
+                touch(&scratch.join("nested/work"), "temporary");
+                if std::fs::rename(&scratch, &moved).is_ok() {
+                    touch(&scratch.join("personal"), "keep");
+                }
+            }
+        });
+        assert_eq!(result, Err(None));
+        let dirs: Vec<_> = std::fs::read_dir(&env.root).unwrap().flatten().map(|e| e.path())
+            .filter(|p| p.is_dir() && *p != env.downloads()).collect();
+        if moved.exists() {
+            assert_eq!(dirs.len(), 1);
+            assert_eq!(std::fs::read(dirs[0].join("personal")).unwrap(), b"keep");
+        } else {
+            assert!(dirs.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    /// Failures leave resumable downloads and unrelated prior contents alone.
     #[test]
     fn a_failed_installation_leaves_nothing() {
         let h = home("failed");
         let old = version(&h, "0.7.2", "");
-        libraries(&h.join("env").join("cuda"));
         let cfg = Config { basalt_dir: old.to_string_lossy().to_string(), ..Config::default() };
+        Env::of(&cfg).writable().unwrap();
+        let prior = h.join("env/tmp/prior");
+        touch(&prior, "keep");
+        libraries(&h.join("env").join("cuda"));
         let body = vec![7u8; 600_000];
-        let (url, _asked) = download::tests::serve(body.clone(), &[]);
+        let (url, asked) = download::tests::serve(body.clone(), &[]);
         let hash: String = Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect();
         let mut r = Release { url, size: body.len() as u64, ..release((0, 7, 3)) };
         let here = || -> Vec<String> {
@@ -1410,13 +2092,22 @@ pub mod tests {
         };
         let downloads = || std::fs::read_dir(h.join("env").join("downloads")).map_or(0, |d| d.count());
         let go = AtomicBool::new(false);
+        let guard = download::lock(&h.join(".magma-install")).unwrap();
+        assert!(matches!(install(&cfg, &Target::Release(r.clone()), &go, &|_| {}), Err(Some(Failure::Other(_)))));
+        assert!(delete_all(&cfg).is_err());
+        assert!(old.is_dir() && asked.try_recv().is_err());
+        drop(guard);
         // another hash
         let e = install(&cfg, &Target::Release(r.clone()), &go, &|_| {});
         assert_eq!(e, Err(Some(Failure::Other("SHA-256 mismatch".into()))));
         assert_eq!(downloads(), 0);
+        assert_eq!(asked.try_recv(), Ok(0));
         // the right one, but it is not a zip
         r.sha256 = hash;
+        let dest = Env::of(&cfg).downloads().join(format!("{}{ARCHIVE}", r.folder));
+        std::fs::write(download::part_path(&dest, &r.sha256), &body[..100_000]).unwrap();
         assert!(matches!(install(&cfg, &Target::Release(r.clone()), &go, &|_| {}), Err(Some(Failure::Other(_)))));
+        assert_eq!(asked.try_recv(), Ok(100_000));
         // cancelled
         let _ = std::fs::remove_dir_all(h.join("env").join("downloads"));
         assert_eq!(install(&cfg, &Target::Release(r.clone()), &AtomicBool::new(true), &|_| {}), Err(None));
@@ -1425,7 +2116,9 @@ pub mod tests {
         assert!(matches!(install(&cfg, &Target::Release(r.clone()), &go, &|_| {}), Err(Some(Failure::Other(_)))));
         std::fs::remove_dir(h.join(&r.folder)).unwrap();
         assert_eq!(here(), [format!("basalt-v0.7.2{FOLDER_END}"), "env".into()]);
-        assert!(!h.join("env").join("tmp").exists());
+        assert_eq!(std::fs::read(prior).unwrap(), b"keep");
+        assert!(!std::fs::read_dir(h.join("env")).unwrap().flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp")));
         let _ = std::fs::remove_dir_all(h);
     }
 

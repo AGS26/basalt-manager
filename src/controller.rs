@@ -60,6 +60,9 @@ pub struct Snapshot {
     pub stopping: Option<launcher::Stopping>,
     /// Counter of completed stops (for "Quit and stop").
     pub stops: u32,
+    /// The last stop was refused: its message stays, also once the server is seen again, until another stop, start or
+    /// test replaces it. A change that waited for that stop is not made.
+    pub refused: bool,
     /// Counter of starts, also of those that failed at once.
     pub starts: u32,
     /// Hardware detected at startup (for Auto's recommendation).
@@ -128,6 +131,9 @@ impl Snapshot {
 pub enum Cmd {
     Start,
     Stop,
+    /// A stop before another model, context or version, which the window makes only if the stop goes well. Until then it
+    /// shows as restarting.
+    Change,
     SetConfig(Config),
     Probe,
     Test,
@@ -193,10 +199,14 @@ impl Controller {
                     s.asked_at = Some(Instant::now());
                     if matches!(s.phase, Phase::Stopped | Phase::Error) {
                         s.message = None; // that of the last time
+                        s.refused = false;
                     }
-                    s.restarting = matches!(s.phase, Phase::Running | Phase::Idle | Phase::Stopping);
+                    // (after a change, the stop has just gone well)
+                    s.restarting = (s.restarting && s.phase == Phase::Stopped)
+                        || matches!(s.phase, Phase::Running | Phase::Idle | Phase::Stopping);
                 }
                 Cmd::Stop => s.restarting = false,
+                Cmd::Change => s.restarting = matches!(s.phase, Phase::Running | Phase::Idle),
                 _ => {}
             }
         }
@@ -252,6 +262,17 @@ fn just_now(at: Option<Instant>) -> bool {
     at.is_some_and(|t| t.elapsed() < Duration::from_secs(15))
 }
 
+/// Running and idle enable automatic requests for status and model capabilities with the configured key.
+fn server_health(cfg: &Config, h: Health) -> Health {
+    if h.reachable && !h.is_basalt() {
+        let unconfigured = cfg.basalt_dir.trim().is_empty() && cfg.executable.trim().is_empty();
+        if unconfigured || (!h.starting && cfg.api_key().is_some()) {
+            return Health::default();
+        }
+    }
+    h
+}
+
 /// What Basalt is doing, from what it answers and its process. `recent`: it was started, or was still loading, a moment ago.
 /// When a load fails Basalt goes on answering for some seconds that nothing is loaded, and then ends: that is not a model
 /// that was unloaded, and taking it for one hid the reason.
@@ -272,6 +293,33 @@ fn phase_of(h: &Health, prev: Phase, child: bool, exited: bool, recent: bool) ->
     } else {
         Phase::Stopped
     }
+}
+
+fn stop_message(mut text: String, change_not_made: bool, lang: Lang) -> String {
+    if change_not_made {
+        if !text.ends_with('.') {
+            text.push('.');
+        }
+        text.push(' ');
+        text.push_str(t(lang, "change_not_made"));
+    }
+    text
+}
+
+/// A missing PID can also mean that the system could not identify the listener.
+/// Require an explicit refusal on the configured loopback address before reporting an exit.
+fn unconfirmed_unload(cfg: &Config, report: &launcher::StopReport, child_succeeded: bool) -> bool {
+    if !child_succeeded || !report.foreign || !report.was_running || report.unloaded || report.still_listening {
+        return false;
+    }
+    let Ok(ip) = cfg.host().parse::<std::net::Ipv4Addr>() else { return false };
+    let port = cfg.port();
+    if !ip.is_loopback() || port == 0 || crate::platform::listener_pid(port).is_some() {
+        return false;
+    }
+    std::net::TcpStream::connect_timeout(&(ip, port).into(), Duration::from_secs(3))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        && crate::platform::listener_pid(port).is_none()
 }
 
 struct Worker {
@@ -332,7 +380,8 @@ impl Worker {
             };
             match rx.recv_timeout(interval) {
                 Ok(Cmd::Start) => self.start(),
-                Ok(Cmd::Stop) => self.stop(),
+                Ok(Cmd::Stop) => self.stop(false),
+                Ok(Cmd::Change) => self.stop(true),
                 Ok(Cmd::Probe) => self.probe(),
                 Ok(Cmd::Test) => self.test(),
                 Ok(Cmd::SetConfig(c)) => {
@@ -402,11 +451,7 @@ impl Worker {
     fn poll(&mut self) {
         self.polled = Some(Instant::now());
         let cfg = self.cfg();
-        let mut h = api::health(&cfg);
-        // the port is a common one: without Basalt here, what answers is usually another program
-        if cfg.basalt_dir.trim().is_empty() && cfg.executable.trim().is_empty() && !h.is_basalt() {
-            h = Health::default();
-        }
+        let h = server_health(&cfg, api::health(&cfg));
         let mut exited = false;
         if let Some(c) = self.child.as_mut() {
             if let Ok(Some(_)) = c.try_wait() {
@@ -433,9 +478,11 @@ impl Worker {
             if phase == Phase::Error && prev == Phase::Starting {
                 s.message = Some((true, launcher::why_it_ended(log_line.as_deref(), lang)));
             }
-            // once loaded, old errors are cleared; notices (skipped flags) stay
+            // once loaded, old errors are cleared; notices (skipped flags) stay, and so does a refused stop: the server
+            // that answers is the one that was not stopped
             if phase == Phase::Running
                 && prev != Phase::Running
+                && !s.refused
                 && s.message.as_ref().map_or(false, |m| m.0)
             {
                 s.message = None;
@@ -563,6 +610,7 @@ impl Worker {
                     s.starts += 1;
                     s.phase = Phase::Starting;
                     s.message = (!notes.is_empty()).then(|| (false, notes.join("\n")));
+                    s.refused = false;
                     s.log_path = Some(started.log);
                 });
             }
@@ -570,17 +618,20 @@ impl Worker {
                 s.starts += 1;
                 s.phase = Phase::Error;
                 s.message = Some((true, e));
+                s.refused = false;
             }),
         }
     }
 
-    fn stop(&mut self) {
+    /// `change`: another model, context or version waits for it; if it is refused, the message says that nothing changed.
+    fn stop(&mut self, change: bool) {
         if self.phase() == Phase::Stopping {
             return;
         }
         self.update(|s| {
             s.phase = Phase::Stopping;
             s.message = None;
+            s.refused = false;
         });
         let cfg = self.cfg();
         let known = self.child.as_ref().map(|c| c.id());
@@ -596,17 +647,31 @@ impl Worker {
             }
             notify();
         });
-        if let Some(mut c) = self.child.take() {
-            let _ = c.wait();
+        let exit = self.child.as_mut().and_then(|c| c.try_wait().ok().flatten());
+        if exit.is_some() {
+            self.child = None;
         }
-        let (err, text) = launcher::stop_summary(&report, self.lang);
+        // The child can exit before we read the unload reply. This only changes what we
+        // report. The unverified stop must still block a pending change or quit.
+        let exited = unconfirmed_unload(&cfg, &report, exit.is_some_and(|status| status.success()));
+        let (err, text) = if exited {
+            (true, t(self.lang, "unload_unconfirmed").to_string())
+        } else if self.child.is_some() && !report.foreign {
+            (true, t(self.lang, "stop_failed").to_string())
+        } else {
+            launcher::stop_summary(&report, self.lang)
+        };
+        let failed = self.child.is_some() || report.foreign || report.still_listening;
+        let text = stop_message(text, failed && change, self.lang);
         self.update(|s| {
-            s.phase = if report.foreign || report.still_listening {
+            s.phase = if failed && !exited {
                 Phase::Error
             } else {
                 Phase::Stopped
             };
             s.message = Some((err, text));
+            s.refused = failed;
+            s.restarting &= !failed;
             s.stopping = None;
             s.status = None;
             s.stops += 1;
@@ -616,7 +681,10 @@ impl Worker {
     fn test(&mut self) {
         let lang = self.lang;
         if self.phase().active() {
-            self.update(|s| s.message = Some((true, t(lang, "test_needs_stop").into())));
+            self.update(|s| {
+                s.message = Some((true, t(lang, "test_needs_stop").into()));
+                s.refused = false;
+            });
             return;
         }
         let cfg = self.cfg();
@@ -638,6 +706,7 @@ impl Worker {
         self.update(|s| {
             s.phase = Phase::Testing;
             s.message = None;
+            s.refused = false;
             s.test = Some((0.0, String::new()));
         });
         let shared = self.shared.clone();
@@ -676,6 +745,47 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_messages_add_one_period_only_when_joining_sentences() {
+        for lang in [Lang::Es, Lang::En] {
+            for key in ["stop_failed", "still_listening", "port_foreign", "unload_unconfirmed"] {
+                let reason = t(lang, key);
+                assert_eq!(stop_message(reason.into(), false, lang), reason);
+                let expected = format!("{}. {}", reason.trim_end_matches('.'), t(lang, "change_not_made"));
+                assert_eq!(stop_message(reason.into(), true, lang), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn unconfirmed_unload_requires_a_successful_child_exit_and_a_closed_local_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = Config::default();
+        cfg.set("port", listener.local_addr().unwrap().port().to_string());
+        let mut report = launcher::StopReport { foreign: true, was_running: true, ..Default::default() };
+        assert!(!unconfirmed_unload(&cfg, &report, true), "another listener");
+        drop(listener);
+        assert!(!unconfirmed_unload(&cfg, &report, false), "no successful exit");
+        report.was_running = false;
+        assert!(!unconfirmed_unload(&cfg, &report, true), "ownership was never established");
+        report.was_running = true;
+        assert!(unconfirmed_unload(&cfg, &report, true));
+        cfg.host = "192.0.2.1".into();
+        assert!(!unconfirmed_unload(&cfg, &report, true));
+    }
+
+    #[test]
+    fn unknown_server_cannot_trigger_authenticated_polling() {
+        let mut cfg = Config::default();
+        cfg.executable = "basalt".into();
+        let unknown = Health { reachable: true, ..Default::default() };
+        assert!(server_health(&cfg, unknown.clone()).reachable);
+        cfg.extra_args.push("--api-key=dummy".into());
+        assert!(!server_health(&cfg, unknown.clone()).reachable);
+        assert!(server_health(&cfg, Health { starting: true, ..unknown.clone() }).starting);
+        assert!(server_health(&cfg, Health { loaded: Some(true), ..unknown }).reachable);
+    }
 
     #[test]
     fn a_restart_is_not_a_stop() {

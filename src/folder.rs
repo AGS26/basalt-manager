@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Largest file that is read or changed.
-const MAX_FILE: u64 = 2 << 20;
+pub(crate) const MAX_FILE: u64 = 2 << 20;
 /// The largest one that the user can change here: the whole text is laid out again with each letter, which takes 18 ms with this.
 const MAX_EDIT: usize = 256 << 10;
 /// Folders with what programs make or download, when there is no .gitignore to say it.
@@ -25,6 +26,7 @@ pub struct Folder {
     roots: Vec<Root>,
     write: Arc<AtomicBool>,
     copies: PathBuf,
+    pub recovery: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -35,6 +37,8 @@ struct Root {
     label: String,
     /// What goes before its paths: "label/", or nothing if it is the only one.
     prefix: String,
+    /// Identifies the root and how its paths were written in the chat.
+    origin: String,
     write: Arc<AtomicBool>,
     /// Where the copies go, and what the model has seen of each file (a hash).
     state: Arc<Mutex<State>>,
@@ -58,6 +62,30 @@ pub struct Change {
     pub after: String,
 }
 
+impl Change {
+    pub fn supports_undo(&self) -> bool {
+        self.before.is_some() || crate::platform::CAN_UNDO_CREATION
+    }
+}
+
+/// A failed write can leave partial contents. Never report that as an untouched refusal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Undo {
+    Restored,
+    Removed,
+    Retained(String),
+    Refused,
+    RolledBack,
+    Review(String),
+}
+
+#[cfg(test)]
+impl Undo {
+    pub fn done(&self) -> bool {
+        matches!(self, Self::Restored | Self::Removed | Self::Retained(_))
+    }
+}
+
 /// Something the model did.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
@@ -70,8 +98,13 @@ pub struct Step {
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<Arc<Change>>,
+    /// Empty for changes saved before their folder was recorded.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub origin: String,
     pub failed: bool,
     pub undone: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Undo>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -79,6 +112,8 @@ pub enum Refusal {
     Missing,
     /// A whole disk, the folder of the user or the one of Windows.
     TooWide,
+    /// Contains the private recovery folder or is inside it.
+    Recovery,
     /// It is one of the others, or inside one, or has one inside.
     Repeated,
 }
@@ -129,6 +164,7 @@ pub enum Locked {
     Size,
     /// Of git, or of this program.
     Own,
+    Linked,
 }
 
 #[derive(Debug, PartialEq)]
@@ -138,13 +174,7 @@ pub enum Unreadable {
     NotText,
 }
 
-#[derive(Debug, PartialEq)]
-pub enum NotSaved {
-    /// Somebody else has changed it meanwhile, or it is not there any more.
-    Changed,
-    Gone,
-    Failed(String),
-}
+pub use crate::platform::{NotCopied, NotSaved};
 
 /// Tells apart what a file has in two moments.
 pub fn print_of(bytes: &[u8]) -> u64 {
@@ -169,13 +199,46 @@ pub fn shown(path: &Path) -> String {
 
 /// Is it one the model can be given? Its real place.
 fn checked(path: &Path) -> Result<PathBuf, Refusal> {
+    checked_for(path, crate::platform::recovery_path().as_deref())
+}
+
+fn checked_for(path: &Path, recovery: Option<&Path>) -> Result<PathBuf, Refusal> {
     let root = path.canonicalize().ok().filter(|p| p.is_dir()).ok_or(Refusal::Missing)?;
     let is = |other: Option<PathBuf>| other.and_then(|o| o.canonicalize().ok()).is_some_and(|o| o == root || o.starts_with(&root));
     let windows = std::env::var_os("WINDIR").map(PathBuf::from).and_then(|w| w.canonicalize().ok());
     if root.parent().is_none() || is(dirs::home_dir()) || windows.is_some_and(|w| root.starts_with(w)) {
         return Err(Refusal::TooWide);
     }
+    // Reserve the location even before the first retained file exists.
+    if let Some(store) = recovery {
+        let overlaps = |p: &Path| root.starts_with(p) || p.starts_with(&root);
+        if overlaps(store) || destination(store, None).as_deref().is_some_and(overlaps) {
+            return Err(Refusal::Recovery);
+        }
+    }
     Ok(root)
+}
+
+/// Resolve the part that exists, then put back the names that would be created.
+/// A dangling link is an existing entry: if it cannot be resolved, stop there.
+fn destination(path: &Path, root: Option<&Path>) -> Option<PathBuf> {
+    let mut existing = path;
+    loop {
+        match existing.symlink_metadata() {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => existing = existing.parent()?,
+            Err(_) => return None,
+        }
+    }
+    let mut real = existing.canonicalize().ok()?;
+    // The part on disk must already be inside. Never recreate a missing root.
+    if root.is_some_and(|r| !real.starts_with(r)) {
+        return None;
+    }
+    if existing != path {
+        real.push(path.strip_prefix(existing).ok()?);
+    }
+    Some(real)
 }
 
 /// Can `path` go with `others`? Not if one is inside another: a file would have two names.
@@ -198,7 +261,7 @@ impl Folder {
 
     /// The ones that can be opened, if there is any, and why the others cannot.
     pub fn open_all(name: &str, paths: &[PathBuf], write: bool, copies: PathBuf, closed: &[PathBuf]) -> (Option<Self>, Vec<(PathBuf, Refusal)>) {
-        let closed: Arc<Vec<PathBuf>> = Arc::new(closed.iter().filter_map(|p| p.canonicalize().ok()).collect());
+        let closed: Arc<Vec<PathBuf>> = Arc::new(closed.iter().filter_map(|p| destination(p, None)).collect());
         let write = Arc::new(AtomicBool::new(write));
         let mut roots: Vec<PathBuf> = vec![];
         let mut refused = vec![];
@@ -222,11 +285,14 @@ impl Folder {
             let copies = if alone { copies.clone() } else { copies.join(&label) };
             let state = State { copies, seen: HashMap::new(), copied: vec![], doubted: String::new() };
             let prefix = if alone { String::new() } else { format!("{label}/") };
-            Root { root, label, prefix, write: write.clone(), state: Arc::new(Mutex::new(state)), closed: closed.clone() }
+            // A label can move to another root. Keep a stable fingerprint without copying absolute paths into each step.
+            let digest = Sha256::new().chain_update(root.as_os_str().as_encoded_bytes()).chain_update([0]).chain_update(&prefix);
+            let origin = format!("{:x}", digest.finalize());
+            Root { root, label, prefix, origin, write: write.clone(), state: Arc::new(Mutex::new(state)), closed: closed.clone() }
         };
         let roots: Vec<Root> = roots.into_iter().zip(labels).map(of).collect();
         let name = if name.trim().is_empty() { roots.first().map(|r| r.label.clone()).unwrap_or_default() } else { name.trim().to_string() };
-        ((!roots.is_empty()).then_some(Folder { name, roots, write, copies }), refused)
+        ((!roots.is_empty()).then_some(Folder { name, roots, write, copies, recovery: None }), refused)
     }
 
     /// The one it is shown with.
@@ -264,7 +330,7 @@ impl Folder {
             let state = State { copies, seen: HashMap::new(), copied: vec![], doubted: String::new() };
             Root { write: write.clone(), state: Arc::new(Mutex::new(state)), ..r.clone() }
         };
-        Folder { name: self.name.clone(), roots: self.roots.iter().map(of).collect(), write: write.clone(), copies: copies.clone() }
+        Folder { name: self.name.clone(), roots: self.roots.iter().map(of).collect(), write: write.clone(), copies, recovery: self.recovery.clone() }
     }
 
     /// The copies of a conversation that leaves nothing behind.
@@ -315,9 +381,53 @@ impl Folder {
         Rules(self.roots.iter().map(Root::rules).collect())
     }
 
-    /// Leaves the file as it was before a change. False: it has changed since then, or it cannot be written.
-    pub fn undo(&self, path: &str, change: &Change) -> bool {
-        self.split(path).is_ok_and(|(root, inside)| root.undo(&inside, change))
+    /// Saved paths already have their exact prefix. Never guess a folder as we might for a model's input.
+    fn original<'a>(&self, step: &'a Step) -> Option<(&Root, &'a str)> {
+        let root = self.roots.iter().find(|r| r.origin == step.origin)?;
+        Some((root, step.path.strip_prefix(&root.prefix)?))
+    }
+
+    pub fn belongs(&self, step: &Step) -> bool {
+        self.original(step).is_some()
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn demo_origin(&self) -> String {
+        self.roots[0].origin.clone()
+    }
+
+    /// Leaves the file as it was before this step, only in the folder where it changed.
+    pub fn undo(&self, step: &Step) -> Undo {
+        let Some(change) = step.change.as_deref().filter(|_| !step.undone && !matches!(step.outcome, Some(Undo::Review(_)))) else { return Undo::Refused };
+        let Some((root, inside)) = self.original(step) else { return Undo::Refused };
+        if !change.supports_undo() {
+            #[cfg(target_os = "linux")]
+            if let Some(store) = &self.recovery {
+                let Ok((original, name, full)) = root.place_to_change(inside) else { return Undo::Refused };
+                if name == inside && original == full && self.safe_store(store) {
+                    return crate::platform::recovery::retain(&root.root, &full, change.after.as_bytes(), store);
+                }
+            }
+            return Undo::Refused;
+        }
+        root.undo(inside, change)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn safe_store(&self, store: &Path) -> bool {
+        let overlaps = |p: &Path| p.starts_with(store) || store.starts_with(p);
+        let temp = crate::attach::pasted_dir();
+        !self.roots.iter().any(|r| overlaps(&r.root) || r.closed.iter().any(|p| overlaps(p)))
+            && [&temp, &self.copies].into_iter().all(|p| !overlaps(p) && destination(p, None).is_some_and(|d| !overlaps(&d)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn allow_recovery(&mut self, chats: &Path, path: &Path) {
+        self.recovery = Some(path.to_path_buf()).filter(|store| {
+            let Some(chats) = destination(chats, None) else { return false };
+            !chats.starts_with(store) && !store.starts_with(chats) && self.safe_store(store)
+                && self.roots.iter().all(|r| crate::platform::recovery::available(&r.root, store))
+        });
     }
 
     /// A file for the user, who can look at any and change those that stay as they were when they are saved.
@@ -329,8 +439,15 @@ impl Folder {
     /// Writes what the user has changed, and returns how it is in the disk. Not if somebody else has changed it since `known`,
     /// unless it is None.
     pub fn save_file(&self, path: &str, text: &str, shape: Shape, known: Option<u64>) -> Result<u64, NotSaved> {
-        let (root, inside) = self.split(path).map_err(NotSaved::Failed)?;
+        let (root, inside) = self.split(path).map_err(|_| NotSaved::Failed)?;
         root.save_file(&inside, text, shape, known)
+    }
+
+    /// Writes the draft of `path` as a new file called `name` beside it, that only the user can open. Never over anything,
+    /// and only while the original is still as it was when `known` was taken. Returns the copy's path.
+    pub fn save_copy(&self, path: &str, name: &str, text: &str, shape: Shape, known: u64) -> Result<String, NotCopied> {
+        let (root, inside) = self.split(path).map_err(|_| NotCopied::Name)?;
+        root.save_copy(&inside, name, text, shape, known).map(|copy| format!("{}{copy}", root.prefix))
     }
 
     /// Where a file is, to see whether it changes.
@@ -458,9 +575,13 @@ impl Root {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The real place of a path given by the model, and its name inside the folder. Only if it is inside, whatever it has
-    /// in the middle: "..", links to other places, names with a meaning for Windows…
+    /// The path as given and its name inside the folder.
     fn place(&self, path: &str) -> Result<(PathBuf, String), String> {
+        self.locate(path).map(|(full, name, _)| (full, name))
+    }
+
+    /// Check where it really leads, keeping the original path for operations such as undo.
+    fn locate(&self, path: &str) -> Result<(PathBuf, String, PathBuf), String> {
         let outside = || Err(format!("error: {path} is outside the folder"));
         let given = path.trim().replace('\\', "/");
         let mut parts: Vec<String> = vec![];
@@ -483,7 +604,8 @@ impl Root {
         }
         // (models often begin with the name of the folder itself; not when it is something new with that name)
         let join = |parts: &[String]| parts.iter().fold(self.root.clone(), |p, n| p.join(n));
-        if parts.first().is_some_and(|p| p.eq_ignore_ascii_case(&self.name()) && !self.root.join(p).exists()) && join(&parts[1..]).exists() {
+        let missing = |p: &str| self.root.join(p).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if parts.first().is_some_and(|p| p.eq_ignore_ascii_case(&self.name()) && missing(p)) && join(&parts[1..]).exists() {
             parts.remove(0);
         }
         let odd = |p: &String| {
@@ -495,16 +617,8 @@ impl Root {
             return Err(format!("error: {path} is not a valid name"));
         }
         let full = join(&parts);
-        // the links are followed: what exists of the path has to be really inside
-        let mut real = full.as_path();
-        while !real.exists() {
-            real = match real.parent() {
-                Some(p) => p,
-                None => return outside(),
-            };
-        }
-        match real.canonicalize() {
-            Ok(r) if r.starts_with(&self.root) => Ok((full, parts.join("/"))),
+        match destination(&full, Some(&self.root)) {
+            Some(real) => Ok((full, parts.join("/"), real)),
             _ => outside(),
         }
     }
@@ -514,55 +628,75 @@ impl Root {
         if !self.can_write() {
             return Err("error: the user only lets you read this folder".into());
         }
-        self.place_to_change(path)
+        self.place_to_change(path).map(|(_, name, real)| (real, name))
     }
 
     /// Whoever changes it: the user can do it when the model cannot.
-    fn place_to_change(&self, path: &str) -> Result<(PathBuf, String), String> {
-        let (full, name) = self.place(path)?;
+    fn place_to_change(&self, path: &str) -> Result<(PathBuf, String, PathBuf), String> {
+        let (full, name, real) = self.locate(path)?;
         if name.is_empty() || full.is_dir() {
             return Err(format!("error: {path} is a folder"));
         }
-        if name.split('/').any(|p| p.eq_ignore_ascii_case(".git")) {
+        if full.iter().chain(&real).any(|p| p.eq_ignore_ascii_case(".git")) {
             return Err("error: the .git folder cannot be changed".into());
         }
-        let real = full.canonicalize().unwrap_or_else(|_| full.clone());
-        if self.closed.iter().any(|c| real.starts_with(c)) {
+        // On Windows a name that does not exist yet has no canonical spelling.
+        let protected = |p: &Path| self.closed.iter().any(|c| {
+            p.starts_with(c) || cfg!(windows) && p.ancestors().any(|a| a.as_os_str().eq_ignore_ascii_case(c.as_os_str()))
+        });
+        if protected(&full) || protected(&real) {
             return Err(format!("error: {path} belongs to the program you run in, and cannot be changed"));
         }
-        Ok((full, name))
+        Ok((full, name, real))
     }
 
-    fn read_text(full: &Path, name: &str) -> Result<String, String> {
-        let size = std::fs::metadata(full).map_err(|_| format!("error: there is no file {name}"))?;
+    fn read_bytes(full: &Path) -> std::io::Result<Vec<u8>> {
+        Self::read_open(&crate::platform::open_resolved(full, false)?)
+    }
+
+    fn read_open(file: &std::fs::File) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(bytes)
+    }
+
+    fn read_text(full: &Path, name: &str) -> Result<(String, Vec<u8>), String> {
+        let file = crate::platform::open_resolved(full, false).map_err(|_| format!("error: there is no file {name}"))?;
+        let size = file.metadata().map_err(|e| format!("error: {name}: {e}"))?;
         if size.is_dir() {
             return Err(format!("error: {name} is a folder: use list_files"));
         }
         if size.len() > MAX_FILE {
             return Err(format!("error: {name} is too large ({} KB)", size.len() / 1024));
         }
-        let bytes = std::fs::read(full).map_err(|e| format!("error: {name}: {e}"))?;
-        crate::attach::text(&bytes).ok_or(format!("error: {name} is not a text file"))
+        let bytes = Self::read_open(&file).map_err(|e| format!("error: {name}: {e}"))?;
+        let text = crate::attach::text(&bytes).ok_or(format!("error: {name} is not a text file"))?;
+        Ok((text, bytes))
     }
 
     /// Only UTF-8 is changed: writing any other would damage it.
     fn read_to_change(full: &Path, name: &str) -> Result<String, String> {
-        Self::read_text(full, name)?;
-        let bytes = std::fs::read(full).map_err(|e| format!("error: {name}: {e}"))?;
+        let (_, bytes) = Self::read_text(full, name)?;
         String::from_utf8(bytes).map_err(|_| format!("error: {name} is not UTF-8, so it cannot be changed"))
     }
 
     fn open_file(&self, path: &str) -> Result<Opened, Unreadable> {
-        let (full, _) = self.place(path).map_err(|_| Unreadable::Missing)?;
-        let about = std::fs::metadata(&full).ok().filter(|m| m.is_file()).ok_or(Unreadable::Missing)?;
+        let (_, _, full) = self.locate(path).map_err(|_| Unreadable::Missing)?;
+        let file = crate::platform::open_resolved(&full, false).map_err(|_| Unreadable::Missing)?;
+        let about = file.metadata().ok().filter(|m| m.is_file()).ok_or(Unreadable::Missing)?;
         if about.len() > MAX_FILE {
             return Err(Unreadable::TooLarge);
         }
-        let bytes = std::fs::read(&full).map_err(|_| Unreadable::Missing)?;
+        let bytes = Self::read_open(&file).map_err(|_| Unreadable::Missing)?;
         let text = crate::attach::text(&bytes).ok_or(Unreadable::NotText)?.replace("\r\n", "\n");
         let shape = Shape::of(&bytes);
         let locked = match () {
             _ if self.place_to_change(path).is_err() => Some(Locked::Own),
+            _ if !crate::platform::single_link(&file).unwrap_or(false) => Some(Locked::Linked),
             _ if shape.bytes(&text) != bytes => Some(Locked::Shape),
             _ if bytes.len() > MAX_EDIT => Some(Locked::Size),
             _ => None,
@@ -571,46 +705,88 @@ impl Root {
     }
 
     fn save_file(&self, path: &str, text: &str, shape: Shape, known: Option<u64>) -> Result<u64, NotSaved> {
-        let (full, _) = self.place_to_change(path).map_err(NotSaved::Failed)?;
-        if let Some(known) = known {
-            match std::fs::read(&full) {
-                Ok(now) if print_of(&now) == known => {}
-                Ok(_) => return Err(NotSaved::Changed),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NotSaved::Gone),
-                Err(e) => return Err(NotSaved::Failed(e.to_string())),
-            }
-        }
-        // (what is pasted may have its own line ends)
+        let (_, _, full) = self.place_to_change(path).map_err(|_| NotSaved::Failed)?;
         let bytes = shape.bytes(&text.replace("\r\n", "\n"));
-        let folder = full.parent().map_or(Ok(()), std::fs::create_dir_all);
-        folder.and_then(|_| std::fs::write(&full, &bytes)).map_err(|e| NotSaved::Failed(e.to_string()))?;
+        if let Some(known) = known {
+            Self::replace_existing(&full, &bytes, |now| print_of(now) == known)?;
+        } else {
+            self.write_bytes(&full, &bytes, !full.exists())?;
+        }
         // (what the model saw is not what there is now: it will have to read it again)
         Ok(print_of(&bytes))
     }
 
+    fn save_copy(&self, path: &str, name: &str, text: &str, shape: Shape, known: u64) -> Result<String, NotCopied> {
+        let (_, original, real) = self.place_to_change(path).map_err(|_| NotCopied::Name)?;
+        // One name, beside the original, with its extension: never another folder or another kind of file.
+        let extension = |n: &str| Path::new(n).extension().map(|e| e.to_string_lossy().to_lowercase());
+        if name.is_empty() || name.contains(['/', '\\']) || matches!(name, "." | "..") || extension(name) != extension(&original) {
+            return Err(NotCopied::Name);
+        }
+        let copy = match original.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{name}"),
+            None => name.to_string(),
+        };
+        let (_, checked, target) = self.place_to_change(&copy).map_err(|_| NotCopied::Name)?;
+        if checked != copy || target.parent() != real.parent() {
+            return Err(NotCopied::Name);
+        }
+        let bytes = shape.bytes(&text.replace("\r\n", "\n"));
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(NotCopied::Failed);
+        }
+        // Any case: on Windows the system refuses it anyway, elsewhere two names would only differ in case.
+        let parent = real.parent().ok_or(NotCopied::Name)?;
+        let taken = crate::platform::list_resolved(parent, 2000)?;
+        if target.symlink_metadata().is_ok() || taken.iter().any(|e| e.name.to_lowercase() == name.to_lowercase()) {
+            return Err(NotCopied::Collision);
+        }
+        let file = crate::platform::open_resolved(&real, false).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => NotCopied::Changed,
+            _ => NotCopied::Failed,
+        })?;
+        if Self::read_open(&file).map(|now| print_of(&now)).ok() != Some(known) {
+            return Err(NotCopied::Changed);
+        }
+        let carry = crate::platform::copy_carry(&file)?;
+        crate::platform::create_private(&target, &bytes, &carry)?;
+        Ok(copy)
+    }
+
     fn items(&self, dir: &str, rules: &RootRules) -> Vec<Item> {
-        let Ok((full, dir)) = self.place(if dir.is_empty() { "." } else { dir }) else { return vec![] };
-        let entries = std::fs::read_dir(full).into_iter().flatten().flatten().take(2000);
-        let mut items: Vec<Item> = entries
+        let Ok((_, dir, full)) = self.locate(if dir.is_empty() { "." } else { dir }) else { return vec![] };
+        self.items_at(&full, &dir, rules).unwrap_or_default()
+    }
+
+    fn items_at(&self, full: &Path, dir: &str, rules: &RootRules) -> std::io::Result<Vec<Item>> {
+        let entries = crate::platform::list_resolved(full, 2000)?;
+        let mut items: Vec<Item> = entries.into_iter()
             .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                let is_dir = e.path().is_dir();
+                let name = e.name;
+                let is_dir = e.directory.unwrap_or_else(|| {
+                    destination(&full.join(&name), Some(&self.root))
+                        .is_some_and(|real| crate::platform::open_parent(&real).is_ok())
+                });
                 let path = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
                 (!name.eq_ignore_ascii_case(".git")).then(|| Item { ignored: rules.ignores(&path, is_dir), dir: is_dir, name })
             })
             .collect();
         items.sort_by_key(|i| (!i.dir, i.name.to_lowercase()));
-        items
+        Ok(items)
     }
 
     fn rules(&self) -> RootRules {
-        RootRules::read(&std::fs::read_to_string(self.root.join(".gitignore")).unwrap_or_default())
+        let rules = self.locate(".gitignore").ok()
+            .and_then(|(_, _, real)| Self::read_bytes(&real).ok())
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        RootRules::read(rules.as_deref().unwrap_or_default())
     }
 
     /// Runs a tool. Returns what to show to the user, and what the model gets.
     fn run(&self, tool: &str, arguments: &str, stop: &dyn Fn() -> bool) -> (Step, String) {
         let a: Value = serde_json::from_str(arguments).unwrap_or_default();
-        let text = |key: &str| a.get(key).and_then(Value::as_str).unwrap_or_default();
+        let string = |key: &str| a.get(key).and_then(Value::as_str);
+        let text = |key: &str| string(key).unwrap_or_default();
         let number = |key: &str, or: u64| a.get(key).and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())).unwrap_or(or) as usize;
         let mut step = Step { tool: tool.to_string(), path: text("path").replace('\\', "/"), ..Default::default() };
         let result = match tool {
@@ -627,10 +803,16 @@ impl Root {
                 })
             }
             "write_file" | "replace" => {
-                let all = a.get("all").and_then(Value::as_bool).unwrap_or(false);
-                let done = if tool == "replace" { self.replace(text("path"), text("old"), text("new"), all) } else { self.write(text("path"), text("content")) };
+                let required = |key: &str| string(key).ok_or_else(|| format!("error: {key} is required and must be a string"));
+                let done = if tool == "replace" {
+                    let all = a.get("all").and_then(Value::as_bool).unwrap_or(false);
+                    required("new").and_then(|new| self.replace(text("path"), text("old"), new, all))
+                } else {
+                    required("content").and_then(|content| self.write(text("path"), content))
+                };
                 done.map(|(change, answer)| {
                     step.change = Some(Arc::new(change));
+                    step.origin = self.origin.clone();
                     answer
                 })
             }
@@ -644,11 +826,8 @@ impl Root {
     }
 
     fn list(&self, path: &str) -> Result<String, String> {
-        let (full, name) = self.place(if path.trim().is_empty() { "." } else { path })?;
-        if !full.is_dir() {
-            return Err(format!("error: there is no folder {path}"));
-        }
-        let items = self.items(&name, &self.rules());
+        let (_, name, full) = self.locate(if path.trim().is_empty() { "." } else { path })?;
+        let items = self.items_at(&full, &name, &self.rules()).map_err(|_| format!("error: there is no folder {path}"))?;
         let hidden = items.iter().filter(|i| i.ignored).count();
         let mut lines: Vec<String> = items.iter().filter(|i| !i.ignored).take(500).map(|i| format!("{}{}", i.name, if i.dir { "/" } else { "" })).collect();
         if hidden > 0 {
@@ -671,15 +850,16 @@ impl Root {
                 unfinished = true;
                 break;
             }
-            let Ok((full, name)) = self.place(if path.is_empty() { "." } else { &path }) else { continue };
+            let Ok((_, name, full)) = self.locate(if path.is_empty() { "." } else { &path }) else { continue };
             if full.is_dir() {
                 // (the last one is the first to come out)
-                for i in self.items(&name, &rules).into_iter().rev().filter(|i| !i.ignored) {
+                let Ok(items) = self.items_at(&full, &name, &rules) else { continue };
+                for i in items.into_iter().rev().filter(|i| !i.ignored) {
                     pending.push(if name.is_empty() { i.name } else { format!("{name}/{}", i.name) });
                 }
                 continue;
             }
-            let Ok(content) = Self::read_text(&full, &name) else { continue };
+            let Ok((content, _)) = Self::read_text(&full, &name) else { continue };
             for (i, line) in content.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&wanted)) {
                 total += 1;
                 if found.len() < MOST {
@@ -697,14 +877,12 @@ impl Root {
     }
 
     fn read(&self, path: &str, first: usize, lines: usize) -> Result<(String, String), String> {
-        let (full, name) = self.place(path)?;
-        let content = Self::read_text(&full, &name)?;
+        let (_, name, full) = self.locate(path)?;
+        let (content, raw) = Self::read_text(&full, &name)?;
         let all: Vec<&str> = content.lines().collect();
         let part: Vec<String> = all.iter().skip(first - 1).take(lines).map(|l| l.chars().take(2000).collect()).collect();
         let last = first - 1 + part.len();
-        if let Ok(raw) = std::fs::read(&full) {
-            self.state().seen.insert(name, hash(&String::from_utf8_lossy(&raw)));
-        }
+        self.state().seen.insert(name, hash(&String::from_utf8_lossy(&raw)));
         let shown = if part.len() == all.len() { String::new() } else { format!("{first}-{last}") };
         Ok((format!("(lines {first}-{last} of {})\n{}", all.len(), part.join("\n")), shown))
     }
@@ -761,39 +939,118 @@ impl Root {
             _ if all => {}
             _ => return Err(format!("error: that text is {times} times in {name}: give more of what is around it, or use all")),
         }
+        // Count bytes after line ending conversion, before allocating the result.
+        let size = old.len().checked_mul(times)
+            .and_then(|removed| before.len().checked_sub(removed))
+            .and_then(|kept| kept.checked_add(new.len().checked_mul(times)?));
+        if size.is_none_or(|bytes| bytes > MAX_FILE as usize) {
+            return Err(format!("error: too much for {name}"));
+        }
         let after = before.replace(&old, &new);
         self.change(&full, &name, Some(before), after).map(|c| (c, if times > 1 { format!("replaced {times} times") } else { "replaced".into() }))
     }
 
+    /// An extra link can appear even after the last check. Never truncate this file.
+    fn replace_existing(full: &Path, bytes: &[u8], accept: impl FnOnce(&[u8]) -> bool) -> Result<(), NotSaved> {
+        use std::io::Seek;
+        let file = crate::platform::open_resolved(full, true).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => NotSaved::Gone,
+            std::io::ErrorKind::PermissionDenied => NotSaved::CannotOpen,
+            _ => NotSaved::from(e),
+        })?;
+        if !file.metadata()?.is_file() {
+            return Err(NotSaved::Changed);
+        }
+        let original = Self::read_open(&file)?;
+        if !accept(&original) {
+            return Err(NotSaved::Changed);
+        }
+        let verify = || {
+            (&file).rewind()?;
+            if Self::read_open(&file)? != original {
+                return Err(NotSaved::Changed);
+            }
+            if !crate::platform::single_link(&file)? {
+                return Err(NotSaved::Linked);
+            }
+            Ok(())
+        };
+        crate::platform::replace_checked(full, &file, bytes, verify)
+    }
+
+    fn write_bytes(&self, full: &Path, bytes: &[u8], new: bool) -> Result<(), NotSaved> {
+        use std::io::Write;
+        if new {
+            crate::platform::create_resolved(full, Some(&self.root))?.write_all(bytes).map_err(|_| NotSaved::Uncertain)
+        } else {
+            Self::replace_existing(full, bytes, |_| true)
+        }
+    }
+
     /// Writes it, with a copy of how it was the first time.
     fn change(&self, full: &Path, name: &str, before: Option<String>, after: String) -> Result<Change, String> {
-        let failed = |e: std::io::Error| format!("error: {name}: {e}");
+        let failed = |_: std::io::Error| format!("error: cannot save {name}");
+        let refused = |reason| match reason {
+            NotSaved::Uncertain => format!("error: save unconfirmed for {name}, check the file before retrying"),
+            NotSaved::Linked => format!("error: {name}: multiple hard links"),
+            _ => format!("error: cannot save {name}"),
+        };
         if after.len() as u64 > MAX_FILE {
             return Err(format!("error: too much for {name}"));
         }
         if before.as_deref() == Some(&after) {
             return Err(format!("error: {name} would stay as it is"));
         }
-        if before.is_some() && !self.state().copied.iter().any(|c| c == name) {
+        if let Some(original) = before.as_ref().filter(|_| !self.state().copied.iter().any(|c| c == name)) {
+            use std::io::Write;
+            let source = crate::platform::open_resolved(full, false).map_err(failed)?;
+            if !crate::platform::single_link(&source).map_err(failed)? {
+                return Err(format!("error: {name}: multiple hard links"));
+            }
             let copy = self.state().copies.join(name);
-            copy.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::copy(full, &copy)).map_err(failed)?;
+            let permissions = source.metadata().map_err(failed)?.permissions();
+            if copy.exists() {
+                Self::replace_existing(&copy, original.as_bytes(), |_| true).map_err(refused)?;
+            } else {
+                let mut backup = crate::platform::create_resolved(&copy, None).map_err(failed)?;
+                backup.set_permissions(permissions).map_err(failed)?;
+                backup.write_all(original.as_bytes()).map_err(failed)?;
+            }
             self.state().copied.push(name.to_string());
         }
-        full.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(full, &after)).map_err(failed)?;
+        if let Some(expected) = &before {
+            Self::replace_existing(full, after.as_bytes(), |now| now == expected.as_bytes()).map_err(refused)?;
+        } else {
+            self.write_bytes(full, after.as_bytes(), true).map_err(refused)?;
+        }
         self.state().seen.insert(name.to_string(), hash(&after));
         Ok(Change { before, after })
     }
 
-    fn undo(&self, path: &str, change: &Change) -> bool {
-        let Ok((full, _)) = self.place(path) else { return false };
-        if std::fs::read(&full).ok().as_deref() != Some(change.after.as_bytes()) {
-            return false;
+    fn undo(&self, path: &str, change: &Change) -> Undo {
+        let Ok((original, name, full)) = self.place_to_change(path) else { return Undo::Refused };
+        if name != path {
+            return Undo::Refused;
         }
-        match &change.before {
-            Some(before) => std::fs::write(&full, before).is_ok(),
-            None => std::fs::remove_file(&full).is_ok(), // it made it itself
+        let Some(before) = &change.before else {
+            return if Self::remove_created(&original, &full, change.after.as_bytes()) { Undo::Removed } else { Undo::Refused };
+        };
+        match Self::replace_existing(&full, before.as_bytes(), |now| now == change.after.as_bytes()) {
+            Ok(()) => Undo::Restored,
+            Err(NotSaved::Uncertain) => Undo::Review(full.display().to_string()),
+            Err(_) => Undo::Refused,
         }
-        // (what the model saw is not what there is now: it will have to read it again)
+    }
+
+    fn remove_created(original: &Path, full: &Path, expected: &[u8]) -> bool {
+        // An internal parent link is allowed. A link in place of the file itself
+        // must never turn undo into deletion of its target.
+        let Some(parent) = original.parent().and_then(|p| p.canonicalize().ok()) else { return false };
+        let Some(name) = original.file_name() else { return false };
+        parent.join(name) == full && crate::platform::remove_resolved(full, |file| {
+            Self::read_open(file).ok().as_deref() == Some(expected)
+                && crate::platform::single_link(file).unwrap_or(false)
+        }).is_ok()
     }
 }
 
@@ -915,10 +1172,15 @@ pub fn marks<'a>(steps: impl Iterator<Item = &'a Step>) -> BTreeMap<String, char
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct Place(PathBuf);
+
+    pub(crate) fn editor_project() -> (Folder, PathBuf, impl Drop) {
+        let p = Place::new("editor-refusal");
+        (p.open(true), p.0.join("project/README.md"), p)
+    }
 
     impl Place {
         fn new(name: &str) -> Self {
@@ -992,6 +1254,194 @@ mod tests {
     }
 
     #[test]
+    fn a_dangling_link_is_not_a_new_file() {
+        let p = Place::new("dangling");
+        let f = p.open(true);
+        let link = p.0.join("project/note.txt");
+        let target = p.0.join("outside.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(&target, &link) {
+            if e.raw_os_error() == Some(1314) {
+                eprintln!("Skipping the file link check: Windows denied permission to create symbolic links");
+                return;
+            }
+            panic!("{e}");
+        }
+        assert!(run(&f, "write_file", json!({"path": "note.txt", "content": "x"})).0.failed);
+        assert!(f.save_file("note.txt", "x", Shape::default(), None).is_err());
+        assert!(!target.exists());
+    }
+
+    fn link_directory(src: &Path, outside: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside, src).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"])
+            .arg(src).arg(outside).output().unwrap().status.success());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn recovery_is_private_even_through_workspace_aliases() {
+        let p = Place::new("recovery-boundary");
+        let recovery = p.0.join("data/magma/recovery");
+        std::fs::create_dir(p.0.join("data")).unwrap();
+        assert_eq!(checked_for(&p.0.join("data"), Some(&recovery)), Err(Refusal::Recovery));
+        assert!(!recovery.exists());
+        p.put("data/magma/recovery/one/payload", "private");
+        let alias = p.0.join("alias");
+        std::os::unix::fs::symlink(&recovery, &alias).unwrap();
+        for path in [&recovery, &recovery.join("one"), &p.0.join("data"), &alias] {
+            assert_eq!(checked_for(path, Some(&recovery)), Err(Refusal::Recovery), "{path:?}");
+        }
+        assert!(checked_for(&p.0.join("project"), Some(&recovery)).is_ok());
+        std::os::unix::fs::symlink(&recovery, p.0.join("project/link")).unwrap();
+        let f = p.open(true);
+        assert!(run(&f, "list_files", json!({"path":"link"})).0.failed);
+        assert!(run(&f, "read_file", json!({"path":"link/one/payload"})).0.failed);
+    }
+
+    #[test]
+    fn listing_keeps_internal_links_and_limits_large_directories() {
+        let p = Place::new("list-batches");
+        for i in 0..96 {
+            p.put(&format!("project/src/{i:02}-{}🌋.txt", "á".repeat(48)), "text");
+        }
+        let project = p.0.join("project");
+        link_directory(&project.join("code"), &project.join("src"));
+        let f = p.open(false);
+        assert!(f.items("", &f.rules()).iter().any(|i| i.name == "code" && i.dir));
+        let (_, listed) = run(&f, "list_files", json!({"path": "code"}));
+        assert_eq!(listed.lines().count(), 97);
+        assert!(listed.contains(&format!("95-{}🌋.txt", "á".repeat(48))));
+        assert_eq!(crate::platform::list_resolved(&project.join("src").canonicalize().unwrap(), 7).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn listing_rejects_a_swapped_parent() {
+        let p = Place::new("swapped-list");
+        p.put("project/src/docs/notes.txt", "inside");
+        p.put("outside/docs/private.txt", "outside");
+        let f = p.open(false);
+        let root = &f.roots[0];
+        let rules = root.rules();
+        let (_, dir, real) = root.locate("src/docs").unwrap();
+        let src = p.0.join("project").join("src");
+        std::fs::rename(&src, p.0.join("original")).unwrap();
+        link_directory(&src, &p.0.join("outside"));
+        assert!(root.items_at(&real, &dir, &rules).is_err());
+    }
+
+    #[test]
+    fn creation_keeps_the_root_and_requires_a_free_name() {
+        let p = Place::new("exclusive-creation");
+        let f = p.open(true);
+        let root = &f.roots[0];
+        let (file, _) = root.place_to_write("docs/notes/new.txt").unwrap();
+        root.write_bytes(&file, b"first", true).unwrap();
+        assert!(root.write_bytes(&file, b"second", true).is_err());
+        assert_eq!(p.get("project/docs/notes/new.txt"), "first");
+
+        let (pending, _) = root.place_to_write("missing/new.txt").unwrap();
+        std::fs::rename(p.0.join("project"), p.0.join("moved")).unwrap();
+        assert!(root.write_bytes(&pending, b"new", true).is_err());
+        assert!(!p.0.join("project").exists());
+    }
+
+    #[test]
+    fn new_files_and_backups_reject_a_swapped_parent() {
+        let p = Place::new("swapped-creation");
+        let f = p.open(true);
+        let root = &f.roots[0];
+        let (file, _) = root.place_to_write("src/new.txt").unwrap();
+        let (nested, _) = root.place_to_write("src/docs/nested/new.txt").unwrap();
+        let src = p.0.join("project").join("src");
+        let outside = p.0.join("outside");
+        std::fs::rename(&src, &outside).unwrap();
+        link_directory(&src, &outside);
+        link_directory(&p.0.join("copies"), &outside);
+        let direct = root.write_bytes(&file, b"new", true);
+        let deep = root.write_bytes(&nested, b"new", true);
+        let backup = run(&f, "replace", json!({"path":"README.md", "old":"Title", "new":"Other"}));
+        assert!(!outside.join("new.txt").exists());
+        assert!(!outside.join("docs").exists());
+        assert!(!outside.join("README.md").exists());
+        assert!(direct.is_err() && deep.is_err() && backup.0.failed);
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+    }
+
+    #[test]
+    fn existing_files_reject_a_swapped_parent() {
+        let p = Place::new("swapped-parent");
+        p.put("outside/a.rs", "private");
+        let f = p.open(true);
+        let root = &f.roots[0];
+        let (_, name, file) = root.place_to_change("src/a.rs").unwrap();
+        // Pause between validation and access without racing another thread.
+        let src = p.0.join("project").join("src");
+        std::fs::rename(&src, p.0.join("original")).unwrap();
+        link_directory(&src, &p.0.join("outside"));
+        let read = Root::read_text(&file, &name);
+        let write = root.write_bytes(&file, b"changed", false);
+        assert_eq!(p.get("outside/a.rs"), "private");
+        assert!(read.is_err() && write.is_err());
+    }
+
+    #[test]
+    fn links_keep_the_rules_of_their_destination() {
+        let p = Place::new("aliases");
+        p.put("project/.git/config", "original");
+        p.put("project/own/magma.json", "{}");
+        let f = p.open(true);
+        for (alias, target) in [("repo", ".git"), ("settings", "own"), ("code", "src"), ("project", "missing")] {
+            let link = p.0.join("project").join(alias);
+            let to = p.0.join("project").join(target);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(to, link).unwrap();
+            #[cfg(windows)]
+            {
+                let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(link).arg(to).output().unwrap();
+                assert!(made.status.success(), "{alias}: {made:?}");
+            }
+        }
+        for path in ["repo/new.txt", "settings/nested/new.txt", "project/new.txt"] {
+            assert!(run(&f, "write_file", json!({"path": path, "content": "x"})).0.failed, "{path}");
+            assert!(f.save_file(path, "x", Shape::default(), None).is_err(), "{path}");
+        }
+        assert!(f.full_path("project/new.txt").is_none());
+        // The dangling link has the same name as the root. Do not drop it and use the real README.
+        assert!(f.full_path("project/README.md").is_none());
+        assert_eq!(f.open_file("repo/config").unwrap().locked, Some(Locked::Own));
+        assert!(run(&f, "replace", json!({"path": "repo/config", "old": "original", "new": "other"})).0.failed);
+        let change = Change { before: None, after: "original".into() };
+        assert!(!f.undo(&Step { path: "repo/config".into(), origin: f.demo_origin(), change: Some(Arc::new(change)), ..Default::default() }).done());
+        assert_eq!(p.get("project/.git/config"), "original");
+        assert!(!p.0.join("project/own/nested").exists());
+        // A link to an ordinary folder in the project still works.
+        assert!(!run(&f, "write_file", json!({"path": "code/docs/note.txt", "content": "ok"})).0.failed);
+        assert_eq!(p.get("project/src/docs/note.txt"), "ok");
+        let opened = f.open_file("code/docs/note.txt").unwrap();
+        assert_eq!(opened.text, "ok");
+        f.save_file("code/docs/note.txt", "edited", opened.shape, Some(opened.print)).unwrap();
+        assert_eq!(p.get("project/src/docs/note.txt"), "edited");
+    }
+
+    #[test]
+    fn missing_folders_keep_their_limits() {
+        let p = Place::new("missing");
+        let f = p.open(true);
+        assert!(run(&f, "write_file", json!({"path": "own/new.txt", "content": "x"})).0.failed);
+        #[cfg(windows)]
+        assert!(run(&f, "write_file", json!({"path": "OWN/new.txt", "content": "x"})).0.failed);
+        assert!(!p.0.join("project/own").exists());
+        std::fs::rename(p.0.join("project"), p.0.join("moved")).unwrap();
+        assert!(run(&f, "write_file", json!({"path": "new.txt", "content": "x"})).0.failed);
+        assert!(!p.0.join("project").exists());
+    }
+
+    #[test]
     fn places_that_are_not_written() {
         let p = Place::new("closed");
         p.put("project/.git/config", "x");
@@ -1034,7 +1484,7 @@ mod tests {
         // each change where it belongs, with its copy, and back
         let (step, _) = run(&f, "replace", json!({"path": "api/src/main.rs", "old": "one", "new": "two"}));
         assert!(p.get("api/src/main.rs").contains("two") && p.get("copies/api/src/main.rs").contains("one"));
-        assert!(f.undo(&step.path, step.change.as_ref().unwrap()) && p.get("api/src/main.rs").contains("one"));
+        assert!(f.undo(&step).done() && p.get("api/src/main.rs").contains("one"));
         // neither from one to another nor out of them
         let absolute = p.0.join("secret.txt").to_string_lossy().to_string();
         for path in ["api/../secret.txt", "../secret.txt", "api/../../secret.txt", "project/../api/only.txt", "secret.txt", &absolute] {
@@ -1053,6 +1503,266 @@ mod tests {
     }
 
     #[test]
+    fn undo_does_not_follow_a_reassigned_folder_name() {
+        let p = Place::new("reassigned");
+        p.put("other/project/new.txt", "same");
+        p.put("project/project/new.txt", "same");
+        let open = |paths: [&str; 2]| {
+            let dirs = paths.map(|path| p.0.join(path));
+            Folder::open_all("two", &dirs, true, p.0.join("copies"), &[]).0.unwrap()
+        };
+        let f = open(["project", "other/project"]);
+        let (step, _) = run(&f, "write_file", json!({"path": "project/new.txt", "content": "same"}));
+        assert!(!step.failed);
+        // The same path could now name the other root, or a subfolder in the original root.
+        assert!(!open(["other/project", "project"]).undo(&step).done());
+        assert!(!p.open(true).undo(&step).done());
+        let old = Step { origin: String::new(), ..step.clone() };
+        assert!(!f.undo(&old).done());
+        assert_eq!(open(["project", "other/project"]).undo(&step).done(), crate::platform::CAN_UNDO_CREATION);
+        assert_eq!(p.0.join("project/new.txt").exists(), !crate::platform::CAN_UNDO_CREATION);
+        assert_eq!(p.get("other/project/new.txt"), "same");
+        assert_eq!(p.get("project/project/new.txt"), "same");
+    }
+
+    #[test]
+    fn hard_links_are_read_only() {
+        let p = Place::new("hard-links");
+        let f = p.open(true);
+        let path = "README.md";
+        let full = p.0.join("project/README.md");
+        let (step, _) = run(&f, "replace", json!({"path": path, "old": "Text", "new": "Edited"}));
+        let opened = f.open_file(path).unwrap();
+        assert_eq!(opened.locked, None);
+        let outside = p.0.join("outside.md");
+        std::fs::hard_link(&full, &outside).unwrap();
+        let (write, _) = run(&f, "write_file", json!({"path": path, "content": "overwrite"}));
+        assert_eq!(p.get("outside.md"), "# Title\nEdited\n");
+        assert!(write.change.is_none());
+        assert!(run(&f, "replace", json!({"path": path, "old": "Edited", "new": "bad"})).0.change.is_none());
+        assert_eq!(f.open_file(path).unwrap().locked, Some(Locked::Linked));
+        for known in [Some(opened.print), None] {
+            assert!(f.save_file(path, "bad", opened.shape, known).is_err());
+        }
+        assert!(!f.undo(&step).done());
+        assert_eq!(p.get("outside.md"), opened.text);
+        std::fs::remove_file(outside).unwrap();
+        assert!(f.undo(&step).done());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn undo_keeps_new_files_until_removal_is_recoverable() {
+        let p = Place::new("keep-created");
+        let f = p.open(true);
+        let (made, _) = run(&f, "write_file", json!({"path":"new.txt", "content":"first"}));
+        let (edited, _) = run(&f, "replace", json!({"path":"new.txt", "old":"first", "new":"second"}));
+        assert!(f.undo(&edited).done());
+        assert!(!f.undo(&made).done());
+        assert_eq!(p.get("project/new.txt"), "first");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn undo_does_not_remove_a_replacement_entry() {
+        let p = Place::new("undo-replaced");
+        let path = p.0.join("project/README.md").canonicalize().unwrap();
+        let moved = p.0.join("saved.md");
+        let mut checked = false;
+        let result = crate::platform::remove_resolved(&path, |file| {
+            assert_eq!(Root::read_open(file).unwrap(), b"# Title\nText\n");
+            checked = true;
+            // Windows excludes renames while undo checks the file.
+            if std::fs::rename(&path, &moved).is_ok() {
+                std::fs::write(&path, "replacement").unwrap();
+            }
+            true
+        });
+        assert!(checked);
+        assert!(result.is_ok() && !path.exists() && !moved.exists());
+    }
+
+    #[test]
+    fn undo_does_not_remove_through_a_swapped_parent() {
+        let p = Place::new("swapped-undo");
+        let project = p.0.join("project");
+        let parent = project.join("docs");
+        link_directory(&parent, &project.join("src"));
+        let f = p.open(true);
+        let (made, _) = run(&f, "write_file", json!({"path":"docs/new.txt", "content":"new"}));
+        let change = made.change.as_ref().unwrap();
+        let (original, _, full) = f.roots[0].place_to_change(&made.path).unwrap();
+        assert_eq!(Root::read_bytes(&full).unwrap(), change.after.as_bytes());
+        p.put("outside/new.txt", "new");
+        std::fs::rename(&parent, project.join("saved")).unwrap();
+        link_directory(&parent, &p.0.join("outside"));
+        assert!(!Root::remove_created(&original, &full, change.after.as_bytes()));
+        assert_eq!(p.get("outside/new.txt"), "new");
+        assert_eq!(p.get("project/src/new.txt"), "new");
+        std::fs::rename(&parent, project.join("other")).unwrap();
+        std::fs::rename(project.join("saved"), &parent).unwrap();
+        assert_eq!(f.undo(&made).done(), crate::platform::CAN_UNDO_CREATION);
+        assert_eq!(project.join("src/new.txt").exists(), !crate::platform::CAN_UNDO_CREATION);
+    }
+
+    #[test]
+    fn hard_links_block_backups_and_undo_of_new_files() {
+        let p = Place::new("linked-backup");
+        let f = p.open(true);
+        std::fs::create_dir(p.0.join("copies")).unwrap();
+        std::fs::hard_link(p.0.join("secret.txt"), p.0.join("copies/README.md")).unwrap();
+        let (step, _) = run(&f, "replace", json!({"path": "README.md", "old": "Text", "new": "bad"}));
+        assert!(step.change.is_none());
+        assert_eq!(p.get("secret.txt"), "key");
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+
+        let (made, _) = run(&f, "write_file", json!({"path": "new.txt", "content": "new"}));
+        std::fs::hard_link(p.0.join("project/new.txt"), p.0.join("outside.txt")).unwrap();
+        assert!(!f.undo(&made).done());
+        assert_eq!(p.get("project/new.txt"), "new");
+        assert_eq!(p.get("outside.txt"), "new");
+    }
+
+    #[cfg(windows)]
+    fn set_indexing_exclusion(path: &Path, excluded: bool) {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, SetFileAttributesW};
+        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let attrs = path.metadata().unwrap().file_attributes();
+        let flag = FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        let updated = if excluded { attrs | flag } else { attrs & !flag };
+        assert_ne!(unsafe { SetFileAttributesW(name.as_ptr(), updated) }, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(path.metadata().unwrap().file_attributes() & flag != 0, excluded);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saves_and_undo_preserve_indexing_exclusion() {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        for excluded in [true, false] {
+            let p = Place::new("indexing");
+            let file = p.0.join("project/README.md");
+            set_indexing_exclusion(file.parent().unwrap(), !excluded);
+            set_indexing_exclusion(&file, excluded);
+            let check = |text: &str| {
+                let meta = file.metadata().unwrap();
+                let actual = meta.file_attributes() & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED != 0;
+                assert_eq!(actual, excluded);
+                assert_eq!(p.get("project/README.md"), text);
+            };
+            check("# Title\nText\n");
+            let f = p.open(true);
+            let o = f.open_file("README.md").ok().unwrap();
+            f.save_file("README.md", "edited", o.shape, Some(o.print)).unwrap();
+            check("edited");
+            for (tool, args) in [
+                ("write_file", json!({"path":"README.md", "content":"new"})),
+                ("replace", json!({"path":"README.md", "old":"edited", "new":"new"})),
+            ] {
+                assert!(!run(&f, "read_file", json!({"path":"README.md"})).0.failed);
+                let (step, msg) = run(&f, tool, args);
+                assert!(!step.failed, "{msg}");
+                check("new");
+                assert!(f.undo(&step).done());
+                check("edited");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn indexing_change_during_verification_blocks_replacement() {
+        let p = Place::new("indexing-change");
+        let file = p.0.join("project/README.md").canonicalize().unwrap();
+        set_indexing_exclusion(&file, false);
+        let writer = crate::platform::open_resolved(&file, true).unwrap();
+        let result = crate::platform::replace_checked(&file, &writer, b"changed", || {
+            set_indexing_exclusion(&file, true);
+            Ok(())
+        });
+        assert_eq!(result, Err(NotSaved::Indexing));
+        drop(writer);
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn link_after_verification_cannot_change_another_name() {
+        let p = Place::new("link-after-check");
+        let file = p.0.join("project/README.md").canonicalize().unwrap();
+        #[cfg(windows)]
+        set_indexing_exclusion(&file, true);
+        let other = p.0.join("outside.md");
+        let writer = crate::platform::open_resolved(&file, true).unwrap();
+        crate::platform::replace_checked(&file, &writer, b"changed", || {
+            assert!(crate::platform::single_link(&writer)?);
+            std::fs::hard_link(&file, &other)?;
+            Ok(())
+        }).unwrap();
+        drop(writer);
+        assert_eq!(p.get("outside.md"), "# Title\nText\n");
+        assert_eq!(p.get("project/README.md"), "changed");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn replacement_preserves_mode_and_returns_a_substituted_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Place::new("replace-mode");
+        let file = p.0.join("project/README.md");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750)).unwrap();
+        Root::replace_existing(&file, b"saved", |_| true).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o750);
+        let old = crate::platform::open_resolved(&file, true).unwrap();
+        let other = p.0.join("other");
+        assert!(crate::platform::replace_checked(&file, &old, b"bad", || {
+            std::fs::rename(&file, &other)?;
+            std::fs::write(&file, b"someone else")?;
+            Ok(())
+        }).is_err());
+        assert_eq!(p.get("other"), "saved");
+        assert_eq!(p.get("project/README.md"), "someone else");
+        assert_eq!(std::fs::read_dir(p.0.join("project")).unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacement_does_not_discard_an_alternate_stream() {
+        let p = Place::new("replace-stream");
+        let path = p.0.join("project/README.md").canonicalize().unwrap();
+        p.put("project/README.md:extra", "metadata");
+        assert!(Root::replace_existing(&path, b"bad", |_| true).is_err());
+        assert_eq!(p.get("project/README.md:extra"), "metadata");
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+    }
+
+    #[test]
+    fn a_second_link_during_verification_blocks_truncation() {
+        let p = Place::new("late-link");
+        let file = p.0.join("project/README.md").canonicalize().unwrap();
+        let other = p.0.join("outside.md");
+        let opened = Root::replace_existing(&file, b"bad", |_| {
+            std::fs::hard_link(&file, &other).is_ok()
+        });
+        assert!(opened.is_err());
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+    }
+
+    #[test]
+    fn replacement_after_read_is_not_overwritten() {
+        let p = Place::new("late-replacement");
+        let f = p.open(true);
+        let root = &f.roots[0];
+        let (full, name) = root.place_to_write("README.md").unwrap();
+        let before = Root::read_to_change(&full, &name).unwrap();
+        std::fs::write(&full, "someone else").unwrap();
+        assert!(root.change(&full, &name, Some(before), "mine".into()).is_err());
+        assert_eq!(std::fs::read_to_string(full).unwrap(), "someone else");
+    }
+
+    #[test]
     fn changing_and_undoing() {
         let p = Place::new("change");
         let f = p.open(true);
@@ -1063,16 +1773,68 @@ mod tests {
         let (second, _) = run(&f, "replace", json!({"path": "src/a.rs", "old": "two()", "new": "three()"}));
         assert!(p.get("copies/src/a.rs").contains("one()"), "the copy is the first one");
         // in order: the last one first
-        assert!(!f.undo("src/a.rs", step.change.as_ref().unwrap()));
-        assert!(f.undo("src/a.rs", second.change.as_ref().unwrap()) && f.undo("src/a.rs", step.change.as_ref().unwrap()));
+        assert!(!f.undo(&step).done());
+        assert!(f.undo(&second).done() && f.undo(&step).done());
         assert_eq!(p.get("project/src/a.rs"), "fn a() {\n    one();\n}\n");
-        // a file it made goes away, unless somebody has written in it
+        // Only remove a file it made if the platform supports it and its contents still match.
         let (made, answer) = run(&f, "write_file", json!({"path": "docs/new.md", "content": "hi\n"}));
         assert_eq!(answer, "created");
         p.put("project/docs/new.md", "mine");
-        assert!(!f.undo("docs/new.md", made.change.as_ref().unwrap()));
+        assert!(!f.undo(&made).done());
         p.put("project/docs/new.md", "hi\n");
-        assert!(f.undo("docs/new.md", made.change.as_ref().unwrap()) && !p.0.join("project/docs/new.md").exists());
+        assert_eq!(f.undo(&made).done(), crate::platform::CAN_UNDO_CREATION);
+        assert_eq!(p.0.join("project/docs/new.md").exists(), !crate::platform::CAN_UNDO_CREATION);
+    }
+
+    #[test]
+    fn missing_text_is_not_empty_text() {
+        let p = Place::new("missing-text");
+        let f = p.open(true);
+        let before = p.get("project/README.md");
+        assert!(!run(&f, "read_file", json!({"path": "README.md"})).0.failed);
+        for (tool, args) in [
+            ("write_file", json!({"path": "README.md"})),
+            ("write_file", json!({"path": "README.md", "content": null})),
+            ("write_file", json!({"path": "README.md", "content": 0})),
+            ("replace", json!({"path": "README.md", "old": "Title"})),
+            ("replace", json!({"path": "README.md", "old": "Title", "new": null})),
+            ("replace", json!({"path": "README.md", "old": "Title", "new": false})),
+            ("write_file", json!({"path": "docs/new.md"})),
+        ] {
+            let (step, answer) = run(&f, tool, args);
+            assert!(step.failed && step.change.is_none() && answer.starts_with("error:"), "{tool}: {answer}");
+            assert_eq!(p.get("project/README.md"), before);
+        }
+        assert!(!p.0.join("copies").exists() && !p.0.join("project/docs").exists());
+        // An explicit empty string can still remove a word or clear the file.
+        assert!(!run(&f, "replace", json!({"path": "README.md", "old": "Title", "new": ""})).0.failed);
+        assert_eq!(p.get("project/README.md"), "# \nText\n");
+        assert!(!run(&f, "write_file", json!({"path": "README.md", "content": ""})).0.failed);
+        assert_eq!(p.get("project/README.md"), "");
+    }
+
+    #[test]
+    fn replacement_limit_counts_utf8_bytes() {
+        let p = Place::new("replacement-limit");
+        let f = p.open(true);
+        let before = "é".repeat(1024);
+        let block = "界".repeat(682) + "é"; // 2048 bytes
+        let replace = |path, old: &str, new: &str| run(&f, "replace", json!({"path": path, "old": old, "new": new, "all": true}));
+
+        let over = format!("{before}!");
+        p.put("project/over.txt", &over);
+        let (step, answer) = replace("over.txt", "é", &block);
+        assert!(step.failed && step.change.is_none());
+        assert_eq!(answer, "error: too much for over.txt");
+        assert_eq!(p.get("project/over.txt"), over);
+        assert!(!p.0.join("copies").exists());
+
+        p.put("project/exact.txt", &before);
+        assert!(!replace("exact.txt", "é", &block).0.failed);
+        assert_eq!(p.get("project/exact.txt").len(), MAX_FILE as usize);
+        assert!(!replace("exact.txt", &block, "x").0.failed);
+        assert_eq!(p.get("project/exact.txt"), "x".repeat(1024));
+        assert_eq!(p.get("copies/exact.txt"), before);
     }
 
     #[test]
@@ -1142,7 +1904,7 @@ mod tests {
             std::fs::write(full, bytes).unwrap();
             assert_eq!(f.open_file(path).unwrap().locked, Some(why), "{path}");
         }
-        assert!(matches!(f.save_file("own/magma.json", "x", Shape::default(), None), Err(NotSaved::Failed(_))));
+        assert_eq!(f.save_file("own/magma.json", "x", Shape::default(), None), Err(NotSaved::Failed));
         std::fs::write(p.0.join("project/x.bin"), [0, 1, 2]).unwrap();
         assert_eq!(f.open_file("x.bin").err(), Some(Unreadable::NotText));
         for path in ["gone.txt", "src", "../secret.txt"] {
@@ -1188,7 +1950,12 @@ mod tests {
         f.set_write(true);
         let new = json!({"path": "project/b.txt", "content": "x"});
         assert!(run(&f, "write_file", new.clone()).1.contains("use \"b.txt\"") && !p.0.join("project/project").exists());
-        assert!(!run(&f, "write_file", new).0.failed && p.get("project/project/b.txt") == "x", "said twice, it means it");
+        let (made, _) = run(&f, "write_file", new);
+        assert!(!made.failed && p.get("project/project/b.txt") == "x", "said twice, it means it");
+        // Undo must not shorten the saved path if the nested folder has since moved.
+        std::fs::rename(p.0.join("project/project"), p.0.join("project/moved")).unwrap();
+        p.put("project/b.txt", "x");
+        assert!(!f.undo(&made).done() && p.get("project/b.txt") == "x");
         assert!(f.run("read_file", "{broken", &|| false).0.failed);
     }
 
@@ -1229,5 +1996,363 @@ mod tests {
             step("list_files", "src", None, false),
         ];
         assert_eq!(marks(steps.iter()).into_iter().collect::<Vec<_>>(), [("a".into(), 'r'), ("b".into(), 'M'), ("c".into(), 'N')]);
+    }
+
+    fn copy_project(name: &str) -> (Place, Folder) {
+        let p = Place::new(name);
+        // The model may only read: copies are the user's, as saves are.
+        let f = p.open(false);
+        (p, f)
+    }
+
+    fn opened(f: &Folder, path: &str) -> (Shape, u64) {
+        let o = f.open_file(path).ok().unwrap();
+        (o.shape, o.print)
+    }
+
+    fn staging_left(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".magma-")).collect()
+    }
+
+    #[cfg(windows)]
+    fn set_mark(file: &Path, stream: &str, value: Option<&[u8]>) {
+        let path = PathBuf::from(format!("{}:{stream}", file.display()));
+        match value {
+            Some(v) => std::fs::write(path, v).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn mark_of(file: &Path) -> Option<Vec<u8>> {
+        std::fs::read(format!("{}:Zone.Identifier", file.display())).ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_mark(file: &Path, name: &str, value: Option<&[u8]>) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        let name = std::ffi::CString::new(if name == "Zone.Identifier" { "user.xdg.origin.url" } else { "user.f2" }).unwrap();
+        let status = match value {
+            Some(v) => unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), v.as_ptr().cast(), v.len(), 0) },
+            None => unsafe { libc::removexattr(path.as_ptr(), name.as_ptr()) },
+        };
+        assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mark_of(file: &Path) -> Option<Vec<u8>> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        let mut value = vec![0u8; 1 << 17];
+        let len = unsafe { libc::getxattr(path.as_ptr(), c"user.xdg.origin.url".as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+        (len >= 0).then(|| { value.truncate(len as usize); value })
+    }
+
+    #[test]
+    fn copy_is_complete_private_beside_the_original_and_never_replaces() {
+        let (p, f) = copy_project("copy-basic");
+        let dir = p.0.join("project");
+        let (shape, print) = opened(&f, "README.md");
+        assert_eq!(f.save_copy("README.md", "README (copy).md", "draft\nline\n", shape, print), Ok("README (copy).md".into()));
+        assert_eq!(p.get("project/README (copy).md"), "draft\nline\n");
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = dir.join("README (copy).md").metadata().unwrap();
+            assert_eq!((meta.mode() & 0o7777, meta.nlink()), (0o600, 1));
+        }
+        for name in ["README (copy).md", "readme (COPY).md", "README.md"] {
+            assert_eq!(f.save_copy("README.md", name, "other", shape, print), Err(NotCopied::Collision), "{name}");
+        }
+        assert_eq!(p.get("project/README (copy).md"), "draft\nline\n");
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+        let (shape, print) = opened(&f, "src/a.rs");
+        assert_eq!(f.save_copy("src/a.rs", "b.rs", "fn b() {}\n", shape, print), Ok("src/b.rs".into()));
+        assert_eq!(p.get("project/src/b.rs"), "fn b() {}\n");
+        assert!(staging_left(&dir).is_empty() && staging_left(&dir.join("src")).is_empty());
+        // A user action: nothing for the model or for undo.
+        let state = f.roots[0].state();
+        assert!(state.seen.is_empty() && state.copied.is_empty());
+    }
+
+    #[test]
+    fn copy_keeps_the_shape_and_refuses_other_names_and_places() {
+        let (p, f) = copy_project("copy-names");
+        std::fs::write(p.0.join("project/notes.txt"), b"\xef\xbb\xbfone\r\ntwo\r\n").unwrap();
+        let (shape, print) = opened(&f, "notes.txt");
+        assert_eq!(f.save_copy("notes.txt", "notes 2.txt", "one\nthree\n", shape, print), Ok("notes 2.txt".into()));
+        assert_eq!(std::fs::read(p.0.join("project/notes 2.txt")).unwrap(), b"\xef\xbb\xbfone\r\nthree\r\n");
+        for name in ["", ".", "..", "src/notes.txt", "..\\notes.txt", "/notes.txt", "notes.md", "notes", ".txt", "CON.txt",
+            "a:b.txt", "notes 3.txt ", "notes 3.txt.", "a|b.txt", "a\u{7}.txt"] {
+            assert_eq!(f.save_copy("notes.txt", name, "x", shape, print), Err(NotCopied::Name), "{name:?}");
+        }
+        p.put("project/own/conf.txt", "x");
+        p.put("project/.git/info.txt", "x");
+        for (original, copy) in [("own/conf.txt", "own/conf 2.txt"), (".git/info.txt", ".git/info 2.txt")] {
+            let (shape, print) = opened(&f, original);
+            assert_eq!(f.save_copy(original, copy.rsplit('/').next().unwrap(), "y", shape, print), Err(NotCopied::Name));
+            assert!(!p.0.join("project").join(copy).exists());
+        }
+        let names: Vec<_> = std::fs::read_dir(p.0.join("project")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 6, "{names:?}");
+    }
+
+    #[test]
+    fn copy_refuses_an_original_that_changed_or_went() {
+        let (p, f) = copy_project("copy-changed");
+        let (shape, print) = opened(&f, "README.md");
+        p.put("project/README.md", "# Other\n");
+        assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Err(NotCopied::Changed));
+        std::fs::remove_file(p.0.join("project/README.md")).unwrap();
+        assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Err(NotCopied::Changed));
+        assert!(!p.0.join("project/R2.md").exists());
+    }
+
+    #[test]
+    fn copy_carries_the_provenance_mark_and_refuses_other_attached_data() {
+        let (p, f) = copy_project("copy-metadata");
+        let readme = p.0.join("project/README.md");
+        let mark: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n\0";
+        set_mark(&readme, "Zone.Identifier", Some(mark));
+        let (shape, print) = opened(&f, "README.md");
+        assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Ok("R2.md".into()));
+        assert_eq!(mark_of(&p.0.join("project/R2.md")).as_deref(), Some(mark));
+        assert_eq!(mark_of(&readme).as_deref(), Some(mark));
+        // Larger than the limit: refused, never cut. (Linux caps a value at 64 KiB itself.)
+        #[cfg(windows)]
+        {
+            set_mark(&readme, "Zone.Identifier", Some(&vec![b'a'; crate::platform::MAX_PROVENANCE + 1]));
+            assert_eq!(f.save_copy("README.md", "R3.md", "draft", shape, print), Err(NotCopied::Metadata));
+        }
+        set_mark(&readme, "Zone.Identifier", None);
+        set_mark(&readme, "other", Some(b"unknown"));
+        assert_eq!(f.save_copy("README.md", "R3.md", "draft", shape, print), Err(NotCopied::Metadata));
+        set_mark(&readme, "other", None);
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+            let name: Vec<_> = readme.as_os_str().encode_wide().chain([0]).collect();
+            assert_ne!(unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_HIDDEN) }, 0);
+            assert_eq!(f.save_copy("README.md", "R3.md", "draft", shape, print), Err(NotCopied::Metadata));
+        }
+        assert!(!p.0.join("project/R3.md").exists());
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_never_loses_the_indexing_exclusion() {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        // (original excluded, folder excluded) → copy excluded
+        for (original, folder, expected) in [(true, false, true), (false, true, true), (false, false, false)] {
+            let (p, f) = copy_project("copy-indexing");
+            let file = p.0.join("project/README.md");
+            set_indexing_exclusion(file.parent().unwrap(), folder);
+            set_indexing_exclusion(&file, original);
+            let (shape, print) = opened(&f, "README.md");
+            assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Ok("R2.md".into()));
+            let attrs = p.0.join("project/R2.md").metadata().unwrap().file_attributes();
+            assert_eq!(attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED != 0, expected, "{original} {folder}");
+        }
+    }
+
+    #[test]
+    fn copy_failures_leave_nothing_unless_published() {
+        use crate::platform::copy_hooks::{AFTER_PUBLISH, BEFORE_PUBLISH};
+        let (p, f) = copy_project("copy-failures");
+        let dir = p.0.join("project");
+        let (shape, print) = opened(&f, "README.md");
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = Some(Box::new(|| false)));
+        assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Err(NotCopied::Failed));
+        assert!(!dir.join("R2.md").exists() && staging_left(&dir).is_empty());
+        // Somebody takes the name between the checks and publication.
+        let theirs = dir.join("R2.md");
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = Some(Box::new(move || { std::fs::write(&theirs, "theirs").unwrap(); true })));
+        assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Err(NotCopied::Collision));
+        assert_eq!(p.get("project/R2.md"), "theirs");
+        assert!(staging_left(&dir).is_empty());
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = None);
+        AFTER_PUBLISH.with(|h| *h.borrow_mut() = Some(Box::new(|| false)));
+        assert_eq!(f.save_copy("README.md", "R3.md", "draft", shape, print), Err(NotCopied::Uncertain));
+        AFTER_PUBLISH.with(|h| *h.borrow_mut() = None);
+        assert_eq!(p.get("project/R3.md"), "draft");
+        assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_stays_private_under_a_default_acl() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let (p, f) = copy_project("copy-acl");
+        let dir = p.0.join("project");
+        // user::rw-, user:65534:rw-, group::r--, mask::rw-, other::r--
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [(1u16, 6u16, u32::MAX), (2, 6, 65534), (4, 4, u32::MAX), (0x10, 6, u32::MAX), (0x20, 4, u32::MAX)] {
+            acl.extend(tag.to_le_bytes().into_iter().chain(perm.to_le_bytes()).chain(id.to_le_bytes()));
+        }
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        if unsafe { libc::setxattr(path.as_ptr(), c"system.posix_acl_default".as_ptr(), acl.as_ptr().cast(), acl.len(), 0) } != 0 {
+            eprintln!("default ACL unsupported here: {}", std::io::Error::last_os_error());
+            return;
+        }
+        let (shape, print) = opened(&f, "README.md");
+        assert_eq!(f.save_copy("README.md", "R2.md", "draft", shape, print), Ok("R2.md".into()));
+        // The group bits are the ACL mask: no access for the named user, the group or others.
+        assert_eq!(dir.join("R2.md").metadata().unwrap().mode() & 0o7777, 0o600);
+    }
+
+    /// Run on storage without O_TMPFILE, such as WSL's /mnt/c: MAGMA_TEST_NO_TMPFILE=<existing empty folder>.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn copy_is_refused_where_it_cannot_be_private() {
+        let dir = PathBuf::from(std::env::var("MAGMA_TEST_NO_TMPFILE").unwrap());
+        std::fs::write(dir.join("original.txt"), "text").unwrap();
+        let f = Folder::open(&dir, false, std::env::temp_dir().join("magma-test-copies-unsafe"), &[]).ok().unwrap();
+        let (shape, print) = opened(&f, "original.txt");
+        assert_eq!(f.save_copy("original.txt", "copy.txt", "draft", shape, print), Err(NotCopied::Unsafe));
+        assert!(!dir.join("copy.txt").exists() && staging_left(&dir).is_empty());
+        std::fs::remove_file(dir.join("original.txt")).unwrap();
+    }
+
+    /// What else is attached to a file: its streams other than the data on Windows, its xattr names on Linux.
+    #[cfg(windows)]
+    fn attached_of(file: &Path) -> Vec<String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, WIN32_FIND_STREAM_DATA};
+        let name: Vec<_> = file.as_os_str().encode_wide().chain([0]).collect();
+        let mut data: WIN32_FIND_STREAM_DATA = unsafe { std::mem::zeroed() };
+        let find = unsafe { FindFirstStreamW(name.as_ptr(), FindStreamInfoStandard, std::ptr::from_mut(&mut data).cast(), 0) };
+        assert_ne!(find as isize, -1, "{}", std::io::Error::last_os_error());
+        let mut names = vec![];
+        loop {
+            let len = data.cStreamName.iter().position(|c| *c == 0).unwrap_or(data.cStreamName.len());
+            let stream = String::from_utf16_lossy(&data.cStreamName[..len]);
+            if stream != "::$DATA" {
+                names.push(stream.trim_start_matches(':').trim_end_matches(":$DATA").to_string());
+            }
+            if unsafe { FindNextStreamW(find, std::ptr::from_mut(&mut data).cast()) } == 0 {
+                break;
+            }
+        }
+        unsafe { FindClose(find) };
+        names.sort();
+        names
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attached_of(file: &Path) -> Vec<String> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        let mut list = vec![0u8; 4096];
+        let len = unsafe { libc::listxattr(path.as_ptr(), list.as_mut_ptr().cast(), list.len()) };
+        assert!(len >= 0, "{}", std::io::Error::last_os_error());
+        let mut names: Vec<String> = list[..len as usize].split(|b| *b == 0).filter(|n| !n.is_empty())
+            .map(|n| String::from_utf8_lossy(n).into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// How each system calls the provenance mark, and the name used here for an unknown one.
+    const MARK_NAME: &str = if cfg!(windows) { "Zone.Identifier" } else { "user.xdg.origin.url" };
+    const OTHER_NAME: &str = if cfg!(windows) { "other" } else { "user.f2" };
+
+    #[test]
+    fn saves_model_writes_and_undo_keep_the_provenance_mark() {
+        let marked: &[u8] = if cfg!(windows) { b"[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=C:\\downloads\\x.zip\r\n\0" } else { b"https://example.invalid/x.zip" };
+        // With and without the indexing exclusion (Windows), and an empty mark.
+        for (excluded, mark) in [(false, marked), (true, marked), (false, &b""[..])] {
+            if excluded && !cfg!(windows) {
+                continue;
+            }
+            let p = Place::new("mark-save");
+            let file = p.0.join("project/README.md");
+            #[cfg(windows)]
+            {
+                set_indexing_exclusion(file.parent().unwrap(), !excluded);
+                set_indexing_exclusion(&file, excluded);
+            }
+            set_mark(&file, "Zone.Identifier", Some(mark));
+            let check = |text: &str| {
+                assert_eq!(p.get("project/README.md"), text);
+                assert_eq!(mark_of(&file).as_deref(), Some(mark));
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+                    assert_eq!(file.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED != 0, excluded);
+                }
+            };
+            let f = p.open(true);
+            let o = f.open_file("README.md").ok().unwrap();
+            assert_eq!(o.locked, None);
+            f.save_file("README.md", "edited", o.shape, Some(o.print)).unwrap();
+            check("edited");
+            for (tool, args) in [
+                ("write_file", json!({"path":"README.md", "content":"new"})),
+                ("replace", json!({"path":"README.md", "old":"edited", "new":"new"})),
+            ] {
+                assert!(!run(&f, "read_file", json!({"path":"README.md"})).0.failed);
+                let (step, msg) = run(&f, tool, args);
+                assert!(!step.failed, "{msg}");
+                check("new");
+                assert!(f.undo(&step).done());
+                check("edited");
+            }
+            assert_eq!(attached_of(&file), [MARK_NAME]);
+            let names: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(names.len(), 2, "{names:?}");
+        }
+    }
+
+    #[test]
+    fn saves_still_refuse_other_attached_data_and_oversized_marks() {
+        let p = Place::new("mark-refuse");
+        let file = p.0.join("project/README.md");
+        let f = p.open(true);
+        let o = f.open_file("README.md").ok().unwrap();
+        let mut cases = vec![(OTHER_NAME, b"x".to_vec())];
+        // Linux caps a value at 64 KiB itself.
+        if cfg!(windows) {
+            cases.push(("Zone.Identifier", vec![b'a'; crate::platform::MAX_PROVENANCE + 1]));
+        }
+        for (name, value) in cases {
+            set_mark(&file, "Zone.Identifier", Some(b"mark"));
+            set_mark(&file, if name == OTHER_NAME { "other" } else { name }, Some(&value));
+            assert_eq!(f.save_file("README.md", "edited", o.shape, Some(o.print)), Err(NotSaved::Metadata), "{name}");
+            assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+            if name == OTHER_NAME {
+                let mut both = vec![MARK_NAME, OTHER_NAME];
+                both.sort();
+                assert_eq!(attached_of(&file), both);
+                set_mark(&file, "other", None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_mark_change_during_verification_blocks_replacement() {
+        let p = Place::new("mark-change");
+        let file = p.0.join("project/README.md").canonicalize().unwrap();
+        set_mark(&file, "Zone.Identifier", Some(b"first"));
+        for later in [Some(&b"second"[..]), None] {
+            let writer = crate::platform::open_resolved(&file, true).unwrap();
+            let result = crate::platform::replace_checked(&file, &writer, b"changed", || {
+                set_mark(&file, "Zone.Identifier", later);
+                Ok(())
+            });
+            assert_eq!(result, Err(NotSaved::Changed));
+            drop(writer);
+            assert_eq!(p.get("project/README.md"), "# Title\nText\n");
+            assert_eq!(mark_of(&file).as_deref(), later);
+            assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 2);
+            set_mark(&file, "Zone.Identifier", Some(b"first"));
+        }
     }
 }

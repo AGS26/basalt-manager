@@ -9,7 +9,7 @@ use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 use wayland_client::backend::{Backend, ObjectId};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
@@ -65,14 +65,15 @@ struct Desktop {
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
-static DESKTOP: Mutex<Option<Arc<Desktop>>> = Mutex::new(None);
+static DESKTOP: RwLock<Option<Arc<Desktop>>> = RwLock::new(None);
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn desktop() -> Option<Arc<Desktop>> {
-    locked(&DESKTOP).clone()
+// Hold the guard throughout each use of winit's borrowed display, including on paste threads.
+fn desktop() -> RwLockReadGuard<'static, Option<Arc<Desktop>>> {
+    DESKTOP.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Once, with the main window just made. `changed` is called, in another thread, when there is something new here.
@@ -80,7 +81,7 @@ fn desktop() -> Option<Arc<Desktop>> {
 /// # Safety
 /// `display` and `surface` are those of winit, and `stop` is called before they end.
 pub unsafe fn start(display: *mut c_void, surface: *mut c_void, changed: impl Fn() + Send + 'static) -> bool {
-    let mut place = locked(&DESKTOP);
+    let mut place = DESKTOP.write().unwrap_or_else(|e| e.into_inner());
     if place.is_none() {
         *place = connect(display, surface, Box::new(changed));
     }
@@ -119,15 +120,29 @@ unsafe fn connect(display: *mut c_void, surface: *mut c_void, changed: Box<dyn F
 
 /// Before winit closes the connection.
 pub fn stop() {
-    let Some(desktop) = locked(&DESKTOP).take() else { return };
-    let one = 1u64.to_ne_bytes();
-    unsafe { libc::write(desktop.end.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+    let Some(desktop) = disconnect(&DESKTOP, |d| &d.end) else { return };
     let thread = locked(&desktop.thread).take();
     let _ = thread.map(|t| t.join());
 }
 
+// Wake all pipe readers before waiting for exclusive access. Nobody consumes the event,
+// so a reader that has yet to reach poll will also see it. Release the lock before joining.
+fn disconnect<T>(place: &RwLock<Option<T>>, end: impl FnOnce(&T) -> &OwnedFd) -> Option<T> {
+    {
+        let current = place.read().unwrap_or_else(|e| e.into_inner());
+        let fd = end(current.as_ref()?).as_raw_fd();
+        let one = 1u64.to_ne_bytes();
+        while unsafe { libc::write(fd, one.as_ptr().cast(), one.len()) } < 0 {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+    place.write().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 pub fn ready() -> bool {
-    locked(&DESKTOP).is_some()
+    desktop().is_some()
 }
 
 /// The first version of the shell of Plasma that takes a window out of Alt+Tab.
@@ -147,12 +162,13 @@ pub fn is_plasma() -> bool {
 
 /// Can a window be put in front?
 pub fn can_raise() -> bool {
-    desktop().is_some_and(|d| d.activation.is_some())
+    desktop().as_deref().is_some_and(|d| d.activation.is_some())
 }
 
 /// Takes the button of the main window out of the taskbar, and its place in Alt+Tab, or puts them back.
 pub fn out_of_taskbar(out: bool) {
-    let Some(desktop) = desktop() else { return };
+    let place = desktop();
+    let Some(desktop) = place.as_deref() else { return };
     if let Some(window) = &desktop.plasma {
         window.set_skip_taskbar(out as u32);
         window.set_skip_switcher(out as u32);
@@ -163,7 +179,8 @@ pub fn out_of_taskbar(out: bool) {
 /// Asks for a token to put a window in front, in the name of the one that the user is using. It arrives in a moment at
 /// `super::keep_token`; if that one is of another program, it will be good for nothing but to ask for attention.
 pub fn ask_for_token() {
-    let Some(desktop) = desktop() else { return };
+    let place = desktop();
+    let Some(desktop) = place.as_deref() else { return };
     let Some(activation) = &desktop.activation else { return };
     let token = activation.get_activation_token(&desktop.handle, ());
     let (chat, serial) = {
@@ -178,7 +195,8 @@ pub fn ask_for_token() {
 
 /// Puts the main window or the one of the chat in front, also if it is minimized.
 pub fn raise(chat: bool, token: String) {
-    let Some(desktop) = desktop() else { return };
+    let place = desktop();
+    let Some(desktop) = place.as_deref() else { return };
     let window = if chat { locked(&desktop.state).chat.clone() } else { Some(desktop.main.clone()) };
     if let (Some(activation), Some(window)) = (&desktop.activation, window) {
         activation.activate(token, &window);
@@ -188,7 +206,7 @@ pub fn raise(chat: bool, token: String) {
 
 /// Its window is going to end: nothing can be asked about it any more.
 pub fn chat_ended() {
-    if let Some(desktop) = desktop() {
+    if let Some(desktop) = desktop().as_deref() {
         locked(&desktop.state).chat = None;
     }
 }
@@ -361,7 +379,7 @@ impl Desktop {
         offer.receive(format.into(), to.as_fd());
         self.conn.flush().ok()?;
         drop(to);
-        read_all(from, PATIENCE, MOST)
+        read_all(from, &self.end, PATIENCE, MOST)
     }
 
     fn files(&self, offer: &WlDataOffer) -> Vec<PathBuf> {
@@ -371,15 +389,18 @@ impl Desktop {
 }
 
 /// `patience`: the longest wait without anything new.
-fn read_all(from: OwnedFd, patience: Duration, most: usize) -> Option<Vec<u8>> {
+fn read_all(from: OwnedFd, end: &OwnedFd, patience: Duration, most: usize) -> Option<Vec<u8>> {
     let mut file = std::fs::File::from(from);
     let (mut out, mut part) = (vec![], vec![0; 64 << 10]);
     let mut last = Instant::now();
     loop {
-        let mut wait = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let mut wait = [file.as_raw_fd(), end.as_raw_fd()].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
         let left = patience.checked_sub(last.elapsed())?;
-        if unsafe { libc::poll(&mut wait, 1, left.as_millis() as i32 + 1) } <= 0 {
+        if unsafe { libc::poll(wait.as_mut_ptr(), 2, left.as_millis() as i32 + 1) } <= 0 {
             continue;
+        }
+        if wait[1].revents != 0 {
+            return None;
         }
         match file.read(&mut part).ok()? {
             0 => return Some(out),
@@ -417,9 +438,10 @@ fn path(address: &[u8]) -> Option<PathBuf> {
 
 /// Reads what is copied with `what`, if there is something.
 fn copied<T>(what: impl FnOnce(&Desktop, &WlDataOffer) -> Option<T>) -> Option<T> {
-    let desktop = desktop()?;
+    let place = desktop();
+    let desktop = place.as_deref()?;
     let offer = locked(&desktop.state).clipboard.clone()?;
-    what(&desktop, &offer)
+    what(desktop, &offer)
 }
 
 /// This and the two others wait for another program: not in the thread that draws.
@@ -457,7 +479,8 @@ pub fn clipboard_has_text() -> bool {
 /// The window being drawn has the keyboard, and it is the one of the chat or not: files can only be dropped on that one. (winit
 /// does not say which surface is the one of each window, but Wayland says which one has the keyboard)
 pub fn focused(chat: bool) {
-    let Some(desktop) = desktop() else { return };
+    let place = desktop();
+    let Some(desktop) = place.as_deref() else { return };
     let mut state = locked(&desktop.state);
     let Some(window) = state.keyboard.clone() else { return };
     if chat && window != desktop.main {
@@ -470,7 +493,8 @@ pub fn focused(chat: bool) {
 
 /// The files that are over the window that takes them, and those just dropped on it.
 pub fn dragged() -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let Some(desktop) = desktop() else { return Default::default() };
+    let place = desktop();
+    let Some(desktop) = place.as_deref() else { return Default::default() };
     let mut state = locked(&desktop.state);
     (state.over.clone(), std::mem::take(&mut state.dropped))
 }
@@ -490,6 +514,48 @@ mod tests {
         assert_eq!(paths(b"file:///%ff")[0].as_os_str().len(), 2);
     }
 
+    fn event() -> OwnedFd {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        assert!(fd >= 0);
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    #[test]
+    fn shutdown_interrupts_pending_reads() {
+        let place = Arc::new(RwLock::new(Some(event())));
+        let worker = place.clone();
+        let mut ends = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let [from, to] = ends.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let mut writer = std::fs::File::from(to);
+        writer.write_all(b"partial").unwrap();
+        let reader = std::thread::spawn(move || {
+            let guard = worker.read().unwrap();
+            read_all(from, guard.as_ref().unwrap(), PATIENCE, MOST)
+        });
+        // Wait until the reader has consumed the prefix. Keep the sender open.
+        let start = Instant::now();
+        loop {
+            let mut left = 0i32;
+            assert_eq!(unsafe { libc::ioctl(writer.as_raw_fd(), libc::FIONREAD, &mut left) }, 0);
+            if left == 0 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(1));
+            std::thread::yield_now();
+        }
+        let start = Instant::now();
+        let end = disconnect(&place, |fd| fd).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(place.read().unwrap().is_none());
+        assert_eq!(reader.join().unwrap(), None);
+        // Shutdown also wins when the pipe is already readable.
+        let (from, mut to) = std::os::unix::net::UnixStream::pair().unwrap();
+        to.write_all(b"late").unwrap();
+        drop(to);
+        assert_eq!(read_all(from.into(), &end, PATIENCE, MOST), None);
+    }
+
     #[test]
     fn reading_from_another_program() {
         let pipe = || {
@@ -497,6 +563,7 @@ mod tests {
             assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
             ends.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
         };
+        let end = event();
         let brief = Duration::from_millis(60);
         let [from, to] = pipe();
         let writer = std::thread::spawn(move || {
@@ -507,18 +574,18 @@ mod tests {
                 to.write_all(&[7; 50_000]).unwrap();
             }
         });
-        assert_eq!(read_all(from, brief * 10, MOST).map(|v| v.len()), Some(250_000));
+        assert_eq!(read_all(from, &end, brief * 10, MOST).map(|v| v.len()), Some(250_000));
         writer.join().unwrap();
         // one that says nothing, one that gives too much, and one that has nothing
         let [from, to] = pipe();
-        assert_eq!(read_all(from, brief, MOST), None);
+        assert_eq!(read_all(from, &end, brief, MOST), None);
         drop(to);
         let [from, to] = pipe();
         std::fs::File::from(to).write_all(&[1; 100]).unwrap();
-        assert_eq!(read_all(from, brief, 50), None);
+        assert_eq!(read_all(from, &end, brief, 50), None);
         let [from, to] = pipe();
         drop(to);
-        assert_eq!(read_all(from, brief, MOST), Some(vec![]));
+        assert_eq!(read_all(from, &end, brief, MOST), Some(vec![]));
     }
 
     /// Without a desktop, all of it answers at once that there is nothing.
