@@ -128,18 +128,17 @@ pub fn run(
         step(0.0, t(lang, "starting"));
         match launcher::start(&c, probe, lang) {
             Err(e) => row.error = e,
-            Ok(started) => {
-                let mut child = started.child;
-                let outcome = measure(&c, &mut child, &started.log, lang, cancel, &|f, w| step(f, w));
+            Ok(mut started) => {
+                let outcome = measure(&c, &mut started, lang, cancel, &|f, w| step(f, w));
                 step(0.93, t(lang, "stopping_btn"));
-                let report = launcher::stop_benchmark(&c, &mut child);
+                let report = launcher::stop_benchmark(&c, &mut started.child);
                 if report.foreign {
                     return Err(t(lang, "test_unverified").into());
                 }
                 if report.still_listening {
                     return Err(launcher::stop_summary(&report, lang).1);
                 }
-                if !matches!(child.try_wait(), Ok(Some(_))) {
+                if !matches!(started.child.try_wait(), Ok(Some(_))) {
                     return Err(t(lang, "stop_failed").into());
                 }
                 match outcome {
@@ -248,8 +247,7 @@ fn clearly_faster(new: Option<f64>, old: f64, tie_percent: f64) -> bool {
 /// Waits for the load and measures. Returns the seconds it took to load and the tok/s of each fixed prompt.
 fn measure(
     cfg: &Config,
-    child: &mut std::process::Child,
-    log: &std::path::Path,
+    started: &mut launcher::Started,
     lang: Lang,
     cancel: &AtomicBool,
     step: &dyn Fn(f32, &str),
@@ -259,8 +257,8 @@ fn measure(
         if cancel.load(Ordering::SeqCst) {
             return Err(t(lang, "test_cancelled").into());
         }
-        if let Ok(Some(_)) = child.try_wait() {
-            return Err(launcher::why_it_ended(launcher::last_error(log).as_deref(), lang));
+        if let Ok(Some(_)) = started.child.try_wait() {
+            return Err(launcher::why_it_ended(started.last_error(cfg).as_deref(), lang));
         }
         if t0.elapsed() > Duration::from_secs(600) {
             return Err(crate::i18n::reason(lang, "timeout"));
@@ -276,7 +274,7 @@ fn measure(
         std::thread::sleep(Duration::from_millis(700));
     };
     let load_s = t0.elapsed().as_secs_f64();
-    let speeds = measure_speeds(cfg, child.id(), &model, lang, cancel, step)?;
+    let speeds = measure_speeds(cfg, started.child.id(), &model, lang, cancel, step)?;
     Ok((load_s, speeds))
 }
 

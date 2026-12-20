@@ -668,11 +668,41 @@ pub fn join_args(args: &[String]) -> String {
 
 /// Last value of a flag in a command line ("--kv int8" or "--kv=int8").
 pub fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.iter().enumerate().rev().find_map(|(i, a)| match a.strip_prefix(flag) {
+    arg_values(args, flag).next_back()
+}
+
+fn arg_values<'a, 'b>(args: &'a [String], flag: &'b str) -> impl DoubleEndedIterator<Item = &'a str> + 'b
+where
+    'a: 'b,
+{
+    args.iter().enumerate().filter_map(move |(i, a)| match a.strip_prefix(flag) {
         Some("") => args.get(i + 1).map(String::as_str),
         Some(rest) => rest.strip_prefix('='),
         None => None,
     })
+}
+
+/// Diagnostics must account for every occurrence, even if a later flag overrides it.
+/// Relative key files are opened from the server's working directory.
+pub fn secrets(args: &[String], dir: &Path) -> Vec<String> {
+    use std::io::{BufRead, BufReader};
+    let files = arg_values(args, "--api-key-file").filter_map(|name| {
+        let path = dir.join(name);
+        if !path.is_file() {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let mut line = String::new();
+        BufReader::new(file).read_line(&mut line).ok()?;
+        Some(line.trim().to_owned())
+    });
+    let mut keys = Vec::new();
+    for key in arg_values(args, "--api-key").map(String::from).chain(files) {
+        if !key.is_empty() && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
 }
 
 pub fn default_status_fields() -> Vec<StatusField> {
@@ -1291,6 +1321,19 @@ mod tests {
         c.model = "m.basalt".into();
         c.extra_args = vec!["--alias".into(), "qwen4".into()];
         c
+    }
+
+    #[test]
+    fn secrets_include_overridden_values_and_only_the_first_file_line() {
+        let args = split_args("--api-key --dummy --api-key=a=b --api-key= --api-key=a=b \
+            --api-key-file serve-help.txt --api-key-file=engine-help.txt --api-key-file missing.txt --api-key");
+        let keys = secrets(&args, Path::new("tests/fixtures"));
+        assert_eq!(keys, [
+            "--dummy", "a=b",
+            include_str!("../tests/fixtures/serve-help.txt").lines().next().unwrap(),
+            include_str!("../tests/fixtures/engine-help.txt").lines().next().unwrap(),
+        ]);
+        assert_eq!(arg_value(&args, "--api-key"), Some("a=b"));
     }
 
     #[test]

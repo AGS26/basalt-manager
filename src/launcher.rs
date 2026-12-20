@@ -16,8 +16,42 @@ use std::time::{Duration, Instant};
 pub struct Started {
     pub child: Child,
     pub log: PathBuf,
+    pub secrets: LaunchSecrets,
     pub skipped: Vec<String>,
     pub unknown_extra: Vec<String>,
+}
+
+/// Private to the launch and its log reader. Never put keys in a UI snapshot.
+pub struct LaunchSecrets {
+    log: PathBuf,
+    keys: Vec<String>,
+}
+
+impl LaunchSecrets {
+    fn new(log: &Path, cfg: &Config, args: &[String]) -> Self {
+        Self {
+            log: log.to_owned(),
+            keys: crate::config::secrets(args, Path::new(&cfg.basalt_dir)),
+        }
+    }
+}
+
+pub fn log_secrets(cfg: &Config, path: &Path, launch: Option<&LaunchSecrets>) -> Vec<String> {
+    let mut keys = crate::config::secrets(&cfg.build_args(None).0, Path::new(&cfg.basalt_dir));
+    if let Some(launch) = launch.filter(|s| s.log == path) {
+        for key in &launch.keys {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+    }
+    keys
+}
+
+impl Started {
+    pub fn last_error(&self, cfg: &Config) -> Option<String> {
+        last_error(&self.log, &log_secrets(cfg, &self.log, Some(&self.secrets)))
+    }
 }
 
 fn port_in_use(cfg: &Config) -> bool {
@@ -75,10 +109,12 @@ pub fn start(cfg: &Config, probe: &ProbeResult, lang: Lang) -> Result<Started, S
         .stdin(Stdio::null())
         .stdout(Stdio::from(f))
         .stderr(Stdio::from(err));
+    let secrets = LaunchSecrets::new(&log, cfg, &args);
     let child = cmd.spawn().map_err(|e| format!("{}: {e}", exe.display()))?;
     Ok(Started {
         child,
         log,
+        secrets,
         skipped,
         unknown_extra,
     })
@@ -433,13 +469,13 @@ pub fn latest_log(cfg: &Config) -> Option<PathBuf> {
 }
 
 /// Last non-empty line of a log, as is (not interpreted), without escape codes.
-pub fn last_line(path: &Path) -> Option<String> {
-    last_lines(path, 1).pop()
+pub fn last_line(path: &Path, secrets: &[String]) -> Option<String> {
+    last_lines(path, 1, secrets).pop()
 }
 
 /// Why Basalt ended, from its log: the first error of the last lines or, if none says so, the last one.
-pub fn last_error(path: &Path) -> Option<String> {
-    let mut lines = last_lines(path, 8);
+pub fn last_error(path: &Path, secrets: &[String]) -> Option<String> {
+    let mut lines = last_lines(path, 8, secrets);
     match lines.iter().position(|l| plain_log(l).to_lowercase().starts_with("error")) {
         Some(i) => Some(lines.swap_remove(i)),
         None => lines.pop(),
@@ -473,7 +509,7 @@ pub fn why_it_ended(line: Option<&str>, lang: Lang) -> String {
     format!("{}. {} {text}", t(lang, "exited"), t(lang, "end_says"))
 }
 
-fn last_lines(path: &Path, count: usize) -> Vec<String> {
+fn last_lines(path: &Path, count: usize, _secrets: &[String]) -> Vec<String> {
     let Some(text) = tail(path) else { return vec![] };
     let mut lines: Vec<String> = text.lines().rev().map(str::trim).filter(|l| !l.is_empty()).take(count).map(without_codes).collect();
     lines.reverse();
@@ -656,6 +692,25 @@ mod tests {
         assert!(!is_engine(me, None));
     }
 
+    #[test]
+    fn log_secrets_follow_the_launch_path_and_current_configuration() {
+        let log = Path::new("own.log");
+        let mut cfg = Config::default();
+        cfg.basalt_dir = "tests/fixtures".into();
+        cfg.extra_args = crate::config::split_args("--api-key=original --api-key-file serve-help.txt");
+        let launch = LaunchSecrets::new(log, &cfg, &cfg.build_args(None).0);
+        assert_eq!(log_secrets(&cfg, log, Some(&launch)), launch.keys);
+        cfg.extra_args = crate::config::split_args("--api-key=current");
+        assert_eq!(log_secrets(&cfg, log, Some(&launch)), [
+            "current", "original", include_str!("../tests/fixtures/serve-help.txt").lines().next().unwrap(),
+        ]);
+        assert_eq!(log_secrets(&cfg, Path::new("other.log"), Some(&launch)), ["current"]);
+        assert_eq!(log_secrets(&cfg, log, None), ["current"]);
+        cfg.extra_args.clear();
+        assert_eq!(log_secrets(&cfg, log, Some(&launch)), launch.keys);
+        assert!(log_secrets(&cfg, log, None).is_empty());
+    }
+
     /// The end of a real log (0.7.3), with an option that does not exist.
     #[test]
     fn reason_of_the_end() {
@@ -663,11 +718,11 @@ mod tests {
         let log = "[server] ready    http://127.0.0.1:8081/v1\n\u{1b}[31m[server] error: model 'm.basalt': --x is not an engine flag\u{1b}[0m\n\
                    [server] error: no model passed its checks\n[server] stopped\n\n";
         std::fs::write(&f, log).unwrap();
-        assert_eq!(last_line(&f).as_deref(), Some("[server] stopped"));
-        assert_eq!(last_error(&f).as_deref(), Some("[server] error: model 'm.basalt': --x is not an engine flag"));
-        assert!(why_it_ended(last_error(&f).as_deref(), Lang::En).contains("the option --x."));
+        assert_eq!(last_line(&f, &[]).as_deref(), Some("[server] stopped"));
+        assert_eq!(last_error(&f, &[]).as_deref(), Some("[server] error: model 'm.basalt': --x is not an engine flag"));
+        assert!(why_it_ended(last_error(&f, &[]).as_deref(), Lang::En).contains("the option --x."));
         std::fs::write(&f, "[server] kv  0.3GiB\n[server] error: RAM ran out loading (1006 MiB free); use --resident-budget-gib 13\n[server] stopped\n").unwrap();
-        assert_eq!(why_it_ended(last_error(&f).as_deref(), Lang::En), t(Lang::En, "ran_out_of_ram"));
+        assert_eq!(why_it_ended(last_error(&f, &[]).as_deref(), Lang::En), t(Lang::En, "ran_out_of_ram"));
         let es = |line: &str| why_it_ended(Some(line), Lang::Es);
         assert_eq!(es("[server] error: engine reported prefill: cannot allocate the CPU experts' rows"), t(Lang::Es, "end_memory"));
         // (0.8.0)
@@ -677,9 +732,9 @@ mod tests {
         assert_eq!(es("[server] error: something new"), "Basalt terminó durante la carga. Basalt dice: something new");
         assert_eq!(why_it_ended(None, Lang::Es), "Basalt terminó durante la carga");
         std::fs::write(&f, "a\nb\n").unwrap();
-        assert_eq!(last_error(&f).as_deref(), Some("b"));
+        assert_eq!(last_error(&f, &[]).as_deref(), Some("b"));
         std::fs::write(&f, "").unwrap();
-        assert_eq!(last_error(&f), None);
+        assert_eq!(last_error(&f, &[]), None);
         let _ = std::fs::remove_file(f);
     }
 

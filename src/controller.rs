@@ -162,6 +162,7 @@ impl Controller {
             lang,
             notify: notify.clone(),
             child: None,
+            launch_secrets: None,
             cancel: cancel.clone(),
             measure_tries: 0,
             started: None,
@@ -328,6 +329,7 @@ struct Worker {
     lang: Lang,
     notify: Notify,
     child: Option<Child>,
+    launch_secrets: Option<launcher::LaunchSecrets>,
     cancel: Arc<AtomicBool>,
     measure_tries: u32,
     /// When this app started Basalt, if it did.
@@ -468,10 +470,22 @@ impl Worker {
         let recent = just_now(self.started) || just_now(self.loading);
         let phase = phase_of(&h, prev, self.child.is_some(), exited, recent);
         let log_path = launcher::latest_log(&cfg);
-        let log_line = match phase {
-            Phase::Starting => log_path.as_deref().and_then(launcher::last_line),
-            Phase::Error => log_path.as_deref().and_then(launcher::last_error),
-            _ => None,
+        // Error polls can still read the launch log after try_wait reaped the child.
+        let log_line = match (phase, log_path.as_deref()) {
+            (Phase::Starting | Phase::Error, Some(path)) => {
+                let keys = launcher::log_secrets(&cfg, path, self.launch_secrets.as_ref());
+                if phase == Phase::Starting {
+                    launcher::last_line(path, &keys)
+                } else {
+                    launcher::last_error(path, &keys)
+                }
+            }
+            _ => {
+                if self.child.is_none() {
+                    self.launch_secrets = None;
+                }
+                None
+            }
         };
         let lang = self.lang;
         self.update(|s| {
@@ -605,6 +619,7 @@ impl Worker {
                     ));
                 }
                 self.child = Some(started.child);
+                self.launch_secrets = Some(started.secrets);
                 self.started = Some(Instant::now());
                 self.update(|s| {
                     s.starts += 1;
@@ -662,6 +677,9 @@ impl Worker {
             launcher::stop_summary(&report, self.lang)
         };
         let failed = self.child.is_some() || report.foreign || report.still_listening;
+        if !failed {
+            self.launch_secrets = None;
+        }
         let text = stop_message(text, failed && change, self.lang);
         self.update(|s| {
             s.phase = if failed && !exited {

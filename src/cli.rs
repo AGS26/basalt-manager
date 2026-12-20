@@ -75,7 +75,7 @@ pub fn run(args: &[String]) -> i32 {
             if let Some(v) = &p.version {
                 out(&format!("Basalt {v}  ({})", cfg.basalt_dir));
             }
-            let started = match launcher::start(&cfg, &p, lang) {
+            let mut started = match launcher::start(&cfg, &p, lang) {
                 Ok(s) => s,
                 Err(e) => {
                     out(&e);
@@ -90,13 +90,12 @@ pub fn run(args: &[String]) -> i32 {
                 ));
             }
             out(&format!("log: {}", started.log.display()));
-            let mut child = started.child;
             let t0 = Instant::now();
             let mut last = String::new();
             while t0.elapsed() < Duration::from_secs(600) {
                 std::thread::sleep(Duration::from_secs(2));
-                if let Ok(Some(_)) = child.try_wait() {
-                    out(&launcher::why_it_ended(launcher::last_error(&started.log).as_deref(), lang));
+                if let Ok(Some(_)) = started.child.try_wait() {
+                    out(&launcher::why_it_ended(started.last_error(&cfg).as_deref(), lang));
                     return 1;
                 }
                 let h = api::health(&cfg);
