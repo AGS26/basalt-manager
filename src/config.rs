@@ -830,6 +830,12 @@ impl Config {
             .collect()
     }
 
+    /// `extra_args` writes the API key itself: `--api-key=<key>` or `--api-key <key>`, read as `secrets` reads them.
+    /// An empty `--api-key=` or a trailing `--api-key` writes none (Basalt refuses that start on its own).
+    pub fn direct_key_in_extra(&self) -> bool {
+        arg_values(&self.extra_args, "--api-key").any(|k| !k.is_empty())
+    }
+
     /// Nothing is known of that model in this computer: it has not started, its first start was not decided, and it has no test.
     pub fn is_new(&self, path: &str) -> bool {
         let name = file_name(path);
@@ -1756,6 +1762,39 @@ mod tests {
         c.extra_args.extend(["--api-key".into(), "k".into()]);
         assert_eq!(c.api_key().as_deref(), Some("k"));
         assert!(!c.exposed_without_key());
+    }
+
+    #[test]
+    fn a_key_written_in_the_extra_arguments() {
+        let with = |line: &str| Config { extra_args: split_args(line), ..cfg() }.direct_key_in_extra();
+        for line in [
+            "--api-key secret1",
+            "--api-key=secret1",
+            "--api-key \"two words\"",
+            "--api-key=\"two words\"",
+            "--port 1 --api-key secret1 --api-key secret2",
+            "--api-key-file key.txt --api-key secret1",
+            "--api-key= --api-key secret1",
+            "--api-key --port",
+        ] {
+            assert!(with(line), "{line}");
+        }
+        for line in [
+            "",
+            "--api-key=",
+            "--api-key",
+            "--api-key \"\"",
+            "--api-key-file key.txt",
+            "--api-key-file=key.txt",
+            "--api-keys=secret1",
+            "--alias api-key --api-key-file key.txt",
+            "-api-key secret1",
+        ] {
+            assert!(!with(line), "{line}");
+        }
+        let mut c = cfg();
+        c.set("api_key_file", "key.txt".into());
+        assert!(!c.direct_key_in_extra(), "the option is not an extra argument");
     }
 
     #[test]

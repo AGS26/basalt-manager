@@ -122,8 +122,8 @@ pub fn launch_help(
         "alias" => tr("Usa este alias al pedir el modelo desde otro programa. Deja el campo vacío para recuperar el nombre original.", "Use this alias when requesting the model from another app. Clear it to restore the original name."),
         "port" => tr("Los clientes deben usar el mismo puerto que Basalt. Si ya está ocupado, elige uno libre y actualiza la dirección de tus clientes.", "Clients must use the same port as Basalt. If it is busy, choose a free port and update your clients’ addresses."),
         "listen" => tr("Elige quién puede conectarse a Basalt.", "Choose who can connect to Basalt."),
-        "api_key_file" if o.value.trim().is_empty() => tr("Sin archivo, Basalt no exige clave de API. Para compartirlo en red, elige un archivo de texto con la clave en la primera línea.", "Without a file, Basalt requires no API key. Before sharing over a network, choose a text file with the key on its first line."),
-        "api_key_file" => tr("Magma lee la primera línea del archivo para conectarse. Los demás clientes deben enviar la misma clave. Magma guarda solo la ruta.", "Magma reads the first line of the file to connect. Other clients must send the same key. Magma saves only the path."),
+        "api_key_file" if o.value.trim().is_empty() => tr("Para usar una clave de API, elige un archivo de texto con la clave en la primera línea. Los demás clientes deberán enviar la misma clave para conectarse.", "To use an API key, select a text file with the key on its first line. Other clients must send the same key to connect."),
+        "api_key_file" => tr("Magma lee la primera línea del archivo para conectarse. En esta opción solo guarda la ruta. Protege el archivo para impedir que otras personas lean la clave.", "Magma reads the first line of the file to connect. This setting stores only the file path. Protect the file to prevent others from reading the key."),
         "idle_unload" => tr("El servidor sigue activo. Tras liberar la RAM y la VRAM, la siguiente petición vuelve a cargar el modelo y puede tardar más.", "The server stays active. After RAM and VRAM are freed, the next request reloads the model and may take longer."),
         "gpu" => tr("Usa los números de nvidia-smi. Por ejemplo, 0 para una tarjeta, 0,1 para dos o all para todas. La primera es la principal. Con varias, elige también un modo.", "Use nvidia-smi numbers. Enter 0 for one card, 0,1 for two or all for every card. The first is primary. With several cards, choose a mode as well."),
         "gpu_mode" => tr("Con una sola tarjeta deja el valor por defecto. Con varias, elige cómo repartir el trabajo.", "With one card, leave the default. With several, choose how to share the work."),
@@ -160,6 +160,16 @@ pub fn launch_help(
         text.push_str(&format!("\n• {label}: {explanation}"));
     }
     text
+}
+
+/// Help of Extra arguments for the warnings under them: the API key written there, and any other (unknown or repeated flags).
+pub fn extra_args_help(lang: Lang, key_written: bool, other_warnings: bool) -> String {
+    match (key_written, other_warnings) {
+        (false, false) => t(lang, "extra_args_note").into(),
+        (false, true) => t(lang, "extra_args_warning").into(),
+        (true, false) => t(lang, "extra_args_key_help").into(),
+        (true, true) => format!("{}\n\n{}", t(lang, "extra_args_warning"), t(lang, "extra_args_key_help")),
+    }
 }
 
 #[cfg(test)]
@@ -233,6 +243,27 @@ mod help_tests {
         assert!(context.contains(&crate::config::format_amount("1048576", "tokens")), "{context}");
         c.options.iter_mut().find(|o| o.key == "drafter").unwrap().help = "Custom help".into();
         assert_eq!(help(&c, "drafter", Lang::En), "Custom help");
+    }
+
+    /// E10, with the texts the owner approved (2026-12-20).
+    #[test]
+    fn api_key_help_and_the_key_in_extra_arguments() {
+        let mut c = Config::default();
+        assert!(help(&c, "api_key_file", Lang::Es).starts_with("Para usar una clave de API, elige un archivo"));
+        assert!(help(&c, "api_key_file", Lang::En).starts_with("To use an API key, select a text file"));
+        c.set("api_key_file", "key.txt".into());
+        assert!(help(&c, "api_key_file", Lang::Es).contains("En esta opción solo guarda la ruta."));
+        assert!(help(&c, "api_key_file", Lang::En).contains("This setting stores only the file path."));
+        for lang in [Lang::Es, Lang::En] {
+            let (note, warning, key) = (t(lang, "extra_args_note"), t(lang, "extra_args_warning"), t(lang, "extra_args_key_help"));
+            assert!(note.ends_with(if lang == Lang::Es { "usa la opción «Clave API»." } else { "use the “API key” setting." }));
+            assert_eq!(extra_args_help(lang, false, false), note);
+            assert_eq!(extra_args_help(lang, false, true), warning);
+            assert_eq!(extra_args_help(lang, true, false), key);
+            assert_eq!(extra_args_help(lang, true, true), format!("{warning}\n\n{key}"));
+        }
+        assert_eq!(t(Lang::Es, "extra_args_key"), "La clave de API está escrita en los argumentos extra.");
+        assert_eq!(t(Lang::En, "extra_args_key"), "The API key is written in the extra arguments.");
     }
 }
 
@@ -882,8 +913,13 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "set_instructions_empty" => s!("No hay instrucciones personalizadas. Puedes indicar, por ejemplo, en qué idioma prefieres las respuestas. También se enviarán en los chats de incógnito y ocuparán contexto.", "No custom instructions are set. You can specify a preferred reply language, for example. They will also be sent in incognito chats and use context."),
         "set_git_branch_current" => s!("Los nuevos repositorios que inicies desde el chat empezarán en «{}». Cambiar la selección no modifica repositorios existentes ni los ajustes de Git de tu equipo.", "New repositories you start from chat will begin on “{}”. Changing this selection leaves existing repositories and your computer’s Git settings untouched."),
         "extra_args_note" => s!(
-            "Cualquier otra opción de Basalt, tal como se escribe en la consola. Comillas para las rutas con espacios. Se aplican al próximo inicio.",
-            "Any other Basalt option, as typed in the console. Use quotes for paths with spaces. Applied on next start."
+            "Cualquier otra opción de Basalt, tal como se escribe en la consola. Comillas para las rutas con espacios. Se aplican al próximo inicio. Para la clave de API, usa la opción «Clave API».",
+            "Any other Basalt option, as typed in the console. Use quotes for paths with spaces. Applied on next start. For the API key, use the “API key” setting."
+        ),
+        "extra_args_key" => s!("La clave de API está escrita en los argumentos extra.", "The API key is written in the extra arguments."),
+        "extra_args_key_help" => s!(
+            "La clave puede quedar visible en la configuración y en los argumentos del proceso. Usa la opción Clave API para indicar un archivo de texto con la clave en la primera línea. Protege también ese archivo.",
+            "The key may be visible in the configuration and process arguments. Use the API key setting to select a text file with the key on its first line. Protect that file as well."
         ),
         "extra_repeated" => s!("Ya está en los ajustes; quítalo de un sitio", "Already in the settings; remove it from one place"),
         "exposed" => s!("Red local sin clave de API", "Local network, no API key"),

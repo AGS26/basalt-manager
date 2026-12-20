@@ -3030,6 +3030,26 @@ mod tests {
                 }
             }
         }
+        // The API key with a file chosen, and Extra arguments with each set of warnings under them (same width as in settings.rs)
+        cfg.set("api_key_file", "key.txt".into());
+        for lang in [Lang::Es, Lang::En] {
+            let o = cfg.option("api_key_file").unwrap();
+            let mut helps = vec![(option_label(lang, o), crate::i18n::launch_help(lang, o, &cfg.choices_for(o), cfg.family(), &Limits::default()))];
+            for (key, others) in [(false, false), (false, true), (true, false), (true, true)] {
+                helps.push((t(lang, "extra_args").to_string(), crate::i18n::extra_args_help(lang, key, others)));
+            }
+            for (title, help) in helps {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let rect = ui.scope(|ui| {
+                            ui.set_width(290.0);
+                            help_body(ui, &title, &help);
+                        }).response.rect;
+                        assert!(rect.width() <= 291.0 && rect.height() < 360.0, "{title} {lang:?}: {help}: {rect:?}");
+                    });
+                });
+            }
+        }
     }
 
     /// One option row in a window without a screen, driven with mouse and keyboard events.

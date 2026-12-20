@@ -320,14 +320,19 @@ impl BasaltApp {
         let lang = self.lang;
         let mut changed = false;
         let flags = snap.probe.as_ref().and_then(|p| p.flags.as_ref());
-        let warnings: Vec<String> = [("unknown_extra", self.cfg.build_args(flags).2), ("extra_repeated", self.cfg.repeated_extra())]
+        let mut warnings: Vec<String> = [("unknown_extra", self.cfg.build_args(flags).2), ("extra_repeated", self.cfg.repeated_extra())]
             .into_iter()
             .filter(|(_, list)| !list.is_empty())
             .map(|(title, list)| format!("{}: {}", t(lang, title), list.join(" ")))
             .collect();
+        let others = !warnings.is_empty();
+        let key_written = self.cfg.direct_key_in_extra();
+        if key_written {
+            warnings.insert(0, t(lang, "extra_args_key").into()); // (never the key itself)
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new(t(lang, "extra_args")).font(semibold(13.5)).color(fg()));
-            help_button(ui, "extra_args", t(lang, "extra_args"), || t(lang, if warnings.is_empty() { "extra_args_note" } else { "extra_args_warning" }), 290.0);
+            help_button(ui, "extra_args", t(lang, "extra_args"), || crate::i18n::extra_args_help(lang, key_written, others), 290.0);
         });
         let font = egui::FontId::monospace(12.0);
         let line = ui.fonts(|f| f.row_height(&font));
