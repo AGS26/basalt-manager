@@ -682,19 +682,26 @@ where
     })
 }
 
+/// Basalt leaves a leading UTF-8 BOM out of a key file's first line (seen with 0.10.0; its notes date it from 0.9.0).
+fn without_bom(line: &str) -> &str {
+    line.strip_prefix('\u{FEFF}').unwrap_or(line)
+}
+
 /// Diagnostics must account for every occurrence, even if a later flag overrides it.
-/// Relative key files are opened from the server's working directory.
+/// Relative key files are opened from the server's working directory. A line with a BOM counts with and without it.
 pub fn secrets(args: &[String], dir: &Path) -> Vec<String> {
     use std::io::{BufRead, BufReader};
-    let files = arg_values(args, "--api-key-file").filter_map(|name| {
+    let files = arg_values(args, "--api-key-file").flat_map(|name| {
         let path = dir.join(name);
         if !path.is_file() {
-            return None;
+            return vec![];
         }
-        let file = std::fs::File::open(path).ok()?;
+        let Ok(file) = std::fs::File::open(path) else { return vec![] };
         let mut line = String::new();
-        BufReader::new(file).read_line(&mut line).ok()?;
-        Some(line.trim().to_owned())
+        if BufReader::new(file).read_line(&mut line).is_err() {
+            return vec![];
+        }
+        vec![line.trim().to_owned(), without_bom(&line).trim().to_owned()]
     });
     let mut keys = Vec::new();
     for key in arg_values(args, "--api-key").map(String::from).chain(files) {
@@ -831,11 +838,12 @@ impl Config {
     }
 
     /// API key clients must send, if one is configured (`--api-key-file`: first line of the file, or `--api-key`).
+    /// Read as Basalt reads it: a relative path from its working directory, without a leading BOM.
     pub fn api_key(&self) -> Option<String> {
         let (args, _, _) = self.build_args(None);
         let from_file = arg_value(&args, "--api-key-file")
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| t.lines().next().map(|l| l.trim().to_string()));
+            .and_then(|p| std::fs::read_to_string(Path::new(&self.basalt_dir).join(p)).ok())
+            .and_then(|t| t.lines().next().map(|l| without_bom(l).trim().to_string()));
         from_file
             .or_else(|| arg_value(&args, "--api-key").map(String::from))
             .filter(|k| !k.is_empty())
@@ -1334,6 +1342,33 @@ mod tests {
             include_str!("../tests/fixtures/engine-help.txt").lines().next().unwrap(),
         ]);
         assert_eq!(arg_value(&args, "--api-key"), Some("a=b"));
+    }
+
+    #[test]
+    fn key_files_are_read_as_basalt_reads_them() {
+        let dir = std::env::temp_dir().join(format!("magma-key-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("keys")).unwrap();
+        std::fs::write(dir.join("keys/bom.txt"), "\u{FEFF} dummy-bom-key \r\nsecond line\n").unwrap();
+        std::fs::write(dir.join("keys/plain.txt"), "dummy-plain-key\n").unwrap();
+        // masking: a BOM line with and without its BOM, a plain line once
+        let args = split_args("--api-key-file keys/bom.txt --api-key-file=keys/plain.txt");
+        assert_eq!(secrets(&args, &dir), ["\u{FEFF} dummy-bom-key", "dummy-bom-key", "dummy-plain-key"]);
+
+        let mut c = cfg();
+        c.basalt_dir = dir.to_string_lossy().into();
+        c.set("api_key_file", "keys/bom.txt".into());
+        assert_eq!(c.api_key().as_deref(), Some("dummy-bom-key"));
+        // a relative path is Basalt's: from basalt_dir, not from Magma's working directory
+        c.basalt_dir = dir.join("keys").to_string_lossy().into();
+        c.set("api_key_file", "plain.txt".into());
+        assert_eq!(c.api_key().as_deref(), Some("dummy-plain-key"));
+        c.basalt_dir = dir.join("other").to_string_lossy().into();
+        assert_eq!(c.api_key(), None);
+        // an absolute one stays as it is
+        c.set("api_key_file", dir.join("keys/plain.txt").to_string_lossy().into());
+        assert_eq!(c.api_key().as_deref(), Some("dummy-plain-key"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
