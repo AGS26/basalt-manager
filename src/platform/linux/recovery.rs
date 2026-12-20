@@ -131,22 +131,35 @@ fn transfer(root: &Path, source: &Path, expected: &[u8], path: &Path,
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
     let id = format!("{now}-{}", std::process::id());
     let place = path.join(&id);
-    let operation = mkdir(&base, &CString::new(id)?, true)?;
-    checked(root.to_str().is_some() && relative.to_str().is_some())?;
-    let intent = serde_json::json!({
-        "version": 1, "time_ns": now.to_string(), "root": root, "relative": relative,
-        "project": [project.dev(), project.ino()], "file": [original.dev(), original.ino()],
-        "sha256": format!("{:x}", Sha256::digest(expected))
-    });
-    let bytes = serde_json::to_vec(&intent)?;
-    hook(Stage::Intent, &place)?;
-    record(&operation, c"intent.json", &bytes)?;
-    unchanged(&place, &operation)?;
-    unchanged(parent_path, &parent)?;
-    let current = identity(&parent, &name)?;
-    checked(same(&original, &current) && current.nlink() == 1)?;
-    hook(Stage::Move, &place)?;
-    move_new(&parent, &name, &operation, c"payload")?;
+    let id = CString::new(id)?;
+    let operation = mkdir(&base, &id, true)?;
+    // Until the move nothing has left the project: a failure takes back what this attempt wrote,
+    // or the store would ask for review with nothing to recover (a bind mount refuses only the move).
+    let prepared = (|| -> io::Result<Vec<u8>> {
+        checked(root.to_str().is_some() && relative.to_str().is_some())?;
+        let intent = serde_json::json!({
+            "version": 1, "time_ns": now.to_string(), "root": root, "relative": relative,
+            "project": [project.dev(), project.ino()], "file": [original.dev(), original.ino()],
+            "sha256": format!("{:x}", Sha256::digest(expected))
+        });
+        let bytes = serde_json::to_vec(&intent)?;
+        hook(Stage::Intent, &place)?;
+        record(&operation, c"intent.json", &bytes)?;
+        unchanged(&place, &operation)?;
+        unchanged(parent_path, &parent)?;
+        let current = identity(&parent, &name)?;
+        checked(same(&original, &current) && current.nlink() == 1)?;
+        hook(Stage::Move, &place)?;
+        move_new(&parent, &name, &operation, c"payload")?;
+        Ok(bytes)
+    })();
+    let bytes = match prepared {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            abandon(&base, &id, &operation);
+            return Err(e);
+        }
+    };
 
     // From here on a failure can mean displacement, even if the source name exists.
     let finish = || -> io::Result<Undo> {
@@ -181,6 +194,21 @@ fn transfer(root: &Path, source: &Path, expected: &[u8], path: &Path,
         }
     };
     Ok(finish().unwrap_or_else(|_| Undo::Review(place.display().to_string())))
+}
+
+/// Remove the intent and the folder of an attempt that moved nothing. Anything else in it stays for review.
+fn abandon(base: &File, id: &CStr, operation: &File) {
+    let absent = |name: &CStr| identity(operation, name).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    if !absent(c"payload") {
+        return;
+    }
+    if !absent(c"intent.json") && unsafe { libc::unlinkat(operation.as_raw_fd(), c"intent.json".as_ptr(), 0) } != 0 {
+        return;
+    }
+    let ours = identity(base, id).and_then(|now| Ok(same(&now, &operation.metadata()?))).unwrap_or(false);
+    if ours && unsafe { libc::unlinkat(base.as_raw_fd(), id.as_ptr(), libc::AT_REMOVEDIR) } == 0 {
+        let _ = base.sync_all();
+    }
 }
 
 /// Inspection is advisory. Never use a saved path to open a project or restore a file.
@@ -373,6 +401,10 @@ mod tests {
             if matches!(stage, Stage::Intent | Stage::Move) {
                 assert!(result.is_err());
                 assert_eq!(fs::read(f.0.join("project/new")).unwrap(), b"mine");
+                // Nothing moved: nothing left to review (F15).
+                let store = f.0.join("magma/recovery");
+                assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+                assert!(!needs_review(&store) && !super::super::recovery_folder(&store));
             } else {
                 let Undo::Review(place) = result.unwrap() else { panic!() };
                 assert_eq!(fs::read(Path::new(&place).join("payload")).unwrap(), b"mine");
@@ -385,6 +417,11 @@ mod tests {
             Ok(())
         }).is_err());
         assert_eq!(fs::read(f.0.join("project/new")).unwrap(), b"mine");
+        // A payload that is not ours stays, with its intent, for review.
+        let store = f.0.join("magma/recovery");
+        let op = fs::read_dir(&store).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::read(op.join("payload")).unwrap(), b"taken");
+        assert!(op.join("intent.json").is_file() && needs_review(&store));
         let f = Fixture::new();
         symlink(f.0.join("project"), f.0.join("magma")).unwrap();
         assert!(f.run(|_, _| Ok(())).is_err());

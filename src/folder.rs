@@ -17,6 +17,11 @@ pub(crate) const MAX_FILE: u64 = 2 << 20;
 const MAX_EDIT: usize = 256 << 10;
 /// Folders with what programs make or download, when there is no .gitignore to say it.
 const SKIPPED: &[&str] = &["node_modules", "target", "__pycache__", "venv", "dist", "build"];
+/// Entries of a folder read at once; more are not looked at, and the tools say so.
+const BATCH: usize = 2000;
+/// Names that list_files gives the model.
+const LISTED: usize = 500;
+const NOT_TEXT: &str = "is not a text file";
 
 /// One folder, or several that are worked with together. With only one, the paths begin inside it; with more, with the name of
 /// one of them.
@@ -548,11 +553,16 @@ impl Folder {
             a["path"] = ".".into();
             let results: Vec<(Step, String)> = self.roots.iter().map(|r| r.run(tool, &a.to_string(), stop)).collect();
             (step.detail, step.failed) = (results[0].0.detail.clone(), results.iter().all(|r| r.0.failed));
-            let mut found: Vec<String> = results.into_iter().map(|r| r.1).collect();
-            if found.iter().any(|f| f != NOTHING) {
-                found.retain(|f| f != NOTHING);
+            // One "nothing found" only when no folder found anything; the notes of each one stay.
+            let mut found: Vec<String> = vec![];
+            for line in results.iter().flat_map(|r| r.1.lines()) {
+                if line != NOTHING && !found.iter().any(|f| f == line) {
+                    found.push(line.to_string());
+                }
             }
-            found.dedup();
+            if !found.iter().any(|l| !l.starts_with('(')) {
+                found.insert(0, NOTHING.into());
+            }
             return (step, found.join("\n"));
         }
         match self.split(&path) {
@@ -685,7 +695,7 @@ impl Root {
             return Err(format!("error: {name} is too large ({} KB)", size.len() / 1024));
         }
         let bytes = Self::read_open(&file).map_err(|e| format!("error: {name}: {e}"))?;
-        let text = crate::attach::text(&bytes).ok_or(format!("error: {name} is not a text file"))?;
+        let text = crate::attach::text(&bytes).ok_or(format!("error: {name} {NOT_TEXT}"))?;
         Ok((text, bytes))
     }
 
@@ -770,7 +780,14 @@ impl Root {
     }
 
     fn items_at(&self, full: &Path, dir: &str, rules: &RootRules) -> std::io::Result<Vec<Item>> {
-        let entries = crate::platform::list_resolved(full, 2000)?;
+        self.items_cut(full, dir, rules).map(|(items, _)| items)
+    }
+
+    /// Also whether the folder has more entries than are read at once (then some are missing).
+    fn items_cut(&self, full: &Path, dir: &str, rules: &RootRules) -> std::io::Result<(Vec<Item>, bool)> {
+        let mut entries = crate::platform::list_resolved(full, BATCH + 1)?;
+        let cut = entries.len() > BATCH;
+        entries.truncate(BATCH);
         let mut items: Vec<Item> = entries.into_iter()
             .filter_map(|e| {
                 let name = e.name;
@@ -783,7 +800,7 @@ impl Root {
             })
             .collect();
         items.sort_by_key(|i| (!i.dir, i.name.to_lowercase()));
-        Ok(items)
+        Ok((items, cut))
     }
 
     fn rules(&self) -> RootRules {
@@ -838,11 +855,19 @@ impl Root {
 
     fn list(&self, path: &str) -> Result<String, String> {
         let (_, name, full) = self.locate(if path.trim().is_empty() { "." } else { path })?;
-        let items = self.items_at(&full, &name, &self.rules()).map_err(|_| format!("error: there is no folder {path}"))?;
+        let (items, cut) = self.items_cut(&full, &name, &self.rules()).map_err(|_| format!("error: there is no folder {path}"))?;
         let hidden = items.iter().filter(|i| i.ignored).count();
-        let mut lines: Vec<String> = items.iter().filter(|i| !i.ignored).take(500).map(|i| format!("{}{}", i.name, if i.dir { "/" } else { "" })).collect();
+        let shown = items.len() - hidden;
+        let mut lines: Vec<String> = items.iter().filter(|i| !i.ignored).take(LISTED).map(|i| format!("{}{}", i.name, if i.dir { "/" } else { "" })).collect();
+        // Never let a cut list look complete: the model would take it as all there is.
+        if shown > LISTED {
+            lines.push(format!("({} more not shown: list a folder inside, or search)", shown - LISTED));
+        }
         if hidden > 0 {
             lines.push(format!("({hidden} more that the project ignores)"));
+        }
+        if cut {
+            lines.push(format!("(this folder has more than {BATCH} entries: only some of them were read)"));
         }
         Ok(if lines.is_empty() { "(empty)".into() } else { lines.join("\n") })
     }
@@ -852,9 +877,14 @@ impl Root {
         if text.trim().is_empty() {
             return Err("error: there is nothing to look for".into());
         }
-        let (_, start) = self.place(if path.trim().is_empty() { "." } else { path })?;
+        let (_, start, real) = self.locate(if path.trim().is_empty() { "." } else { path })?;
+        if !real.exists() {
+            return Err(format!("error: there is no file or folder {path}"));
+        }
         let (wanted, rules, since) = (text.to_lowercase(), self.rules(), Instant::now());
         let (mut found, mut total, mut unfinished) = (vec![], 0, false);
+        // What was not looked at is said, or "nothing found" would be taken as the truth.
+        let (mut partial, mut skipped, mut seen) = (false, 0, std::collections::HashSet::new());
         let mut pending = vec![start];
         while let Some(path) = pending.pop() {
             if stop() || since.elapsed() > Duration::from_secs(10) {
@@ -863,14 +893,30 @@ impl Root {
             }
             let Ok((_, name, full)) = self.locate(if path.is_empty() { "." } else { &path }) else { continue };
             if full.is_dir() {
+                // Once each: a link to a folder already searched (or to one that holds it) adds nothing.
+                if !seen.insert(full.clone()) {
+                    continue;
+                }
                 // (the last one is the first to come out)
-                let Ok(items) = self.items_at(&full, &name, &rules) else { continue };
+                let Ok((items, cut)) = self.items_cut(&full, &name, &rules) else {
+                    partial = true;
+                    continue;
+                };
+                partial |= cut;
                 for i in items.into_iter().rev().filter(|i| !i.ignored) {
                     pending.push(if name.is_empty() { i.name } else { format!("{name}/{}", i.name) });
                 }
                 continue;
             }
-            let Ok((content, _)) = Self::read_text(&full, &name) else { continue };
+            let content = match Self::read_text(&full, &name) {
+                Ok((content, _)) => content,
+                // (looking for text in an image or a program means nothing)
+                Err(e) if e.ends_with(NOT_TEXT) => continue,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
             for (i, line) in content.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&wanted)) {
                 total += 1;
                 if found.len() < MOST {
@@ -881,10 +927,20 @@ impl Root {
         if total > found.len() {
             found.push(format!("({} more: look for something more exact, or in a folder)", total - found.len()));
         }
+        if found.is_empty() {
+            found.push(NOTHING.into());
+        }
         if unfinished {
             found.push("(there was no time to look everywhere: look in a folder)".into());
         }
-        Ok(if found.is_empty() { NOTHING.into() } else { found.join("\n") })
+        if partial {
+            found.push(format!("(some folders have more than {BATCH} entries or could not be read: only part of them was searched)"));
+        }
+        if skipped > 0 {
+            let what = if skipped == 1 { "1 file was".to_string() } else { format!("{skipped} files were") };
+            found.push(format!("({what} not searched: larger than {} MB or unreadable)", MAX_FILE >> 20));
+        }
+        Ok(found.join("\n"))
     }
 
     fn read(&self, path: &str, first: usize, lines: usize) -> Result<(String, String), String> {
@@ -1341,6 +1397,37 @@ pub(crate) mod tests {
         assert_eq!(listed.lines().count(), 97);
         assert!(listed.contains(&format!("95-{}🌋.txt", "á".repeat(48))));
         assert_eq!(crate::platform::list_resolved(&project.join("src").canonicalize().unwrap(), 7).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn tools_say_what_they_did_not_look_at() {
+        let p = Place::new("not-looked-at");
+        let f = p.open(false);
+        let search = |text: &str, path: &str| run(&f, "search", json!({"text": text, "path": path}));
+        // A link back to the project is searched once, quickly, without repeated hits.
+        link_directory(&p.0.join("project").join("src").join("loop"), &p.0.join("project"));
+        let since = Instant::now();
+        assert_eq!(search("one()", "src").1, "src/a.rs:2: one();");
+        assert_eq!(search("nowhere", "").1, "nothing found");
+        assert!(since.elapsed() < Duration::from_secs(5));
+        // A short list stays as it was.
+        assert_eq!(run(&f, "list_files", json!({"path": "src"})).1, "loop/\na.rs");
+        // A missing place is not an empty one.
+        let (step, answer) = search("one", "nofolder");
+        assert!(step.failed && answer == "error: there is no file or folder nofolder", "{answer}");
+        // A folder over one batch: the list and the search say that part of it is missing.
+        for i in 0..BATCH + 10 {
+            p.put(&format!("project/many/f{i:04}.txt"), "needle\n");
+        }
+        let (_, listed) = run(&f, "list_files", json!({"path": "many"}));
+        assert_eq!(listed.lines().count(), LISTED + 2, "{listed}");
+        assert!(listed.contains(&format!("({} more not shown", BATCH - LISTED)) && listed.contains(&format!("more than {BATCH} entries")));
+        let (step, found) = search("needle", "many");
+        assert!(!step.failed && found.contains(&format!("({} more:", BATCH - 50)) && found.contains("only part of them was searched"), "{found}");
+        // A file too large is not passed over in silence; a binary one is.
+        p.put("project/big/over.txt", &format!("{}needle", "a".repeat(MAX_FILE as usize)));
+        std::fs::write(p.0.join("project/big/image.bin"), b"needle\0\x01\x02").unwrap();
+        assert_eq!(search("needle", "big").1, "nothing found\n(1 file was not searched: larger than 2 MB or unreadable)");
     }
 
     #[test]
