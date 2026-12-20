@@ -236,12 +236,15 @@ fn inspect(dir: &File) -> io::Result<()> {
     checked(m.is_file() && m.nlink() == 1 && intent["file"] == serde_json::json!([m.dev(), m.ino()]))
 }
 
+/// Entries inspected before a store asks for review anyway: about 16 µs each on ext4 (run44).
+const INSPECTED: usize = 1024;
+
 pub fn needs_review(path: &Path) -> bool {
     let Ok(store) = open_parent(path) else { return true };
     let Ok(entries) = std::fs::read_dir(format!("/proc/self/fd/{}", store.as_raw_fd())) else { return true };
     for (i, entry) in entries.enumerate() {
         let Ok(entry) = entry else { return true };
-        if i >= 128 { return true; }
+        if i >= INSPECTED { return true; }
         let Ok(name) = CString::new(entry.file_name().as_bytes()) else { return true };
         if child(&store, &name, DIR).and_then(|d| inspect(&d)).is_err() { return true; }
     }
@@ -426,5 +429,20 @@ mod tests {
         symlink(f.0.join("project"), f.0.join("magma")).unwrap();
         assert!(f.run(|_, _| Ok(())).is_err());
         assert!(!f.0.join("project/recovery").exists());
+    }
+
+    #[test]
+    fn many_complete_entries_need_no_review() {
+        // Nothing is purged, so a store grows with every undone creation (F17: 129 asked for review).
+        let f = Fixture::new();
+        let store = f.0.join("magma/recovery");
+        for _ in 0..130 {
+            fs::write(f.0.join("project/new"), b"mine").unwrap();
+            assert!(matches!(f.run(|_, _| Ok(())).unwrap(), Undo::Retained(_)));
+        }
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 130);
+        assert!(!needs_review(&store));
+        fs::create_dir(store.join("empty")).unwrap();
+        assert!(needs_review(&store));
     }
 }
