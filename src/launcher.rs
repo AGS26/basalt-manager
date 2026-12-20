@@ -468,18 +468,14 @@ pub fn latest_log(cfg: &Config) -> Option<PathBuf> {
         .map(|e| e.path())
 }
 
-/// Last non-empty line of a log, as is (not interpreted), without escape codes.
+/// Last non-empty log line, cleaned for display.
 pub fn last_line(path: &Path, secrets: &[String]) -> Option<String> {
-    last_lines(path, 1, secrets).pop()
+    last_lines(&tail(path)?, 1, secrets)
 }
 
 /// Why Basalt ended, from its log: the first error of the last lines or, if none says so, the last one.
 pub fn last_error(path: &Path, secrets: &[String]) -> Option<String> {
-    let mut lines = last_lines(path, 8, secrets);
-    match lines.iter().position(|l| plain_log(l).to_lowercase().starts_with("error")) {
-        Some(i) => Some(lines.swap_remove(i)),
-        None => lines.pop(),
-    }
+    last_lines(&tail(path)?, 8, secrets)
 }
 
 /// The same, to show it: Basalt ended before the model was ready.
@@ -509,21 +505,82 @@ pub fn why_it_ended(line: Option<&str>, lang: Lang) -> String {
     format!("{}. {} {text}", t(lang, "exited"), t(lang, "end_says"))
 }
 
-fn last_lines(path: &Path, count: usize, _secrets: &[String]) -> Vec<String> {
-    let Some(text) = tail(path) else { return vec![] };
-    let mut lines: Vec<String> = text.lines().rev().map(str::trim).filter(|l| !l.is_empty()).take(count).map(without_codes).collect();
-    lines.reverse();
-    lines
+/// Select before masking so a suppressed error never falls back to a later line.
+fn last_lines(text: &str, count: usize, secrets: &[String]) -> Option<String> {
+    let lines = text.lines().rev().enumerate()
+        .map(|(i, line)| (i, without_codes(line)))
+        .filter(|(_, line)| !line.trim().is_empty())
+        .take(count);
+    let mut selected = None;
+    for (i, line) in lines {
+        if selected.is_none() || plain_log(&line).to_lowercase().starts_with("error") {
+            selected = Some((i, line));
+        }
+    }
+    let (i, line) = selected?;
+    let unfinished = i == 0 && !text.ends_with('\n');
+    let line = mask_log_line(&line, unfinished, secrets)?;
+    let line = line.trim();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
+fn mask_log_line(line: &str, unfinished: bool, secrets: &[String]) -> Option<String> {
+    if secrets.is_empty() {
+        return Some(line.to_owned());
+    }
+    // A short match suppresses the entire line, even inside a longer key.
+    if secrets.iter().any(|k| !k.is_empty() && k.chars().take(8).count() < 8 && line.contains(k)) {
+        return None;
+    }
+    // Match on the original text even inside a previous match. Overlapping
+    // keys must not leave the end of one visible after replacing the other.
+    let mut out = String::new();
+    let mut covered = 0;
+    for (i, ch) in line.char_indices() {
+        let rest = &line[i..];
+        let mut end = covered;
+        let mut partial = false;
+        for key in secrets.iter().filter(|k| !k.is_empty()) {
+            if rest.starts_with(key) {
+                end = end.max(i + key.len());
+            } else if unfinished && key.starts_with(rest) {
+                partial = true;
+            }
+        }
+        if i >= covered {
+            if end > i {
+                out.push_str("***");
+            } else if !partial {
+                out.push(ch);
+            }
+        }
+        if partial {
+            break;
+        }
+        covered = end;
+    }
+    Some(out)
 }
 
 fn tail(path: &Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    f.seek(SeekFrom::Start(len.saturating_sub(8192))).ok()?;
+    read_tail(std::fs::File::open(path).ok()?)
+}
+
+fn read_tail(mut f: impl std::io::Read + std::io::Seek) -> Option<String> {
+    use std::io::{Read, SeekFrom};
+    let len = f.seek(SeekFrom::End(0)).ok()?;
+    // One byte of lookbehind distinguishes a full first line from a fragment.
+    let start = len.saturating_sub(8192);
+    let offset = start.saturating_sub(1);
+    f.seek(SeekFrom::Start(offset)).ok()?;
     let mut buf = vec![];
-    f.read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).to_string())
+    f.take(len - offset).read_to_end(&mut buf).ok()?;
+    let first = if start == 0 { 0 } else { buf.iter().position(|&b| b == b'\n')? + 1 };
+    let bytes = &buf[first..];
+    // A partial UTF-8 character would add a replacement character after the
+    // key prefix, preventing the unfinished-line check from recognizing it.
+    let trailing = bytes.utf8_chunks().last().map_or(0, |chunk| chunk.invalid().len());
+    Some(String::from_utf8_lossy(&bytes[..bytes.len() - trailing]).into_owned())
 }
 
 fn without_codes(line: &str) -> String {
@@ -709,6 +766,55 @@ mod tests {
         cfg.extra_args.clear();
         assert_eq!(log_secrets(&cfg, log, Some(&launch)), launch.keys);
         assert!(log_secrets(&cfg, log, None).is_empty());
+    }
+
+    #[test]
+    fn log_masks_overlaps_and_counts_unicode_characters() {
+        let keys = ["", "abcdefgh", "defghijkl", "éééééééé"].map(String::from);
+        let text = "  abc\u{1b}[31mdef\u{1b}[0mghijkl / éééééééé / abcdefgh\n";
+        assert_eq!(last_lines(text, 1, &keys).as_deref(), Some("*** / *** / ***"));
+        assert_eq!(last_lines("ordinary message\n", 1, &keys).as_deref(), Some("ordinary message"));
+        assert_eq!(last_lines("echo ééééééé\n", 1, &["ééééééé".into()]), None);
+        assert_eq!(last_lines("echo abcdefgh", 1, &["abcdefgh".into(), "abc".into()]), None);
+    }
+
+    #[test]
+    fn log_selects_the_first_error_before_masking() {
+        let text = "[server] error: first\nerror: later\nstopped\n";
+        assert_eq!(last_lines(text, 8, &["error: first".into()]).as_deref(), Some("[server] ***"));
+        let hidden = last_lines(text, 8, &["first".into()]);
+        assert_eq!(hidden, None);
+        for lang in [Lang::Es, Lang::En] {
+            assert_eq!(why_it_ended(hidden.as_deref(), lang), t(lang, "exited"));
+        }
+        assert_eq!(last_lines(text, 1, &["first".into()]).as_deref(), Some("stopped"));
+    }
+
+    #[test]
+    fn log_only_drops_a_truncated_first_line() {
+        use std::io::Cursor;
+        let block = format!("error: intact\n{}", "x".repeat(8192 - "error: intact\n".len()));
+        for prefix in ["", "older\n"] {
+            let text = read_tail(Cursor::new(format!("{prefix}{block}"))).unwrap();
+            assert_eq!(last_lines(&text, 8, &[]).as_deref(), Some("error: intact"));
+        }
+        let text = read_tail(Cursor::new(format!("older{block}"))).unwrap();
+        assert_eq!(text, block.split_once('\n').unwrap().1);
+        assert_eq!(read_tail(Cursor::new("x".repeat(8193))), None);
+    }
+
+    #[test]
+    fn log_hides_unfinished_key_prefixes_only_on_the_last_line() {
+        let keys = ["abcdefgé".into(), "abcdefgé-more".into()];
+        let read = |s: &str| last_lines(s, 1, &keys);
+        assert_eq!(read("echo abc\n").as_deref(), Some("echo abc"));
+        assert_eq!(read("echo abc\n  ").as_deref(), Some("echo abc"));
+        assert_eq!(read("echo abc").as_deref(), Some("echo"));
+        assert_eq!(read("echo abcdefgé").as_deref(), Some("echo ***"));
+        assert_eq!(read("abc"), None);
+        let bytes = b"echo abcdefg\xc3";
+        let text = read_tail(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(read(&text).as_deref(), Some("echo"));
     }
 
     /// The end of a real log (0.7.3), with an option that does not exist.
