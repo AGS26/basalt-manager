@@ -3456,6 +3456,9 @@ mod tests {
 
     #[test]
     fn a_refused_quit_after_the_poll_allows_a_retry() {
+        // A parallel test can fork and keep the listener alive after server.close().
+        #[cfg(target_os = "linux")]
+        if crate::platform::run_socket_test_in_child() { return; }
         let mut rig = Rig::new("quit-late");
         rig.app.cfg.ui.close_action = "stop".into();
         let running = rig.app.ctrl.snapshot();
