@@ -1103,11 +1103,11 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Las versiones de Basalt se instalan en carpetas separadas y comparten Python y CUDA en la carpeta env.\n\
             • Instalar: descarga y comprueba la versión sin cambiar la que usas. Puedes hacerlo con Basalt en marcha.\n\
             • Usar: cambia de versión y conserva los ajustes. Si Basalt está en marcha, se reinicia.\n\
-            • Borrar: elimina solo esa versión. La versión elegida y las carpetas con modelos están protegidas.",
+            • Borrar: elimina solo esa versión; con la última se van también el Python y CUDA de env. La versión elegida y las carpetas con modelos están protegidas.",
             "Basalt versions live in separate folders and share Python and CUDA in the env folder.\n\
             • Install: download and check a version without switching. You can do this while Basalt runs.\n\
             • Use: switch versions and keep your settings. Basalt restarts if running.\n\
-            • Delete: remove only that version. The selected version and folders containing models are protected."
+            • Delete: remove only that version; the last one also takes the Python and CUDA in env. The selected version and folders containing models are protected."
         ),
         "ver_installing" => s!("Instalando Basalt", "Installing Basalt"),
         "ver_installing_short" => s!("Instalando", "Installing"),
@@ -1118,6 +1118,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "ver_current" => s!("Elegida", "Selected"),
         "ver_use_hint" => s!("Pasa a ser la versión de Basalt, con los mismos ajustes", "It becomes your Basalt version, with the same settings"),
         "ver_switch_ask" => s!("Basalt se reiniciará con ella. Si está respondiendo, la respuesta se cortará.", "Basalt will restart with it. If it is answering, the reply will be cut short."),
+        "ver_delete_ask_last" => s!("¿Borrar del disco, con el Python y CUDA de la carpeta env? Se liberan {}", "Delete from disk, along with the Python and CUDA in the env folder? It frees {}"),
         "ver_delete_ask_venv" => s!("¿Borrar del disco, con el Python que tiene dentro? Se liberan {}", "Delete from disk, along with the Python inside it? It frees {}"),
         "ver_lost" => s!("No admite ajustes que usas", "It does not support some settings you use"),
         "ver_not_ready" => s!("Está en la carpeta, pero le falta el Python o CUDA que necesita", "It is in the folder, but the Python or CUDA it needs is missing"),

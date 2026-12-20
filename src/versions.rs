@@ -350,6 +350,9 @@ pub struct Installed {
     pub flags: Option<HashSet<String>>,
     /// Bytes that deleting it frees.
     pub size: u64,
+    /// The only version, with nothing else using the Python and CUDA it shares: deleting it takes them too (and `size`
+    /// counts them).
+    pub alone: bool,
 }
 
 /// What is installed, newest first. Only the configured executable may answer probes.
@@ -367,8 +370,9 @@ pub fn installed(cfg: &Config, before: &[Installed], whole: bool) -> Vec<Install
             }
             let runtime_known = env.runtime(cfg, &dir).is_some();
             let mut ready = runtime_known || selected;
+            let alone = alone(cfg, &dir);
             let old = before.iter().find(|i| {
-                i.dir == dir && i.ready == ready && (!whole || i.size > 0 && (!selected || i.flags.is_some()))
+                i.dir == dir && i.ready == ready && i.alone == alone && (!whole || i.size > 0 && (!selected || i.flags.is_some()))
             });
             if let Some(i) = old {
                 return Some(i.clone());
@@ -378,8 +382,12 @@ pub fn installed(cfg: &Config, before: &[Installed], whole: bool) -> Vec<Install
             let flags = if whole { exe.as_deref().and_then(|p| probe::help_flags(cfg, p)) } else { None };
             // the one in use may run with a Python of the user's: it is ready if it answers
             ready = ready && (runtime_known || !whole || flags.is_some());
-            let size = if whole { folder_size(&dir, &env.cuda()) } else { 0 };
-            Some(Installed { version, dir, ready, flags, size })
+            let size = match (whole, alone) {
+                (false, _) => 0,
+                (true, false) => folder_size(&dir, &env.cuda()),
+                (true, true) => folder_size(&dir, &env.cuda()) + folder_size(&env.root, Path::new("")),
+            };
+            Some(Installed { version, dir, ready, flags, size, alone })
         })
         .collect();
     out.sort_by(|a, b| b.version.cmp(&a.version));
@@ -1280,11 +1288,12 @@ impl Versions {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
-    /// Deletes a version from the disk, in the background. Never the one in use.
-    pub fn delete(&self, cfg: &Config, version: Version, dir: &Path) {
+    /// Deletes a version from the disk, in the background. Never the one in use. `with_runtime`: what the user was told
+    /// (`Installed::alone`), so that the Python and CUDA it shared go too if it is still the only one.
+    pub fn delete(&self, cfg: &Config, version: Version, dir: &Path, with_runtime: bool) {
         let (state, notify, cfg, dir) = (self.state.clone(), self.notify.clone(), cfg.clone(), dir.to_path_buf());
         std::thread::spawn(move || {
-            let failed = delete(&cfg, &dir).err().map(|f| (version, f));
+            let failed = delete(&cfg, &dir, with_runtime).err().map(|f| (version, f));
             update(&state, &notify, |s| {
                 if failed.is_none() {
                     s.installed.retain(|i| i.dir != dir);
@@ -1318,6 +1327,7 @@ pub fn install(cfg: &Config, target: &Target, cancel: &AtomicBool, progress: &dy
     let _guard = download::lock(&home.join(".magma-install")).map_err(|e| Some(Failure::Other(e)))?;
     let env = Env::of(cfg);
     env.ensure_root().map_err(Some)?;
+    clear_stale(&env, &_guard);
     let components = Components::pin(&env).map_err(|e| Some(Failure::Other(e.to_string())))?;
     let scratch = platform::InstallDir::scratch(&env.root).map_err(|e| Some(Failure::Other(e.to_string())))?;
     let work = Work { cfg, env, tmp: &scratch.path, cancel, report: &report };
@@ -1340,9 +1350,46 @@ fn with_downloads<T>(env: &Env, install: impl FnOnce() -> Result<T, Stop>) -> Re
     Ok(result)
 }
 
-pub fn delete(cfg: &Config, dir: &Path) -> Result<(), Failure> {
+pub fn delete(cfg: &Config, dir: &Path, with_runtime: bool) -> Result<(), Failure> {
     let guard = download::lock(&cfg.basalt_home().join(".magma-install")).map_err(Failure::Other)?;
-    delete_locked(cfg, dir, &guard, None)
+    // Only if the user was told and it is still so with the lock held.
+    if with_runtime && alone(cfg, dir) {
+        return delete_all_locked(cfg, &guard, || {});
+    }
+    let result = delete_locked(cfg, dir, &guard, None);
+    clear_stale(&Env::of(cfg), &guard);
+    result
+}
+
+/// Is it the only version in its folder, with a runtime of Magma's that the settings do not use? Then deleting it
+/// takes the Python and CUDA too: nothing else would ever use them, and nothing else would show them.
+fn alone(cfg: &Config, dir: &Path) -> bool {
+    let env = Env::of(cfg);
+    let used = |p: &str| !p.trim().is_empty() && Path::new(p.trim()).starts_with(&env.root);
+    let versions = folders(&cfg.basalt_home(), Path::new(""));
+    owned(&env.root)
+        && matches!(versions.as_slice(), [(_, only)] if only == dir)
+        && Path::new(cfg.basalt_dir.trim()) != dir
+        && !used(&cfg.python)
+        && !cfg.env_path_prepend.iter().any(|p| used(p))
+}
+
+/// Removes what an installation or a removal left in the runtime when it ended abruptly (a closed program, a crash):
+/// a whole unpacked version can stay there. Only with the installation lock held, so no other one is using them,
+/// only in a runtime of Magma's without links in it (`validate`), and only folders with the names Magma gives them.
+/// Best effort.
+fn clear_stale(env: &Env, _guard: &download::Guard) {
+    if env.validate().is_err() {
+        return;
+    }
+    for entry in std::fs::read_dir(&env.root).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if platform::is_staging_name(&name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if let Ok(stale) = platform::InstallDir::stale(&env.root, &name) {
+                let _ = stale.clean();
+            }
+        }
+    }
 }
 
 fn delete_locked(cfg: &Config, dir: &Path, _guard: &download::Guard, runtime: Option<&platform::InstallDir>) -> Result<(), Failure> {
@@ -1385,6 +1432,10 @@ fn delete_all_with(cfg: &Config, before_cleanup: impl FnOnce()) -> Result<(), Fa
         return Ok(());
     }
     let guard = download::lock(&cfg.basalt_home().join(".magma-install")).map_err(Failure::Other)?;
+    delete_all_locked(cfg, &guard, before_cleanup)
+}
+
+fn delete_all_locked(cfg: &Config, guard: &download::Guard, before_cleanup: impl FnOnce()) -> Result<(), Failure> {
     let env = Env::of(cfg);
     let failed = |e: std::io::Error| Failure::Delete(e.to_string());
     let existing = platform::InstallDir::runtime(&env.root, None);
@@ -1630,8 +1681,8 @@ pub mod tests {
         again.use_install(&old, &back);
         assert!(again.python.is_empty() && again.basalt_dir == before.basalt_dir);
         assert_eq!(again.build_args(None), before.build_args(None));
-        assert!(delete(&cfg, &new).is_err(), "the one in use");
-        delete(&cfg, &old).unwrap();
+        assert!(delete(&cfg, &new, false).is_err(), "the one in use");
+        delete(&cfg, &old, false).unwrap();
         assert!(!old.exists() && has_cuda(&h.join("env/cuda")) && new.exists());
         let _ = std::fs::remove_dir_all(h);
     }
@@ -1648,18 +1699,100 @@ pub mod tests {
         touch(&pending, "installing");
 
         let guard = download::lock(&h.join(".magma-install")).unwrap();
-        assert!(delete(&cfg, &old).is_err());
+        assert!(delete(&cfg, &old, false).is_err());
         assert!(delete_all(&cfg).is_err());
         assert_eq!(std::fs::read_to_string(old.join("requirements.txt")).unwrap(), "original");
         assert_eq!(std::fs::read_to_string(&pending).unwrap(), "installing");
         assert!(has_exe(&old) && has_exe(&other));
         drop(guard);
 
-        delete(&cfg, &old).unwrap();
+        delete(&cfg, &old, false).unwrap();
         assert!(!old.exists() && has_exe(&other));
         assert_eq!(std::fs::read_to_string(&pending).unwrap(), "installing");
         delete_all(&cfg).unwrap();
         assert!(!other.exists() && !env.root.exists());
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    fn link_folder(path: &Path, to: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, path).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(path).arg(to).output().unwrap().status.success());
+    }
+
+    #[test]
+    fn removals_take_back_abandoned_staging() {
+        let h = home("stale-staging");
+        let cfg = Config { basalt_dir: h.join("unused").to_string_lossy().into_owned(), ..Config::default() };
+        let old = version(&h, "0.7.2", "");
+        let other = version(&h, "0.7.3", "");
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        // What a closed program leaves: a whole unpacked version, and an empty folder.
+        let stale = env.root.join(".magma-0123456789abcdef.tmp");
+        touch(&stale.join("basalt-v0.7.4/bin").join(EXE), "unpacked");
+        let empty = env.root.join(".magma-fedcba9876543210.tmp");
+        std::fs::create_dir(&empty).unwrap();
+        // Other names are kept.
+        touch(&env.root.join(".magma-notours.tmp/keep"), "keep");
+
+        // With another installation running (the lock held), nothing is taken.
+        let guard = download::lock(&h.join(".magma-install")).unwrap();
+        assert!(delete(&cfg, &old, false).is_err());
+        assert!(stale.exists() && empty.exists());
+        drop(guard);
+
+        // A link in the runtime, even with one of Magma's names, stops everything and is never followed.
+        touch(&h.join("outside/keep"), "outside");
+        let link = env.root.join(".magma-00000000000000aa.tmp");
+        link_folder(&link, &h.join("outside"));
+        assert!(delete(&cfg, &old, false).is_err() && has_exe(&old));
+        assert!(stale.exists() && empty.exists() && link.symlink_metadata().is_ok());
+        assert_eq!(std::fs::read_to_string(h.join("outside/keep")).unwrap(), "outside");
+        if std::fs::remove_dir(&link).is_err() {
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        delete(&cfg, &old, false).unwrap();
+        assert!(!old.exists() && has_exe(&other));
+        assert!(!stale.exists() && !empty.exists(), "abandoned staging is taken back");
+        assert_eq!(std::fs::read_to_string(env.root.join(".magma-notours.tmp/keep")).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(h.join("outside/keep")).unwrap(), "outside");
+        assert!(owned(&env.root));
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
+    fn the_last_version_takes_its_runtime_only_when_said() {
+        let h = home("last-version");
+        let mut cfg = Config { basalt_dir: h.join("unused").to_string_lossy().into_owned(), ..Config::default() };
+        let old = version(&h, "0.7.2", "");
+        let other = version(&h, "0.7.3", "");
+        let env = Env::of(&cfg);
+        env.writable().unwrap();
+        touch(&env.root.join("python/python.exe"), "python");
+        let listed = |cfg: &Config| installed(cfg, &[], true).into_iter().map(|i| (i.dir, i.alone, i.size)).collect::<Vec<_>>();
+
+        // Two versions: neither takes the runtime, even if asked.
+        assert!(listed(&cfg).iter().all(|(_, alone, _)| !alone));
+        delete(&cfg, &old, true).unwrap();
+        assert!(!old.exists() && env.root.join("python/python.exe").is_file());
+
+        // The only one: said, and its size counts the runtime.
+        let only = listed(&cfg);
+        assert!(matches!(only.as_slice(), [(dir, true, size)] if *dir == other && *size >= folder_size(&env.root, Path::new(""))));
+        // Settings that still use the runtime keep it.
+        cfg.python = env.root.join("python/python.exe").to_string_lossy().into_owned();
+        assert!(!listed(&cfg)[0].1);
+        cfg.python = String::new();
+        // Not said (the question showed only the version): only the version goes.
+        let again = version(&h, "0.7.2", "");
+        delete(&cfg, &again, false).unwrap();
+        assert!(env.root.exists());
+        delete(&cfg, &other, true).unwrap();
+        assert!(!other.exists() && !env.root.exists(), "the last one takes the runtime when said");
+        assert_eq!(std::fs::read_dir(&h).unwrap().flatten().filter(|e| e.file_name() != ".magma-install").count(), 0, "{:?}", std::fs::read_dir(&h).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(h);
     }
 
@@ -1760,20 +1893,20 @@ pub mod tests {
         let mut cfg = Config { basalt_dir: new.to_string_lossy().to_string(), ..Config::default() };
         // a profile saved inside, then a model nobody uses now
         cfg.options.iter_mut().find(|o| o.key == "profile_save").unwrap().value = old.join("q.prof").to_string_lossy().to_string();
-        assert!(matches!(delete(&cfg, &old), Err(Failure::Belongings(_))));
+        assert!(matches!(delete(&cfg, &old, false), Err(Failure::Belongings(_))));
         cfg.options.iter_mut().for_each(|o| o.value.clear());
         touch(&old.join("models").join("m.basalt"), "");
-        assert!(matches!(delete(&cfg, &old), Err(Failure::Belongings(_))));
+        assert!(matches!(delete(&cfg, &old, false), Err(Failure::Belongings(_))));
         std::fs::remove_dir_all(old.join("models")).unwrap();
         touch(&old.join("basalt_config.json"), "{}");
-        assert!(matches!(delete(&cfg, &old), Err(Failure::Belongings(_))));
+        assert!(matches!(delete(&cfg, &old, false), Err(Failure::Belongings(_))));
         std::fs::remove_file(old.join("basalt_config.json")).unwrap();
         touch(&old.join("data").join("bench").join("a.json"), "{}");
-        delete(&cfg, &old).unwrap();
+        delete(&cfg, &old, false).unwrap();
         assert!(!old.exists() && !h.join("env").join("tmp").join("deleted").exists());
         // what is not a version is not touched
         touch(&h.join("photos").join("a.png"), "");
-        assert!(delete(&cfg, &h.join("photos")).is_err() && h.join("photos").exists());
+        assert!(delete(&cfg, &h.join("photos"), false).is_err() && h.join("photos").exists());
         let _ = std::fs::remove_dir_all(h);
     }
 
@@ -1833,7 +1966,7 @@ pub mod tests {
             assert!(!Env::of(&cfg).downloads().exists());
             check();
         }
-        delete(&cfg, &version(&h, "0.7.2", "")).unwrap();
+        delete(&cfg, &version(&h, "0.7.2", ""), false).unwrap();
         check();
         delete_all(&cfg).unwrap();
         check();
@@ -1857,7 +1990,7 @@ pub mod tests {
         env.writable().unwrap();
         link(&env.root.join("tmp"));
         let old = version(&h, "0.7.2", "");
-        assert!(delete(&cfg, &old).is_err() && old.exists());
+        assert!(delete(&cfg, &old, false).is_err() && old.exists());
         assert!(outside.join("deleted/user").is_file());
         std::fs::remove_dir_all(&env.root).unwrap();
         link(&env.root);

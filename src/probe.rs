@@ -160,7 +160,10 @@ pub fn preflight(cfg: &Config, probe: &ProbeResult, lang: crate::i18n::Lang) -> 
     } else if !Path::new(&cfg.basalt_dir).is_dir() {
         problems.push(format!("{}: {}", t(lang, "pf_dir_missing"), cfg.basalt_dir));
     }
+    // (without the folder, that bin/basalt is not in it says nothing new)
+    let no_folder = !problems.is_empty();
     match &probe.executable {
+        None if no_folder => {}
         None => problems.push(t(lang, "pf_no_exe").to_string()),
         Some(_) if probe.version.is_none() => problems.push(t(lang, "pf_exe_fails").to_string()),
         _ => {}
@@ -232,5 +235,24 @@ mod tests {
         assert_eq!(parse_version("basalt 1.2"), Some((1, 2, 0)));
         assert_eq!(parse_version("sin version"), None);
         assert!(parse_version("v0.10.0") > parse_version("v0.9.9"));
+    }
+
+    #[test]
+    fn a_missing_folder_is_said_once() {
+        use crate::i18n::{t, Lang};
+        let dir = std::env::temp_dir().join(format!("magma-test-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let none = ProbeResult { executable: None, version: None, flags: None };
+        let mut cfg = Config { basalt_dir: dir.join("missing").to_string_lossy().into_owned(), model: "x.basalt".into(), ..Config::default() };
+        let problems = preflight(&cfg, &none, Lang::Es);
+        assert!(problems[0].starts_with(t(Lang::Es, "pf_dir_missing")), "{problems:?}");
+        assert!(!problems.iter().any(|p| p == t(Lang::Es, "pf_no_exe")), "{problems:?}");
+        cfg.basalt_dir.clear();
+        assert!(!preflight(&cfg, &none, Lang::En).iter().any(|p| p == t(Lang::En, "pf_no_exe")));
+        // A folder without bin/basalt still says so.
+        std::fs::create_dir_all(&dir).unwrap();
+        cfg.basalt_dir = dir.to_string_lossy().into_owned();
+        assert!(preflight(&cfg, &none, Lang::Es).iter().any(|p| p == t(Lang::Es, "pf_no_exe")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

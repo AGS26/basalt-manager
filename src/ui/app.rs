@@ -2461,8 +2461,9 @@ impl BasaltApp {
         // (nor what the button is for, while nothing is installed)
         if !snap.phase.active() && !problems.is_empty() && !snap.probing && !self.needs_setup(snap) {
             ui.add_space(6.0);
+            // One line each, the whole text on hover: with paths, several of them pushed the memory card out of the window.
             for p in problems {
-                ui.label(RichText::new(format!("• {p}")).size(12.5).color(orange()));
+                ui.add(egui::Label::new(RichText::new(format!("• {p}")).size(12.5).color(orange())).truncate()).on_hover_text(p.as_str());
             }
         }
         if let Some(e) = &self.save_error {

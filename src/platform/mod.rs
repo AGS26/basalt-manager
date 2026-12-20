@@ -104,6 +104,12 @@ fn staging_name() -> String {
     format!(".magma-{:016x}.tmp", random.hash_one(()))
 }
 
+/// Is it a name that `staging_name` makes?
+pub fn is_staging_name(name: &str) -> bool {
+    name.strip_prefix(".magma-").and_then(|n| n.strip_suffix(".tmp"))
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Never recursively remove the public name of an installation directory.
 pub struct InstallDir {
     pub path: std::path::PathBuf,
@@ -138,6 +144,20 @@ impl InstallDir {
         let name = staging_name();
         let dir = create_child(&parent, name.as_ref(), true)?;
         Ok(Self { path: root.join(name), dir, parent, recursive: true })
+    }
+
+    /// A staging folder that an installation or a removal left when it ended abruptly. Only names that `scratch` and
+    /// `stage_version` make, opened without following links; `clean` checks it again before removing anything.
+    pub fn stale(root: &std::path::Path, name: &str) -> std::io::Result<Self> {
+        if !is_staging_name(name) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let parent = open_parent(root)?;
+        let path = root.join(name);
+        let dir = open_parent(&path)?;
+        let staged = Self { path, dir, parent, recursive: true };
+        staged.check()?;
+        Ok(staged)
     }
 
     /// Move only to a fresh name. Keep the original open through cleanup.

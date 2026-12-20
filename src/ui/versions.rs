@@ -65,7 +65,7 @@ enum Action {
     Use(PathBuf),
     Ask(Version, Question),
     Keep,
-    Delete(Version, PathBuf),
+    Delete(Version, PathBuf, bool),
     Page(String),
     Refresh,
 }
@@ -593,7 +593,9 @@ impl BasaltApp {
             (_, Some((_, Question::Delete, _)), _) => {
                 let size = row.installed.as_ref().map_or(0, |i| i.size);
                 let own = row.installed.as_ref().is_some_and(|i| i.dir.join(".venv").is_dir());
-                (t(lang, if own { "ver_delete_ask_venv" } else { "models_delete_ask" }).replace("{}", &size_label(lang, size)), error_color())
+                let last = row.installed.as_ref().is_some_and(|i| i.alone);
+                let ask = if last { "ver_delete_ask_last" } else if own { "ver_delete_ask_venv" } else { "models_delete_ask" };
+                (t(lang, ask).replace("{}", &size_label(lang, size)), error_color())
             }
             (_, _, Some((_, f))) => (failure_label(lang, f), error_color()),
             _ if !lost.is_empty() => (format!("{}: {}", t(lang, "ver_lost"), lost.join(", ")), orange()),
@@ -625,7 +627,7 @@ impl BasaltApp {
             }
             if answer(r.right(), yes, true) {
                 action = row.installed.as_ref().map(|i| match what {
-                    Question::Delete => Action::Delete(row.version, i.dir.clone()),
+                    Question::Delete => Action::Delete(row.version, i.dir.clone(), i.alone),
                     Question::Switch => Action::Use(i.dir.clone()),
                 });
             }
@@ -695,7 +697,7 @@ impl BasaltApp {
                 }
             },
             Action::Use(dir) => self.change_install(&dir, snap),
-            Action::Delete(version, dir) => self.versions.delete(&self.cfg, version, &dir),
+            Action::Delete(version, dir, alone) => self.versions.delete(&self.cfg, version, &dir, alone),
             Action::Page(url) => {
                 platform::open(&url);
             }
@@ -749,7 +751,7 @@ mod tests {
     use super::*;
 
     fn installed(version: Version, ready: bool) -> Installed {
-        Installed { version, dir: PathBuf::from(format!("basalt-v{}", label(version))), ready, flags: None, size: 5 }
+        Installed { version, dir: PathBuf::from(format!("basalt-v{}", label(version))), ready, flags: None, size: 5, alone: false }
     }
 
     #[test]
