@@ -22,14 +22,14 @@ pub struct Health {
 }
 
 impl Health {
-    /// Its answer is the one of Basalt, and not just of any server.
+    /// A familiar response shape is not proof of process identity.
     pub fn is_basalt(&self) -> bool {
         self.loaded.is_some() || self.loading.is_some()
     }
 }
 
 fn agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(timeout).build()
+    ureq::AgentBuilder::new().redirects(0).timeout(timeout).build()
 }
 
 fn body_json(resp: ureq::Response) -> Value {
@@ -43,7 +43,8 @@ pub fn health(cfg: &Config) -> Health {
     let base = cfg.base_url();
     let a = agent(Duration::from_millis(1500));
     let v = match a.get(&format!("{base}/health")).call() {
-        Ok(r) => body_json(r),
+        Ok(r) if (200..300).contains(&r.status()) => body_json(r),
+        Ok(_) => Value::Null,
         Err(ureq::Error::Status(503, r)) => {
             let v = body_json(r);
             let mut h = from_health_json(&v);
@@ -54,16 +55,15 @@ pub fn health(cfg: &Config) -> Health {
         Err(ureq::Error::Status(_, _)) => Value::Null, // unknown shape: try the standard endpoint
         Err(ureq::Error::Transport(_)) => return Health::default(),
     };
-    if v.is_object() && (v.get("loaded").is_some() || v.get("status").is_some()) {
-        let mut h = from_health_json(&v);
+    let mut h = from_health_json(&v);
+    if h.is_basalt() || v.get("status").is_some() {
         h.reachable = true;
         return h;
     }
-    // Any HTTP response, including 401, proves reachability. Never send a key to discover a server.
-    Health {
-        reachable: matches!(a.get(&format!("{base}/v1/models")).call(), Ok(_) | Err(ureq::Error::Status(..))),
-        ..Default::default()
-    }
+    // The first HTTP response already proves reachability, even if the fallback fails.
+    // Never use a discovery response for capabilities or access decisions.
+    let _ = a.get(&format!("{base}/v1/models")).call();
+    Health { reachable: true, ..Default::default() }
 }
 
 pub fn from_health_json(v: &Value) -> Health {
@@ -78,27 +78,19 @@ pub fn from_health_json(v: &Value) -> Health {
     }
 }
 
-/// Pin one process and read the key once for the whole query, including the optional /props.
-fn automatic_get(cfg: &Config, timeout: Duration) -> Option<impl Fn(&'static str) -> Option<Value> + '_> {
-    enum Client {
-        Authenticated(crate::launcher::PinnedListener, String),
-        Plain(ureq::Agent),
-    }
-    let client = match cfg.api_key() {
-        Some(key) => Client::Authenticated(crate::launcher::pin_listener(cfg)?, key),
-        None => Client::Plain(agent(timeout)),
-    };
-    Some(move |path: &'static str| match &client {
-        Client::Authenticated(listener, key) => local::metadata(listener, key, path, timeout),
-        Client::Plain(agent) => {
-            let response = agent.get(&format!("{}{path}", cfg.base_url())).call().ok()?;
-            (200..300).contains(&response.status()).then(|| body_json(response))
-        }
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetadataError {
+    Http(u16),
+    Unavailable,
+}
+
+pub fn models(listener: &crate::launcher::PinnedListener, key: Option<&str>) -> Result<Value, MetadataError> {
+    local::metadata(listener, key, "/v1/models", Duration::from_secs(5))
 }
 
 pub fn status(cfg: &Config) -> Option<Value> {
-    automatic_get(cfg, Duration::from_secs(2))?("/v1/status")
+    let listener = crate::launcher::pin_listener(cfg)?;
+    local::metadata(&listener, cfg.api_key().as_deref(), "/v1/status", Duration::from_secs(2)).ok()
 }
 
 /// Tokens that some messages (whether it is of the user, and its text) take with the loaded model.
@@ -127,8 +119,11 @@ pub struct Abilities {
 }
 
 pub fn abilities(cfg: &Config, model: &str) -> Option<Abilities> {
-    let get = automatic_get(cfg, Duration::from_secs(5))?;
-    Some(read_abilities(&get("/v1/models")?, &get("/props").unwrap_or_default(), model))
+    let listener = crate::launcher::pin_listener(cfg)?;
+    let key = cfg.api_key();
+    let rows = models(&listener, key.as_deref()).ok()?;
+    let props = local::metadata(&listener, key.as_deref(), "/props", Duration::from_secs(5)).unwrap_or_default();
+    Some(read_abilities(&rows, &props, model))
 }
 
 fn read_abilities(models: &Value, props: &Value, model: &str) -> Abilities {
@@ -490,6 +485,7 @@ mod tests {
         BufReader::new(stream).read_line(&mut event).unwrap();
         answer_now(&listener, Some("dummy"), "test-id", &|| false);
         assert!(child.wait().unwrap().success());
+        assert!(!listener.alive() && !listener.current());
         assert_eq!(count, Some(37));
         assert_eq!(metadata.unwrap()["free"], 23);
         assert!(can.is_some_and(|a| a.images && a.documents));
@@ -696,15 +692,15 @@ mod tests {
         cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = port.to_string();
         cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
         cfg.host = "127.0.0.2".into();
-        assert!(automatic_get(&cfg, Duration::from_secs(1)).is_some());
+        assert!(status(&cfg).is_none());
         cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
-        assert!(automatic_get(&cfg, Duration::from_secs(1)).is_none());
+        assert!(status(&cfg).is_none());
         cfg.host = "127.0.0.1".into();
         let verified = crate::launcher::pin_listener(&cfg).unwrap();
         assert!(verified.current());
         let _other = std::net::TcpListener::bind(("127.0.0.2", port)).unwrap();
         assert!(!verified.current());
-        assert!(automatic_get(&cfg, Duration::from_secs(1)).is_none());
+        assert!(status(&cfg).is_none());
     }
 
     #[test]
@@ -716,9 +712,10 @@ mod tests {
         let mut cfg = Config::default();
         cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = listener.local_addr().unwrap().port().to_string();
         cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
-        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
         let server = std::thread::spawn(move || {
             for response in [
+                "302 Found\r\nLocation: /other\r\nContent-Length: 2",
+                "200 OK\r\nContent-Length: 100",
                 "302 Found\r\nLocation: /other\r\nContent-Length: 2",
                 "200 OK\r\nContent-Length: 100",
             ] {
@@ -728,6 +725,9 @@ mod tests {
                 write!(stream, "HTTP/1.1 {response}\r\n\r\n{{}}").unwrap();
             }
         });
+        assert!(status(&cfg).is_none());
+        assert!(status(&cfg).is_none());
+        cfg.extra_args.extend(["--api-key".into(), "dummy".into()]);
         assert!(status(&cfg).is_none());
         assert!(status(&cfg).is_none());
         server.join().unwrap();

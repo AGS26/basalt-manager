@@ -15,6 +15,8 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod server;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Phase {
     #[default]
@@ -42,6 +44,7 @@ impl Phase {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub phase: Phase,
+    pub server: server::Server,
     /// A start was asked for and has not begun yet: Basalt is not up, but it is not just stopped either.
     pub asked: bool,
     pub asked_at: Option<Instant>,
@@ -156,19 +159,7 @@ impl Controller {
         let cfg = Arc::new(Mutex::new(cfg));
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let w = Worker {
-            shared: shared.clone(),
-            cfg: cfg.clone(),
-            lang,
-            notify: notify.clone(),
-            child: None,
-            launch_secrets: None,
-            cancel: cancel.clone(),
-            measure_tries: 0,
-            started: None,
-            loading: None,
-            polled: None,
-        };
+        let w = Worker::new(shared.clone(), cfg.clone(), lang, notify.clone(), cancel.clone());
         std::thread::Builder::new()
             .name("basalt-controller".into())
             .spawn(move || w.run(rx))
@@ -263,17 +254,6 @@ fn just_now(at: Option<Instant>) -> bool {
     at.is_some_and(|t| t.elapsed() < Duration::from_secs(15))
 }
 
-/// Running and idle enable automatic requests for status and model capabilities with the configured key.
-fn server_health(cfg: &Config, h: Health) -> Health {
-    if h.reachable && !h.is_basalt() {
-        let unconfigured = cfg.basalt_dir.trim().is_empty() && cfg.executable.trim().is_empty();
-        if unconfigured || (!h.starting && cfg.api_key().is_some()) {
-            return Health::default();
-        }
-    }
-    h
-}
-
 /// What Basalt is doing, from what it answers and its process. `recent`: it was started, or was still loading, a moment ago.
 /// When a load fails Basalt goes on answering for some seconds that nothing is loaded, and then ends: that is not a model
 /// that was unloaded, and taking it for one hid the reason.
@@ -324,6 +304,7 @@ fn unconfirmed_unload(cfg: &Config, report: &launcher::StopReport, child_succeed
 }
 
 struct Worker {
+    monitor: server::Monitor,
     shared: Arc<Mutex<Snapshot>>,
     cfg: Arc<Mutex<Config>>,
     lang: Lang,
@@ -341,6 +322,19 @@ struct Worker {
 }
 
 impl Worker {
+    fn new(shared: Arc<Mutex<Snapshot>>, cfg: Arc<Mutex<Config>>, lang: Lang, notify: Notify, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            shared, cfg, lang, notify, cancel,
+            monitor: server::Monitor::default(),
+            child: None,
+            launch_secrets: None,
+            measure_tries: 0,
+            started: None,
+            loading: None,
+            polled: None,
+        }
+    }
+
     fn cfg(&self) -> Config {
         self.cfg.lock().map(|c| c.clone()).unwrap_or_default()
     }
@@ -437,8 +431,12 @@ impl Worker {
     /// library of NVIDIA here, which was 20 MB). Only while someone can see it.
     fn live_memory(&mut self) {
         let cfg = self.cfg();
-        let wanted = self.phase() == Phase::Running && !crate::platform::in_tray();
-        let status = if wanted && (cfg.ui.show_memory || cfg.ui.show_status) { api::status(&cfg) } else { None };
+        let wanted = self.phase() == Phase::Running && self.monitor.ready() && !crate::platform::in_tray();
+        let status = if wanted && (cfg.ui.show_memory || cfg.ui.show_status) {
+            api::status(&cfg).filter(|_| self.monitor.current(&cfg))
+        } else {
+            None
+        };
         let ram = ram_gib().map(|r| r.1);
         self.update(|s| {
             s.ram_free = ram;
@@ -453,7 +451,10 @@ impl Worker {
     fn poll(&mut self) {
         self.polled = Some(Instant::now());
         let cfg = self.cfg();
-        let h = server_health(&cfg, api::health(&cfg));
+        // Bracket discovery with a fresh process check and a check of that same target.
+        // An answer during a handoff cannot grant access to the next listener.
+        let pin = launcher::pin_listener(&cfg);
+        let h = api::health(&cfg);
         let mut exited = false;
         if let Some(c) = self.child.as_mut() {
             if let Ok(Some(_)) = c.try_wait() {
@@ -462,13 +463,15 @@ impl Worker {
             }
         }
         let prev = self.phase();
+        let child = self.child.as_ref().map(Child::id);
+        let pin = pin.filter(|p| h.reachable && p.current());
         // (0.8.0 checks the model for some seconds before it loads it, and in between says for a moment that nothing is
         // loading: counted from its start, that came after 15 s on its first start here)
-        if h.loading == Some(true) || h.starting {
+        if pin.is_some() && (h.loading == Some(true) || h.starting) {
             self.loading = Some(Instant::now());
         }
         let recent = just_now(self.started) || just_now(self.loading);
-        let phase = phase_of(&h, prev, self.child.is_some(), exited, recent);
+        let (phase, server) = self.monitor.observe(&cfg, &h, pin, prev, child, exited, recent);
         let log_path = launcher::latest_log(&cfg);
         // Error polls can still read the launch log after try_wait reaped the child.
         let log_line = match (phase, log_path.as_deref()) {
@@ -504,6 +507,12 @@ impl Worker {
             if prev == Phase::Starting && phase != Phase::Starting {
                 s.restarting = false;
             }
+            if s.server.generation != server.generation {
+                s.status = None;
+                s.vram_free = None;
+                s.measured = None;
+            }
+            s.server = server;
             s.phase = phase;
             s.health = h;
             s.log_line = log_line;
@@ -539,7 +548,7 @@ impl Worker {
         // the engine writes its last memory lines right after the model shows as loaded
         let complete = |m: &Option<Measured>| m.as_ref().is_some_and(|m| m.vram_free.is_some());
         let mut measured = snap.measured.clone();
-        if phase == Phase::Running && !complete(&measured) && self.measure_tries < 10 {
+        if phase == Phase::Running && self.monitor.ready() && !complete(&measured) && self.measure_tries < 10 {
             self.measure_tries += 1;
             measured = snap.log_path.as_deref().and_then(memory::measure);
         }
@@ -791,18 +800,6 @@ mod tests {
         assert!(unconfirmed_unload(&cfg, &report, true));
         cfg.host = "192.0.2.1".into();
         assert!(!unconfirmed_unload(&cfg, &report, true));
-    }
-
-    #[test]
-    fn unknown_server_cannot_trigger_authenticated_polling() {
-        let mut cfg = Config::default();
-        cfg.executable = "basalt".into();
-        let unknown = Health { reachable: true, ..Default::default() };
-        assert!(server_health(&cfg, unknown.clone()).reachable);
-        cfg.extra_args.push("--api-key=dummy".into());
-        assert!(!server_health(&cfg, unknown.clone()).reachable);
-        assert!(server_health(&cfg, Health { starting: true, ..unknown.clone() }).starting);
-        assert!(server_health(&cfg, Health { loaded: Some(true), ..unknown }).reachable);
     }
 
     #[test]

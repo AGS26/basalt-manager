@@ -221,9 +221,16 @@ pub(super) fn token_count(listener: &PinnedListener, key: Option<String>, body: 
     connection.exchange(Operation::Count(body), key.as_deref())?.json(COUNT_LIMIT)
 }
 
-pub(super) fn metadata(listener: &PinnedListener, key: &str, path: &'static str, timeout: Duration) -> Option<serde_json::Value> {
-    let connection = Connection::open(listener, timeout, &|| false)?;
-    connection.exchange(Operation::Metadata(path), Some(key))?.json(JSON_LIMIT)
+pub(super) fn metadata(
+    listener: &PinnedListener, key: Option<&str>, path: &'static str, timeout: Duration,
+) -> Result<serde_json::Value, super::MetadataError> {
+    use super::MetadataError::{Http, Unavailable};
+    let connection = Connection::open(listener, timeout, &|| false).ok_or(Unavailable)?;
+    let response = connection.exchange(Operation::Metadata(path), key).ok_or(Unavailable)?;
+    if !response.status.is_success() {
+        return Err(Http(response.status.as_u16()));
+    }
+    response.json(JSON_LIMIT).ok_or(Unavailable)
 }
 
 pub(super) fn speed(listener: &PinnedListener, key: Option<&str>, body: &[u8], cancelled: &dyn Fn() -> bool)
