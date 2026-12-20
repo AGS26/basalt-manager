@@ -86,7 +86,7 @@ pub fn start(cfg: &Config, probe: &ProbeResult, lang: Lang) -> Result<Started, S
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (file_ts, iso) = platform::local_timestamp();
     let log = dir.join(format!("basalt-{file_ts}.log"));
-    let mut f = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let mut f = create_log(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let _ = writeln!(
         f,
         "[magma] {iso}  {} {}",
@@ -118,6 +118,16 @@ pub fn start(cfg: &Config, probe: &ProbeResult, lang: Lang) -> Result<Started, S
         skipped,
         unknown_extra,
     })
+}
+
+/// Opens the log like `File::create`. On Linux a new log asks for owner-only access, since Basalt may echo a key into it.
+/// An existing file keeps its permissions; the umask and default ACLs of the folder still apply to a new one.
+fn create_log(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 /// See `memory::with_ram_cap`: with what is free right now.
@@ -680,6 +690,35 @@ fn cut_details(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_logs_are_private_on_linux_and_existing_logs_keep_their_mode() {
+        let dir = std::env::temp_dir().join(format!("magma-log-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let (new, old) = (dir.join("basalt-new.log"), dir.join("basalt-old.log"));
+        writeln!(create_log(&new).unwrap(), "first").unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "first\n");
+        std::fs::write(&old, "an earlier run, longer than the next one\n").unwrap();
+        #[cfg(unix)]
+        let mode = |p: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // (the umask or a default ACL can only take bits away)
+            eprintln!("new log mode {:o}", mode(&new));
+            assert_eq!(mode(&new) & !0o600, 0, "{:o}", mode(&new));
+            std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        writeln!(create_log(&old).unwrap(), "next").unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "next\n");
+        #[cfg(unix)]
+        assert_eq!(mode(&old), 0o644);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn manual_unload_requires_the_original_listener_at_the_configured_address() {
