@@ -102,6 +102,9 @@ pub fn save(dir: &Path, entry: &Entry, messages: &mut [Saved]) -> Result<()> {
     let mut out = std::fs::File::create(&half)?;
     writeln!(out, "{}", serde_json::to_string(entry)?)?;
     writeln!(out, "{}", serde_json::to_string(messages)?)?;
+    // On the disk before it takes the place of the last one: after a power cut the chat is the last one or this one, never
+    // empty or half written.
+    out.sync_all()?;
     drop(out);
     std::fs::rename(&half, &path)
 }
