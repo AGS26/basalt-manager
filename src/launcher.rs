@@ -498,6 +498,9 @@ pub fn why_it_ended(line: Option<&str>, lang: Lang) -> String {
         // 0.8.0 refuses a start whose context or slots do not fit, and says what to lower
         (" lower --max-", "end_vram"),
         ("cannot allocate", "end_memory"),
+        // 0.10.0 refuses a start with a key in both flags, or a key file whose first line is blank
+        ("--api-key-file, not both", "end_key_both"),
+        (": no key in its first line", "end_key_blank"),
     ];
     if let Some((_, key)) = ENDS.iter().find(|e| line.contains(e.0)) {
         return t(lang, key).into();
@@ -875,6 +878,23 @@ mod tests {
         assert_eq!(es(refused), t(Lang::Es, "end_vram"));
         assert_eq!(es("[server] error: m did not load: does not fit even without a KV floor; lower --max-running or --max-context"), t(Lang::Es, "end_vram"));
         assert_eq!(es("[server] error: something new"), "Basalt terminó durante la carga. Basalt dice: something new");
+        // (0.10.0, stdout and stderr in one log as `start` writes them; neither line holds the key itself)
+        let legend = "[server] legend   pp=prompt read  tg=generation  c=cached\n";
+        for (said, key) in [
+            ("[server] error: give --api-key or --api-key-file, not both", "end_key_both"),
+            (r"[server] error: --api-key-file C:\keys\blank 6.txt: no key in its first line", "end_key_blank"),
+        ] {
+            std::fs::write(&f, format!("{legend}{said}\n")).unwrap();
+            assert_eq!(last_error(&f, &[]).as_deref(), Some(said));
+            for lang in [Lang::Es, Lang::En] {
+                assert_eq!(why_it_ended(last_error(&f, &[]).as_deref(), lang), t(lang, key));
+            }
+        }
+        // (a missing or undecodable key file ends in Python's own words, which also name other files: left as they are)
+        assert_eq!(
+            es(r"[server] error: [Errno 2] No such file or directory: 'keys\\missing.txt'"),
+            r"Basalt terminó durante la carga. Basalt dice: [Errno 2] No such file or directory: 'keys\\missing.txt'"
+        );
         assert_eq!(why_it_ended(None, Lang::Es), "Basalt terminó durante la carga");
         std::fs::write(&f, "a\nb\n").unwrap();
         assert_eq!(last_error(&f, &[]).as_deref(), Some("b"));

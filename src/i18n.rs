@@ -773,6 +773,14 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Basalt closed: the system did not give it the memory it asked for. Close some programs, or lower the context or the checkpoints."
         ),
         "end_option" => s!("Basalt no admite la opción {}. Quítala de los argumentos extra, en Ajustes → Basalt.", "Basalt does not support the option {}. Remove it from the extra arguments, in Settings → Basalt."),
+        "end_key_both" => s!(
+            "Basalt no acepta a la vez una clave escrita y un fichero de clave. Deja solo el fichero: quita --api-key de los argumentos extra, en Ajustes → Basalt.",
+            "Basalt does not accept a written key and a key file together. Keep only the file: remove --api-key from the extra arguments, in Settings → Basalt."
+        ),
+        "end_key_blank" => s!(
+            "La primera línea del fichero de la clave API está vacía, y Basalt lee la clave de ahí. Escribe la clave en esa línea.",
+            "The first line of the API key file is empty, and Basalt reads the key from there. Write the key on that line."
+        ),
         "end_says" => s!("Basalt dice:", "Basalt says:"),
         "ran_out_of_ram" => s!(
             "Basalt se ha cerrado: no quedaba RAM para terminar de cargar el modelo. Cierra algún programa y vuelve a iniciarlo.",
