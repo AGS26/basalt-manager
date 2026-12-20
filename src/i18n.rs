@@ -518,6 +518,14 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "folder_not_undone" => s!("No se ha podido deshacer el cambio en {file}.", "Could not undo the change to {file}."),
         "folder_rollback" => s!("No se pudo verificar {file}. Se ha devuelto a su ubicación original.", "Could not verify {file}. It was moved back to its original location."),
         "folder_review" => s!("Deshacer se ha interrumpido. Revisa el archivo en {place}.", "Undo was interrupted. Check the file at {place}."),
+        "folder_settled" => s!(
+            "Ya estaba deshecho en la carpeta. Se ha marcado así, sin tocar nada.",
+            "It was already undone in the folder. It is marked that way, without touching anything."
+        ),
+        "folder_settled_recovery" => s!(
+            "Ya estaba deshecho en la carpeta. Se ha marcado así, sin tocar nada. Si era un archivo nuevo, puede estar en la carpeta de recuperación del historial.",
+            "It was already undone in the folder. It is marked that way, without touching anything. If it was a new file, it may be in the recovery folder, in History."
+        ),
         "folder_check" => s!("Revisar", "Review"),
         "folder_reading" => s!("Leyendo {file} …", "Reading {file} …"),
         "folder_writing" => s!("Escribiendo {file} …", "Writing {file} …"),

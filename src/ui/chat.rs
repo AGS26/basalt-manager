@@ -1020,12 +1020,24 @@ impl ChatView {
             return Undo::Refused;
         }
         let result = run(folder, s);
+        let lang = self.server.lang;
+        if result == Undo::Refused {
+            if let Some((settled, gone)) = self.settle(message, step) {
+                // Not a failure: said for a while, like what is done. Several in one Undo all are said once.
+                if self.tip != Some("folder_settled_recovery") {
+                    self.tip = Some(if gone && retain { "folder_settled_recovery" } else { "folder_settled" });
+                }
+                self.tree.stale();
+                self.repo_stale = true;
+                return settled;
+            }
+        }
+        let Some(s) = self.messages.get_mut(message).and_then(|m| m.steps.get_mut(step)) else { return Undo::Refused };
         if result != Undo::Refused {
             s.outcome = Some(result.clone());
         }
-        let lang = self.server.lang;
         match &result {
-            Undo::Restored | Undo::Removed | Undo::Retained(_) => {
+            Undo::Restored | Undo::Removed | Undo::Retained(_) | Undo::Settled | Undo::Gone => {
                 s.undone = true;
                 self.undone.insert(s.path.clone());
             }
@@ -1040,6 +1052,57 @@ impl ChatView {
         self.tree.stale();
         self.repo_stale = true;
         result
+    }
+
+    /// After a refused undo of the last change to a file that still stands: when the file already holds what it had before
+    /// that change, or before an earlier one, those changes were undone already (an undo the chat could not save, or by
+    /// hand). Marks them undone without writing anything. A new file that is no longer there counts as such.
+    /// Returns the outcome of this change, and whether a new file was among them.
+    fn settle(&mut self, message: usize, step: usize) -> Option<(Undo, bool)> {
+        let retain = self.can_retain();
+        let folder = self.folder.as_ref()?;
+        let first = self.messages.get(message)?.steps.get(step)?;
+        let mut chain = vec![];
+        'all: for (m, msg) in self.messages.iter().enumerate().rev() {
+            for (i, s) in msg.steps.iter().enumerate().rev() {
+                let Some(change) = &s.change else { continue };
+                if s.path != first.path || s.origin != first.origin || s.undone || !folder.belongs(s) {
+                    continue;
+                }
+                // Undoing goes backwards: only from the last change, and never past one waiting for review or kept.
+                if matches!(s.outcome, Some(Undo::Review(_))) || !(change.supports_undo() || retain) {
+                    break 'all;
+                }
+                chain.push((m, i, change.clone()));
+            }
+        }
+        if chain.first().is_none_or(|(m, i, _)| (*m, *i) != (message, step)) {
+            return None;
+        }
+        let now = folder.now(first)?;
+        let mut settled = 0;
+        for (n, (_, _, change)) in chain.iter().enumerate() {
+            if now.as_deref() == Some(change.after.as_bytes()) {
+                settled = n;
+                break;
+            }
+            if now.as_deref() == change.before.as_deref().map(str::as_bytes) {
+                settled = n + 1;
+                break;
+            }
+        }
+        if settled == 0 {
+            return None;
+        }
+        let mut gone = false;
+        for (m, i, change) in chain.iter().take(settled) {
+            let s = &mut self.messages[*m].steps[*i];
+            gone |= change.before.is_none();
+            s.undone = true;
+            s.outcome = Some(if change.before.is_some() { Undo::Settled } else { Undo::Gone });
+            self.undone.insert(s.path.clone());
+        }
+        Some((self.messages[message].steps[step].outcome.clone()?, gone))
     }
 
     /// The last change of each file that still stands: undoing has to go backwards.
@@ -1070,7 +1133,12 @@ impl ChatView {
         loop {
             let next = self.can_undo().into_iter().find(|(m, i)| !kept.contains(&self.messages[*m].steps[*i].path));
             let Some((m, i)) = next else { break };
-            match self.undo_with(m, i, &run) {
+            let result = self.undo_with(m, i, &run);
+            // Each change on its own: what is already undone in the folder must not look pending after a crash.
+            if result != Undo::Refused {
+                self.store();
+            }
+            match result {
                 Undo::Review(_) => break,
                 Undo::Refused | Undo::RolledBack => {
                     kept.insert(self.messages[m].steps[i].path.clone());
@@ -3856,6 +3924,130 @@ mod tests {
                 assert!(history::list(&v.dir).is_empty());
             }
         }
+    }
+
+    /// A saved chat with a1 (a: one → two), b1 (b: x → y), a2 (a: two → three) and c (new file).
+    fn undo_chat() -> (Window, PathBuf, String) {
+        let mut cfg = Config::default();
+        cfg.options.iter_mut().find(|o| o.key == "port").unwrap().value = "9".into();
+        let mut w = Window::with_config(Phase::Running, cfg, "m");
+        let v = &mut w.view;
+        let base = v.dir.parent().unwrap().to_path_buf();
+        let project = base.join("project");
+        std::fs::create_dir_all(base.join("data")).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("a"), "one").unwrap();
+        std::fs::write(project.join("b"), "x").unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            v.recovery = Some(base.join("data/magma/recovery"));
+        }
+        v.open_folder(&project, true);
+        let folder = v.folder.as_ref().unwrap();
+        let run = |tool, args| folder.run(tool, args, &|| false).0;
+        assert!(!run("read_file", r#"{"path":"a"}"#).failed && !run("read_file", r#"{"path":"b"}"#).failed);
+        let steps = vec![
+            run("replace", r#"{"path":"a","old":"one","new":"two"}"#),
+            run("replace", r#"{"path":"b","old":"x","new":"y"}"#),
+            run("replace", r#"{"path":"a","old":"two","new":"three"}"#),
+            run("write_file", r#"{"path":"new","content":"created"}"#),
+        ];
+        assert!(steps.iter().all(|s| s.change.is_some()));
+        v.messages = vec![Message::new(true, "q".into()), Message { steps, ..Default::default() }];
+        v.store();
+        let id = v.id.clone().unwrap();
+        (w, project, id)
+    }
+
+    #[test]
+    fn an_interrupted_undo_all_leaves_nothing_pending() {
+        let (mut w, project, id) = undo_chat();
+        let new_too = cfg!(windows) || w.view.can_retain();
+        // Stop right after the second change is undone in the folder, as a crash would.
+        let calls = std::cell::Cell::new(0);
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            w.view.undo_all_with(|folder, step| {
+                let result = folder.undo(step);
+                calls.set(calls.get() + 1);
+                assert_ne!(calls.get(), 2, "interrupted");
+                result
+            })
+        }));
+        std::panic::set_hook(previous);
+        assert!(stopped.is_err());
+        let (_, saved) = history::load(&w.view.dir, &id).unwrap();
+        assert_eq!(saved[1].steps.iter().filter(|s| s.undone).count(), 1, "the first one is saved before the second runs");
+        // As after a restart.
+        let ctx = w.ctx.clone();
+        (w.view.id, w.view.refused) = (None, None);
+        w.view.open_saved(&ctx, &id);
+        w.view.undo_all();
+        assert_eq!(std::fs::read(project.join("a")).unwrap(), b"one");
+        assert_eq!(std::fs::read(project.join("b")).unwrap(), b"x");
+        assert_eq!(project.join("new").exists(), !new_too);
+        assert_eq!((w.view.refused.as_deref(), w.view.tip), (None, Some("folder_settled")));
+        assert!(w.view.can_undo().is_empty());
+        let (_, saved) = history::load(&w.view.dir, &id).unwrap();
+        let undone: Vec<bool> = saved[1].steps.iter().map(|s| s.undone).collect();
+        assert_eq!(undone, [true, true, true, new_too]);
+        assert_eq!(saved[1].steps.iter().filter(|s| s.outcome == Some(Undo::Settled)).count(), 1);
+    }
+
+    #[test]
+    fn undo_settles_only_a_file_already_as_before() {
+        let (mut w, project, id) = undo_chat();
+        let a = project.join("a");
+        // Changed by somebody else: nothing is marked.
+        std::fs::write(&a, "other").unwrap();
+        assert_eq!(w.view.undo(1, 2), Undo::Refused);
+        assert!(w.view.refused.take().is_some() && w.view.tip.is_none() && !w.view.messages[1].steps[2].undone);
+        assert_eq!(std::fs::read(&a).unwrap(), b"other");
+        // An earlier change is not undone while a later one of the same file stands.
+        std::fs::write(&a, "one").unwrap();
+        assert_eq!(w.view.undo(1, 0), Undo::Refused);
+        assert!(w.view.refused.take().is_some() && !w.view.messages[1].steps[0].undone);
+        // Back as before both: both are marked, and the file is not written.
+        let written = std::fs::metadata(&a).unwrap().modified().unwrap();
+        assert_eq!(w.view.undo(1, 2), Undo::Settled);
+        assert_eq!(std::fs::metadata(&a).unwrap().modified().unwrap(), written);
+        assert_eq!(std::fs::read(&a).unwrap(), b"one");
+        assert_eq!((w.view.refused.as_deref(), w.view.tip), (None, Some("folder_settled")));
+        let steps = &w.view.messages[1].steps;
+        assert!(steps[0].undone && steps[2].undone && !steps[1].undone && w.view.undone.contains("a"));
+        assert_eq!((&steps[0].outcome, &steps[2].outcome), (&Some(Undo::Settled), &Some(Undo::Settled)));
+        let (_, saved) = history::load(&w.view.dir, &id).unwrap();
+        assert!(saved[1].steps[0].undone && saved[1].steps[2].undone);
+        // A new file removed by hand, where new files can be undone.
+        if cfg!(windows) || w.view.can_retain() {
+            w.view.tip = None;
+            std::fs::remove_file(project.join("new")).unwrap();
+            assert_eq!(w.view.undo(1, 3), Undo::Gone);
+            let tip = if w.view.can_retain() { "folder_settled_recovery" } else { "folder_settled" };
+            assert_eq!((w.view.refused.as_deref(), w.view.tip), (None, Some(tip)));
+        }
+    }
+
+    #[test]
+    fn undo_never_settles_past_a_change_waiting_for_review() {
+        let (mut w, project, _) = undo_chat();
+        let v = &mut w.view;
+        let a3 = v.folder.as_ref().unwrap().run("replace", r#"{"path":"a","old":"three","new":"four"}"#, &|| false).0;
+        assert!(a3.change.is_some());
+        let mut a2 = v.messages[1].steps.remove(2);
+        a2.outcome = Some(Undo::Review("place".into()));
+        v.messages.extend([
+            Message::new(true, "q2".into()),
+            Message { steps: vec![a2], ..Default::default() },
+            Message::new(true, "q3".into()),
+            Message { steps: vec![a3], ..Default::default() },
+        ]);
+        // As before a1, but a2 waits for review in between: nothing is marked.
+        std::fs::write(project.join("a"), "one").unwrap();
+        assert_eq!(v.undo(5, 0), Undo::Refused);
+        assert!(!v.messages[5].steps[0].undone && !v.messages[1].steps[0].undone && v.tip.is_none());
+        assert_eq!(std::fs::read(project.join("a")).unwrap(), b"one");
     }
 
     #[test]

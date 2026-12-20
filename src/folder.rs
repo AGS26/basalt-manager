@@ -77,12 +77,16 @@ pub enum Undo {
     Refused,
     RolledBack,
     Review(String),
+    /// Nothing written: the file already held what it had before the change (an undo the chat did not save, or the user).
+    Settled,
+    /// Nothing written: a new file that is no longer in the folder.
+    Gone,
 }
 
 #[cfg(test)]
 impl Undo {
     pub fn done(&self) -> bool {
-        matches!(self, Self::Restored | Self::Removed | Self::Retained(_))
+        matches!(self, Self::Restored | Self::Removed | Self::Retained(_) | Self::Settled | Self::Gone)
     }
 }
 
@@ -411,6 +415,13 @@ impl Folder {
             return Undo::Refused;
         }
         root.undo(inside, change)
+    }
+
+    /// What the file of this step holds now, only in the folder where it changed: Some(None) when there is no such file,
+    /// None when that cannot be told safely. Only reads.
+    pub fn now(&self, step: &Step) -> Option<Option<Vec<u8>>> {
+        let (root, inside) = self.original(step)?;
+        root.now(inside)
     }
 
     #[cfg(target_os = "linux")]
@@ -1039,6 +1050,19 @@ impl Root {
             Ok(()) => Undo::Restored,
             Err(NotSaved::Uncertain) => Undo::Review(full.display().to_string()),
             Err(_) => Undo::Refused,
+        }
+    }
+
+    fn now(&self, path: &str) -> Option<Option<Vec<u8>>> {
+        let (_, name, full) = self.place_to_change(path).ok()?;
+        if name != path {
+            return None;
+        }
+        match crate::platform::open_resolved(&full, false) {
+            Ok(file) if file.metadata().ok()?.is_file() => Self::read_open(&file).ok().map(Some),
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
         }
     }
 
