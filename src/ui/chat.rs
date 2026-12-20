@@ -557,6 +557,15 @@ enum Choice {
     Delete(String),
 }
 
+/// What became of saving the chat.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Stored {
+    /// Incognito, or the user keeps no chats.
+    Off,
+    Saved,
+    Failed,
+}
+
 pub(super) struct ChatView {
     /// Where the chats are kept, and the name of this one once it is there.
     dir: PathBuf,
@@ -1134,9 +1143,10 @@ impl ChatView {
             let next = self.can_undo().into_iter().find(|(m, i)| !kept.contains(&self.messages[*m].steps[*i].path));
             let Some((m, i)) = next else { break };
             let result = self.undo_with(m, i, &run);
-            // Each change on its own: what is already undone in the folder must not look pending after a crash.
-            if result != Undo::Refused {
-                self.store();
+            // Each change on its own: what is already undone in the folder must not look pending after a crash. Nothing
+            // more while the chat cannot be saved, and its reason stays in sight.
+            if result != Undo::Refused && self.store() == Stored::Failed {
+                return;
             }
             match result {
                 Undo::Review(_) => break,
@@ -1541,9 +1551,9 @@ impl ChatView {
     }
 
     /// Saves the conversation, unless it is an incognito one or the user does not want them.
-    fn store(&mut self) {
+    fn store(&mut self) -> Stored {
         if self.behind.is_some() || !self.ctrl.config().ui.chat_history {
-            return;
+            return Stored::Off;
         }
         let mut saved: Vec<Saved> = self.messages.iter().map(Message::to_saved).collect();
         let entry = Entry {
@@ -1558,9 +1568,15 @@ impl ChatView {
             folder_write: self.folder.as_ref().is_some_and(Folder::can_write),
         };
         match history::save(&self.dir, &entry, &mut saved) {
-            // the pasted images have moved
-            Ok(()) => self.messages.iter_mut().zip(saved).for_each(|(m, s)| m.files = s.files),
-            Err(e) => self.refused = Some(self.t("chat_not_saved").replace("{error}", &e.to_string())),
+            Ok(()) => {
+                // the pasted images have moved
+                self.messages.iter_mut().zip(saved).for_each(|(m, s)| m.files = s.files);
+                Stored::Saved
+            }
+            Err(e) => {
+                self.refused = Some(self.t("chat_not_saved").replace("{error}", &e.to_string()));
+                Stored::Failed
+            }
         }
     }
 
@@ -3873,7 +3889,8 @@ mod tests {
             let create = run("write_file", r#"{"path":"new","content":"created"}"#);
             assert!(edit.change.is_some() && create.change.is_some());
             v.messages = vec![Message::new(true, "q".into()), Message { steps: vec![edit, create], ..Default::default() }];
-            v.store();
+            // Off never stops Undo all: there is nothing to keep track of.
+            assert_eq!(v.store(), if saved { Stored::Saved } else { Stored::Off });
 
             #[cfg(windows)]
             let retain = false;
@@ -3993,6 +4010,48 @@ mod tests {
         let undone: Vec<bool> = saved[1].steps.iter().map(|s| s.undone).collect();
         assert_eq!(undone, [true, true, true, new_too]);
         assert_eq!(saved[1].steps.iter().filter(|s| s.outcome == Some(Undo::Settled)).count(), 1);
+    }
+
+    #[test]
+    fn undo_all_stops_when_the_chat_cannot_be_saved() {
+        let (mut w, project, id) = undo_chat();
+        let new_too = cfg!(windows) || w.view.can_retain();
+        let read = |name: &str| std::fs::read(project.join(name)).ok();
+        let names = ["a", "b", "new"];
+        let before = names.map(read);
+        // The save after the first change undone fails: there is a folder where its temporary file goes.
+        let blocker = w.view.dir.join(format!("{id}.tmp"));
+        let calls = std::cell::Cell::new(0);
+        w.view.undo_all_with(|folder, step| {
+            let result = folder.undo(step);
+            calls.set(calls.get() + 1);
+            std::fs::create_dir_all(&blocker).unwrap();
+            result
+        });
+        assert_eq!(calls.get(), 1, "nothing more is undone after a failed save");
+        let undone: Vec<String> = w.view.messages[1].steps.iter().filter(|s| s.undone).map(|s| s.path.clone()).collect();
+        assert_eq!(undone.len(), 1);
+        for (name, was) in names.into_iter().zip(&before) {
+            assert_eq!(read(name) != *was, name == undone[0], "{name}");
+        }
+        let not_saved = t(w.view.server.lang, "chat_not_saved");
+        let reason = not_saved.split("{error}").next().unwrap();
+        assert!(w.view.refused.as_deref().is_some_and(|r| r.starts_with(reason)), "the reason stays in sight: {:?}", w.view.refused);
+        let (_, saved) = history::load(&w.view.dir, &id).unwrap();
+        assert!(saved[1].steps.iter().all(|s| !s.undone), "the chat on disk is as it was");
+        // Once it can be saved, as after a restart: the change already undone is settled and the rest follows.
+        std::fs::remove_dir(&blocker).unwrap();
+        let ctx = w.ctx.clone();
+        (w.view.id, w.view.refused) = (None, None);
+        w.view.open_saved(&ctx, &id);
+        w.view.undo_all();
+        assert_eq!((read("a").as_deref(), read("b").as_deref()), (Some(&b"one"[..]), Some(&b"x"[..])));
+        assert_eq!(project.join("new").exists(), !new_too);
+        let tip = if w.view.can_retain() { "folder_settled_recovery" } else { "folder_settled" };
+        assert_eq!((w.view.refused.as_deref(), w.view.tip), (None, Some(tip)));
+        let (_, saved) = history::load(&w.view.dir, &id).unwrap();
+        let undone: Vec<bool> = saved[1].steps.iter().map(|s| s.undone).collect();
+        assert_eq!(undone, [true, true, true, new_too]);
     }
 
     #[test]
