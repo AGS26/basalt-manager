@@ -47,6 +47,15 @@ struct Row {
 }
 
 impl Row {
+    fn compatibility_notice(&self, lang: Lang, lost_with: impl FnOnce(&Installed) -> Vec<String>) -> Option<String> {
+        let i = self.installed.as_ref().filter(|i| i.ready && !self.current)?;
+        if i.flags.is_none() {
+            return Some(t(lang, "ver_unchecked").into());
+        }
+        let lost = lost_with(i);
+        (!lost.is_empty()).then(|| format!("{}: {}", t(lang, "ver_lost"), lost.join(", ")))
+    }
+
     /// What its button would install.
     fn target(&self) -> Option<Target> {
         match (&self.installed, &self.release) {
@@ -584,7 +593,7 @@ impl BasaltApp {
         }
 
         // second line
-        let lost = row.installed.as_ref().filter(|i| i.ready && !row.current).map(|i| self.lost_with(i, snap)).unwrap_or_default();
+        let notice = row.compatibility_notice(lang, |i| self.lost_with(i, snap));
         let failed = state.failed.as_ref().filter(|f| f.0 == row.version);
         let date = row.release.as_ref().map(|r| format!("{} {}", t(lang, "ver_date"), r.date));
         let (text, col) = match (active, asking, failed) {
@@ -598,9 +607,11 @@ impl BasaltApp {
                 (t(lang, ask).replace("{}", &size_label(lang, size)), error_color())
             }
             (_, _, Some((_, f))) => (failure_label(lang, f), error_color()),
-            _ if !lost.is_empty() => (format!("{}: {}", t(lang, "ver_lost"), lost.join(", ")), orange()),
             _ if row.installed.as_ref().is_some_and(|i| !i.ready) => (t(lang, "ver_not_ready").into(), fg2()),
-            _ => (date.unwrap_or_default(), fg3()),
+            _ => match notice {
+                Some(text) => (text, orange()),
+                None => (date.unwrap_or_default(), fg3()),
+            },
         };
         let end = if asking.is_some() { r.right() - 2.0 * ANSWER_W - 16.0 } else { r.right() - SIZE_RIGHT - 70.0 };
         row_line(ui, r, end, &text, col);
@@ -752,6 +763,26 @@ mod tests {
 
     fn installed(version: Version, ready: bool) -> Installed {
         Installed { version, dir: PathBuf::from(format!("basalt-v{}", label(version))), ready, flags: None, size: 5, alone: false }
+    }
+
+    #[test]
+    fn compatibility_notice_distinguishes_unknown_from_compatible() {
+        let version = (0, 7, 3);
+        let mut row = Row { version, release: None, installed: None, current: false, newer: false };
+        let notice = |row: &Row, lang| row.compatibility_notice(lang, |_| vec![]);
+        assert_eq!(notice(&row, Lang::Es), None);
+        row.installed = Some(installed(version, false));
+        assert_eq!(notice(&row, Lang::Es), None);
+        row.installed = Some(installed(version, true));
+        assert_eq!(notice(&row, Lang::Es).as_deref(), Some("Compatibilidad sin comprobar"));
+        assert_eq!(notice(&row, Lang::En).as_deref(), Some("Compatibility not checked"));
+        row.current = true;
+        assert_eq!(notice(&row, Lang::Es), None);
+        row.current = false;
+        row.installed.as_mut().unwrap().flags = Some(Default::default());
+        assert_eq!(notice(&row, Lang::Es), None);
+        let lost = row.compatibility_notice(Lang::Es, |_| vec!["Alias".into(), "--extra".into()]);
+        assert_eq!(lost, Some(format!("{}: Alias, --extra", t(Lang::Es, "ver_lost"))));
     }
 
     #[test]

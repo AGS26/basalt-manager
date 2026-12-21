@@ -1117,10 +1117,12 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Las versiones de Basalt se instalan en carpetas separadas y comparten Python y CUDA en la carpeta env.\n\
             • Instalar: descarga y comprueba la versión sin cambiar la que usas. Puedes hacerlo con Basalt en marcha.\n\
             • Usar: cambia de versión y conserva los ajustes. Si Basalt está en marcha, se reinicia.\n\
+            «Compatibilidad sin comprobar» significa que Magma aún no sabe qué ajustes admite esa versión.\n\
             • Borrar: elimina solo esa versión; con la última se van también el Python y CUDA de env. La versión elegida y las carpetas con modelos están protegidas.",
             "Basalt versions live in separate folders and share Python and CUDA in the env folder.\n\
             • Install: download and check a version without switching. You can do this while Basalt runs.\n\
             • Use: switch versions and keep your settings. Basalt restarts if running.\n\
+            “Compatibility not checked” means Magma doesn't yet know which settings that version supports.\n\
             • Delete: remove only that version; the last one also takes the Python and CUDA in env. The selected version and folders containing models are protected."
         ),
         "ver_installing" => s!("Instalando Basalt", "Installing Basalt"),
@@ -1135,6 +1137,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "ver_delete_ask_last" => s!("¿Borrar del disco, con el Python y CUDA de la carpeta env? Se liberan {}", "Delete from disk, along with the Python and CUDA in the env folder? It frees {}"),
         "ver_delete_ask_venv" => s!("¿Borrar del disco, con el Python que tiene dentro? Se liberan {}", "Delete from disk, along with the Python inside it? It frees {}"),
         "ver_lost" => s!("No admite ajustes que usas", "It does not support some settings you use"),
+        "ver_unchecked" => s!("Compatibilidad sin comprobar", "Compatibility not checked"),
         "ver_not_ready" => s!("Está en la carpeta, pero le falta el Python o CUDA que necesita", "It is in the folder, but the Python or CUDA it needs is missing"),
         "ver_needs" => s!("Se descargan como mucho:", "Download, at most:"),
         "ver_unpack" => s!("Descomprimiendo…", "Unpacking…"),
