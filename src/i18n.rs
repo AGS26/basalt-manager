@@ -779,6 +779,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "unloading" => s!("Liberando el modelo…", "Unloading the model…"),
         "closing" => s!("Cerrando los procesos de Basalt…", "Closing Basalt's processes…"),
         "stopped_ok" => s!("Basalt detenido. VRAM y RAM liberadas.", "Basalt stopped. VRAM and RAM released."),
+        "unload_key_rejected" => s!("Basalt detenido sin liberar el modelo: no aceptó la clave de API. Si atendía solicitudes, se han cortado, y puede que no se haya guardado el perfil de expertos.", "Basalt stopped without unloading the model: it did not accept the API key. Any requests in progress were cut off, and the expert profile may not have been saved."),
         "no_unload" => s!("No se pudo liberar el modelo limpiamente: el perfil de expertos puede no haberse guardado", "Could not unload cleanly: the expert profile may not have been saved"),
         "stop_failed" => s!("No se ha podido detener Basalt", "Could not stop Basalt"),
         "unload_unconfirmed" => s!("Basalt se ha detenido. Magma no pudo confirmar que se liberara el modelo.", "Basalt stopped. Magma couldn't confirm that the model was unloaded."),

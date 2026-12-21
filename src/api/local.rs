@@ -263,6 +263,7 @@ pub(crate) fn unload(listener: &PinnedListener, key: Option<&str>, model: Option
         };
         match response.status.as_u16() {
             200..=299 => Unload::Done,
+            401 | 403 => Unload::KeyRejected,
             409 => Unload::Busy,
             404 | 405 => Unload::NotFound,
             _ => Unload::Failed,

@@ -158,6 +158,7 @@ fn offered(efforts: &[String]) -> Vec<String> {
 #[derive(Debug, PartialEq)]
 pub enum Unload {
     Unverified,
+    KeyRejected,
     Done,
     Busy,
     NotFound,
@@ -579,13 +580,17 @@ mod tests {
         use std::io::Write;
         use std::net::TcpListener;
 
-        for (conflict, code, expected, result) in [
-            (Some(0), "404 Not Found", 0, Unload::Unverified),
-            (Some(1), "404 Not Found", 1, Unload::Unverified),
-            (None, "302 Found", 1, Unload::Failed),
-            (None, "409 Conflict", 1, Unload::Busy),
-            (None, "204 No Content", 1, Unload::Done),
-            (None, "405 Method Not Allowed", 2, Unload::Done),
+        for (conflict, code, fallback, expected, result) in [
+            (Some(0), "404 Not Found", "200 OK", 0, Unload::Unverified),
+            (Some(1), "404 Not Found", "200 OK", 1, Unload::Unverified),
+            (None, "302 Found", "200 OK", 1, Unload::Failed),
+            (None, "401 Unauthorized", "200 OK", 1, Unload::KeyRejected),
+            (None, "403 Forbidden", "200 OK", 1, Unload::KeyRejected),
+            (None, "404 Not Found", "403 Forbidden", 2, Unload::KeyRejected),
+            (None, "500 Internal Server Error", "200 OK", 1, Unload::Failed),
+            (None, "409 Conflict", "200 OK", 1, Unload::Busy),
+            (None, "204 No Content", "200 OK", 1, Unload::Done),
+            (None, "405 Method Not Allowed", "200 OK", 2, Unload::Done),
         ] {
             let socket = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = socket.local_addr().unwrap();
@@ -599,7 +604,7 @@ mod tests {
                 let server = scope.spawn(|| {
                     let mut requests = Vec::new();
                     let mut _late = None;
-                    for status in [code, "200 OK"] {
+                    for status in [code, fallback] {
                         let mut stream = accept_local(&socket);
                         let Some(request) = read_local_request(&stream) else { break };
                         requests.push(request);

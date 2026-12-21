@@ -283,6 +283,7 @@ pub struct StopReport {
     pub foreign: bool,
     pub was_running: bool,
     pub unloaded: bool,
+    pub unload_key_rejected: bool,
     /// It was still loading: there was nothing to unload, nor a profile to save.
     pub loading: bool,
     pub killed: usize,
@@ -402,6 +403,10 @@ fn stop_inner(
                     r.foreign = true;
                     return r;
                 }
+                Unload::KeyRejected => {
+                    r.unload_key_rejected = true;
+                    break;
+                }
                 Unload::Done => {
                     r.unloaded = true;
                     break;
@@ -457,6 +462,9 @@ pub fn stop_summary(r: &StopReport, lang: Lang) -> (bool, String) {
         return (true, t(lang, "still_listening").to_string());
     }
     if !r.unloaded && !r.loading {
+        if r.unload_key_rejected {
+            return (true, t(lang, "unload_key_rejected").to_string());
+        }
         return (
             true,
             format!("{}. {}", t(lang, "stopped_ok"), t(lang, "no_unload")),
@@ -956,6 +964,19 @@ mod tests {
                 assert!((5..=STEP_MAX).contains(&t(lang, key).chars().count()), "{key}");
             }
         }
+    }
+
+    #[test]
+    fn rejected_unload_warns_only_after_stop() {
+        let mut r = StopReport { was_running: true, unload_key_rejected: true, ..Default::default() };
+        for (lang, phrase) in [(Lang::Es, "no aceptó la clave de API"), (Lang::En, "did not accept the API key")] {
+            let (warning, message) = stop_summary(&r, lang);
+            assert!(warning && message.contains(phrase));
+        }
+        r.still_listening = true;
+        assert_eq!(stop_summary(&r, Lang::En).1, t(Lang::En, "still_listening"));
+        r.foreign = true;
+        assert_eq!(stop_summary(&r, Lang::En).1, t(Lang::En, "port_foreign"));
     }
 
     #[test]
