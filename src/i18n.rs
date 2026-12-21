@@ -722,6 +722,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "chat_testing" => s!("Test en marcha: espera a que termine", "A test is running: wait for it to finish"),
         "chat_unreachable" => s!("Basalt no responde en {address}.", "Basalt does not answer at {address}."),
         "chat_unverified" => s!("Magma no pudo verificar que Basalt escucha en {address}. Se ha detenido el envío del chat.", "Magma couldn't verify that Basalt is listening at {address}. It stopped sending the conversation."),
+        "chat_reply_limit" => s!("Se ha detenido la respuesta porque supera los 16 MiB.", "The reply was stopped because it exceeds 16 MiB."),
         "chat_cut" => s!("Se ha cortado la conexión con Basalt antes de terminar.", "The connection to Basalt was lost before it finished."),
         "chat_low_ram" => s!("Basalt ha detenido la respuesta porque casi no queda RAM libre. Cierra otros programas y vuelve a intentarlo, o baja la reserva de RAM en los ajustes.", "Basalt stopped the reply because there is hardly any free RAM left. Close other programs and try again, or lower the RAM reserve in the settings."),
         "chat_too_long" => s!(

@@ -705,6 +705,7 @@ fn explain(problem: &Problem, server: &Server, address: &str) -> String {
     let key = match problem {
         Problem::Unreachable => "chat_unreachable",
         Problem::Unverified => "chat_unverified",
+        Problem::ReplyLimit => "chat_reply_limit",
         Problem::Cut => "chat_cut",
         Problem::LowRam => "chat_low_ram",
         Problem::TooLong => "chat_too_long",
@@ -1545,21 +1546,26 @@ impl ChatView {
         if end.is_ok() {
             self.ctrl.send(Cmd::ChatSucceeded(self.request_generation));
         }
+        let limited = end == Err(Problem::ReplyLimit);
         match end {
             Err(p) => self.problem = Some(explain(&p, &self.server, &self.ctrl.config().base_url())),
             Ok(()) if full => self.problem = Some(explain(&Problem::TooLong, &self.server, "")),
             Ok(()) => {}
         }
-        self.finish();
+        self.finish_reply(limited);
     }
 
     /// Without a word of reply, the question goes back to where it was written, to change it or try again; or the reply
     /// there was before, to its place.
     fn finish(&mut self) {
+        self.finish_reply(false);
+    }
+
+    fn finish_reply(&mut self, limited: bool) {
         let was_running = self.running.take().is_some();
         self.rest = true;
         self.repo_stale = true;
-        if self.messages.last().is_some_and(|m| !m.mine && m.is_empty()) {
+        if self.messages.last().is_some_and(|m| !m.mine && m.is_empty() && (!limited || m.thoughts.is_empty())) {
             self.messages.pop();
             (self.used, self.speed) = (self.used_before, None);
             if self.aside.as_ref().is_some_and(|a| a.draft.is_none()) {
@@ -3144,6 +3150,26 @@ mod tests {
         w.view.finish();
         assert_eq!(w.view.messages.len(), 4);
         assert!(w.view.aside.is_none() && w.view.messages[3].text == "a3");
+    }
+
+    #[test]
+    fn reply_limit_keeps_partial_text_and_thoughts_in_history() {
+        for (lang, text) in [(Lang::En, "accepted"), (Lang::Es, "")] {
+            let mut w = Window::new(Phase::Running);
+            w.view.server.lang = lang;
+            w.view.messages = vec![Message::new(true, "q".into()), Message::default()];
+            let request = Request::demo("prior", text, None);
+            request.look().end = Some(Err(Problem::ReplyLimit));
+            w.view.running = Some(request);
+            w.frame(vec![], Modifiers::NONE);
+            assert!(w.view.running.is_none());
+            assert_eq!(w.view.problem.as_deref(), Some(t(lang, "chat_reply_limit")));
+            assert_eq!(w.view.messages.len(), 2);
+            assert_eq!(w.view.messages[1].thoughts, "prior");
+            assert_eq!(w.view.messages[1].text, text);
+            let (_, saved) = history::load(&w.view.dir, w.view.id.as_ref().unwrap()).unwrap();
+            assert_eq!(saved[1].thoughts, "prior");
+        }
     }
 
     /// A question and its reply, without Basalt.

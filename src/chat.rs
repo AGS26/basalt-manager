@@ -20,6 +20,8 @@ pub enum Problem {
     Unverified,
     /// The connection ended in the middle.
     Cut,
+    /// The decoded reply exceeded the shared limit for all rounds.
+    ReplyLimit,
     /// Basalt stopped the request: hardly any RAM left.
     LowRam,
     /// The conversation does not fit in the context.
@@ -63,6 +65,8 @@ pub struct Reply {
     pub trace: Vec<Value>,
     /// The calls of this round, as they arrive.
     calls: Vec<Call>,
+    /// UTF-8 bytes accepted across all rounds, including calls already dispatched.
+    received: usize,
     /// Name of the request, to ask for the answer now.
     id: String,
     active: Option<Arc<ActiveRound>>,
@@ -124,16 +128,27 @@ impl Reply {
             self.round = Some(Err(Problem::from_text(&api::error_text(data))));
             return true;
         }
+        let piece = |path: &str| api::lookup(&v, path).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let id = piece("id").filter(|_| self.id.is_empty());
+        let thought = piece("choices.0.delta.reasoning_content").or(piece("choices.0.delta.reasoning"));
+        let text = piece("choices.0.delta.content");
+        let calls = api::lookup(&v, "choices.0.delta.tool_calls").and_then(Value::as_array);
+        // Charge a whole event before changing the reply. All rounds share the same budget.
+        let mut fields = [id, thought, text].into_iter().flatten().chain(calls.into_iter().flatten().flat_map(|call| {
+            ["id", "function.name", "function.arguments"].into_iter().filter_map(move |key| api::lookup(call, key).and_then(Value::as_str))
+        }));
+        let Some(total) = fields.try_fold(self.received, |n, s| n.checked_add(s.len())).filter(|&n| n <= MAX_REPLY) else {
+            self.round = Some(Err(Problem::ReplyLimit));
+            return true;
+        };
+        self.received = total;
         let count = |path: &str| api::lookup(&v, path).and_then(Value::as_u64);
         if let (Some(read), Some(total)) = (count("prompt_progress.processed"), count("prompt_progress.total")) {
             self.prompt = Some((read, total));
         }
-        let piece = |path: &str| api::lookup(&v, path).and_then(Value::as_str).filter(|s| !s.is_empty());
-        if let Some(id) = piece("id").filter(|_| self.id.is_empty()) {
+        if let Some(id) = id {
             self.id = id.into();
         }
-        let thought = piece("choices.0.delta.reasoning_content").or(piece("choices.0.delta.reasoning"));
-        let text = piece("choices.0.delta.content");
         if thought.is_some() || text.is_some() {
             self.started.get_or_insert(now);
             self.first.get_or_insert(now);
@@ -145,7 +160,6 @@ impl Reply {
             self.thoughts.push_str(thought.unwrap_or_default());
             self.text.push_str(text.unwrap_or_default());
         }
-        let calls = api::lookup(&v, "choices.0.delta.tool_calls").and_then(Value::as_array);
         for (i, c) in calls.into_iter().flatten().enumerate() {
             self.started.get_or_insert(now);
             self.first.get_or_insert(now);
@@ -437,6 +451,8 @@ fn read(round: Arc<ActiveRound>, body: &str, reply: &Mutex<Reply>, stop: &Atomic
 
 // Basalt sends one data line per event. Allow room for large tool arguments.
 const MAX_EVENT: usize = 4 << 20;
+// Decoded content of one reply, including reasoning and tool calls.
+const MAX_REPLY: usize = 16 << 20;
 
 fn read_stream(mut lines: impl BufRead, reply: &Mutex<Reply>, stop: &AtomicBool, wake: &dyn Fn()) -> Result<(), Problem> {
     let mut line = Vec::new();
@@ -501,6 +517,73 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn reply_limit_accepts_exact_size_and_rejects_the_whole_next_event() {
+        let input = |extra: &str| format!("{}\n{}\ndata: [DONE]\n",
+            piece(r#"{"content":"ñ","reasoning":"日","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{"}}]}"#),
+            piece(&json!({"content":"X","reasoning_content":"Y","tool_calls":[{"index":0,"id":"b","function":{"arguments":"}"}},{"index":1,"id":"c","function":{"name":"list","arguments":format!("{{}}{extra}")}}]}).to_string()));
+        // Only the first reply ID counts. Each call ID counts, even when replacing one.
+        let first = "chatcmpl-1".len() + "ñ日".len() + "a".len() + "read".len() + "{".len();
+        let second = "XY".len() + "b".len() + "}".len() + "c".len() + "list".len() + "{}".len();
+        for extra in ["", "z"] {
+            let r = Mutex::new(Reply { received: MAX_REPLY - first - second, ..Default::default() });
+            let data = input(extra);
+            let result = read_stream(data.as_bytes(), &r, &AtomicBool::new(false), &|| {});
+            let r = r.lock().unwrap();
+            if extra.is_empty() {
+                assert_eq!(result, Ok(()));
+                assert_eq!(r.received, MAX_REPLY);
+                assert_eq!(r.calls.len(), 2);
+            } else {
+                assert_eq!(result, Err(Problem::ReplyLimit));
+                assert_eq!((&*r.text, &*r.thoughts, r.received), ("ñ", "日", MAX_REPLY - second));
+                assert!(r.calls.is_empty() && r.doing.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn reply_limit_spans_tool_rounds_and_resets_for_a_new_question() {
+        let stop = AtomicBool::new(false);
+        let r = Mutex::new(Reply::default());
+        let prose = "A paragraph of text with punctuation, quotes and a line break.\n".repeat(512);
+        let reasoning = "Paso siguiente 日本語 한국어 ไทย Ελληνικά 📝\n".repeat(512);
+        let event = piece(&json!({"content":prose,"reasoning_content":reasoning}).to_string());
+        let data = format!("{}data: [DONE]\n", format!("{event}\n").repeat(32));
+        assert_eq!(read_stream(data.as_bytes(), &r, &stop, &|| {}), Ok(()));
+        let mut reply = r.lock().unwrap();
+        assert_eq!(reply.text, prose.repeat(32));
+        assert_eq!(reply.thoughts, reasoning.repeat(32));
+        assert_eq!(reply.received, "chatcmpl-1".len() + 32 * (prose.len() + reasoning.len()));
+        reply.next_round();
+        drop(reply);
+        for _ in 1..MOST_ROUNDS {
+            let args = json!({"path":"example.md","content":prose.repeat(131072 / prose.len())}).to_string();
+            let call = piece(&json!({"tool_calls":[{"id":"1","function":{"name":"write_file","arguments":args}}]}).to_string());
+            let chunk = format!("{call}\ndata: [DONE]\n");
+            assert_eq!(read_stream(chunk.as_bytes(), &r, &stop, &|| {}), Ok(()));
+            let mut reply = r.lock().unwrap();
+            assert_eq!(reply.calls.pop().unwrap().arguments, args);
+            reply.next_round();
+        }
+        let pending = piece(r#"{"tool_calls":[{"function":{"name":"read","arguments":"{}"}}]}"#);
+        let mut left = MAX_REPLY - r.lock().unwrap().received - "chatcmpl-1".len() - "read".len() - "{}".len();
+        let mut data = String::new();
+        while left > 0 {
+            let n = left.min(1 << 20);
+            data.push_str(&piece(&json!({"content":"a".repeat(n)}).to_string()));
+            data.push('\n');
+            left -= n;
+        }
+        data.push_str(&format!("{pending}\n"));
+        data.push_str(&piece(r#"{"content":"!"}"#));
+        data.push_str("\ndata: [DONE]\n");
+        assert_eq!(read_stream(data.as_bytes(), &r, &stop, &|| {}), Err(Problem::ReplyLimit));
+        assert_eq!(r.lock().unwrap().received, MAX_REPLY);
+        assert!(r.lock().unwrap().calls.is_empty());
+        assert_eq!(read_stream(data.as_bytes(), &Mutex::new(Reply::default()), &stop, &|| {}), Ok(()));
+    }
 
     fn piece(delta: &str) -> String {
         format!(r#"data: {{"id": "chatcmpl-1", "choices": [{{"index": 0, "delta": {delta}, "finish_reason": null}}]}}"#)
@@ -713,7 +796,31 @@ mod tests {
         let next = Said { mine: false, text: reply.text.clone(), files: vec![], trace: reply.trace.clone() };
         assert_eq!(next.to_json().unwrap().len(), 6);
         drop(reply);
+        reply_limit_stops_pending_edits(&dir);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Reuse the folder and listener isolation of working_in_a_folder.
+    fn reply_limit_stops_pending_edits(root: &std::path::Path) {
+        let folder = Folder::open(&root.join("project"), true, root.join("copies"), &[]).ok().unwrap();
+        let change = |old: &str, new: &str| piece(&json!({"tool_calls":[{"id":"c1","function":{"name":"replace",
+            "arguments":json!({"path":"a.txt","old":old,"new":new}).to_string()}}]}).to_string());
+        let first = piece(&json!({"reasoning_content":"r".repeat(2048)}).to_string()) + "\n" + &change("two", "second");
+        // This round fits on its own. The previous reasoning pushes it over the limit.
+        let mut last = change("second", "third") + "\n";
+        let chunk = piece(&json!({"content":"t".repeat(1 << 20)}).to_string()) + "\n";
+        last.push_str(&chunk.repeat(15));
+        last.push_str(&piece(&json!({"content":"u".repeat((1 << 20) - 512)}).to_string()));
+        let (cfg, served) = server_of_rounds(vec![first, last]);
+        let request = ask(&cfg, Ask { folder: Some(folder), ..plain(said(&["edit"])) }, || {});
+        assert_eq!(wait(&request), Err(Problem::ReplyLimit));
+        assert_eq!(served.join().unwrap().len(), 2);
+        let r = request.look();
+        assert_eq!(r.text.len(), 15 << 20);
+        assert!(r.calls.is_empty() && r.doing.is_none());
+        assert_eq!(r.steps.len(), 1);
+        assert!(!r.steps[0].failed, "{}", r.steps[0].detail);
+        assert_eq!(std::fs::read_to_string(root.join("project/a.txt")).unwrap(), "second\n");
     }
 
     #[test]
