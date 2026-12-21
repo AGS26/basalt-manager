@@ -840,6 +840,14 @@ impl Config {
         arg_values(&self.extra_args, "--api-key").any(|k| !k.is_empty())
     }
 
+    /// The latest measurement may belong to another release after a version switch.
+    pub fn test_for_release(&self, release: &str) -> Option<&AutoRec> {
+        let matches = |r: &&AutoRec| r.source == "test" && !r.values.is_empty() && r.basalt_version.as_deref() == Some(release);
+        self.auto.as_ref().filter(matches).or_else(|| {
+            self.test_history.get(&file_name(&self.model))?.iter().find(matches)
+        })
+    }
+
     /// Save a successful measurement for the model that ran it. Only show results for the current model.
     pub fn record_test(&mut self, model: &str, rec: AutoRec) -> bool {
         let name = file_name(model);

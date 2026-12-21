@@ -821,11 +821,17 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "test_cancelled" => s!("Test cancelado", "Test cancelled"),
         "test_all_failed" => s!("Ninguna combinación funcionó", "No combination worked"),
         "test_hint" => s!(
-            "Arranca Basalt con varias combinaciones de drafter y caché KV, mide la velocidad de cada una y guarda la mejor como recomendación para el ajuste automático (la primera se repite, porque se mide con la caché del sistema aún fría). Si te sobra RAM, prueba también la tabla n-gram en ella. Las demás opciones de memoria no se miden: las calcula el ajuste automático. Tarda unos 4–5 min. Basalt tiene que estar detenido.",
-            "Starts Basalt with several drafter and KV cache combinations, measures each one's speed and saves the best as the recommendation for the automatic settings (the first is repeated, since it runs with a cold system cache). With RAM to spare, it also tries the n-gram table there. The other memory options are not measured: the automatic settings calculate them. Takes about 4–5 min. Basalt must be stopped."
+            "Arranca Basalt con varias combinaciones de drafter y caché KV, mide la velocidad de cada una y guarda la mejor para este modelo y esta versión de Basalt (la primera se repite, porque se mide con la caché del sistema aún fría). Si te sobra RAM, prueba también la tabla n-gram en ella. Las demás opciones de memoria no se miden: las calcula el ajuste automático. Tarda unos 4–5 min. Basalt tiene que estar detenido.",
+            "Starts Basalt with several drafter and KV cache combinations, measures each one's speed and saves the best for this model and Basalt version (the first is repeated, since it runs with a cold system cache). With RAM to spare, it also tries the n-gram table there. The other memory options are not measured: the automatic settings calculate them. Takes about 4–5 min. Basalt must be stopped."
         ),
         // window with the results
         "results_title" => s!("Resultados del test", "Test results"),
+        "results_basalt" => s!("Basalt {}", "Basalt {}"),
+        "results_unknown_version" => s!("Versión de Basalt desconocida", "Unknown Basalt version"),
+        "results_read_only" => s!(
+            "Solo consulta. No se ha podido confirmar que este test corresponda a la versión de Basalt elegida.",
+            "View only. Magma could not confirm that this test matches the selected Basalt version."
+        ),
         "results_context" => s!("contexto", "context"),
         "results_mean" => s!("media", "mean"),
         "results_code" => s!("código", "code"),
@@ -851,7 +857,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "results_apply" => s!("Aplicar recomendados", "Apply recommended"),
         "test_needs_stop" => s!("Detén Basalt antes de lanzar el test", "Stop Basalt before running the test"),
         "auto_hint_hw" => s!("Recomendación estimada por hardware", "Recommendation estimated from hardware"),
-        "auto_hint_test" => s!("Recomendación medida por el test", "Recommendation measured by the test"),
+        "auto_hint_test" => s!("Recomendación del test con {}", "Recommendation from the test with {}"),
         "auto_hint_none" => s!("Aún no hay recomendación", "No recommendation yet"),
         "menu_limit" => s!("Límite de {}", "{} limit"),
         // settings view

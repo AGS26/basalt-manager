@@ -56,6 +56,8 @@ pub struct Snapshot {
     /// (is error, text)
     pub message: Option<(bool, String)>,
     pub probe: Option<ProbeResult>,
+    /// The UI can select another installation before the worker receives SetConfig.
+    pub probe_install: (String, String),
     pub probing: bool,
     pub problems: Vec<String>,
     pub log_path: Option<PathBuf>,
@@ -96,6 +98,13 @@ pub struct Snapshot {
 const SECOND_CLICK: Duration = Duration::from_secs(2);
 
 impl Snapshot {
+    pub fn probed_release(&self, cfg: &Config) -> Option<String> {
+        if self.probing || self.probe_install.0 != cfg.basalt_dir || self.probe_install.1 != cfg.executable {
+            return None;
+        }
+        self.probe.as_ref()?.release()
+    }
+
     /// The start was asked for a moment ago: a click now is not for stopping it.
     pub fn just_asked(&self) -> bool {
         self.asked_at.is_some_and(|t| t.elapsed() < SECOND_CLICK)
@@ -484,6 +493,7 @@ impl Worker {
         self.update(|s| {
             s.pack = pack;
             s.probe = Some(p);
+            s.probe_install = (cfg.basalt_dir, cfg.executable);
             s.problems = problems;
             s.probing = false;
         });

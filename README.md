@@ -187,8 +187,12 @@ the preferred one wins, that is, `int8` over `nvfp4` (more precise) and DFlash 2
 combination can vary by that much between two runs, so a smaller difference means nothing.
 
 **What you get.** A window with the speed of each combination, the reason for the recommendation and the settings that would
-change, to apply them or close it without changes. The recommendation is also kept for the **Automatic settings** button;
-`Magma.exe --results` shows the last results again.
+change, to apply them or close it without changes. **Automatic settings** uses the test for the selected model and
+detected Basalt version, even when you switch back to an older release. Without a match it estimates settings from
+the hardware. Switching versions alone does not apply the recommendation.
+
+`Magma.exe --results` shows the matching test. If the versions differ or either version is unknown, the latest test
+for that model is available for viewing only.
 
 **What it does not measure.** Answer quality, the speed of reading long prompts, long conversations or several requests at
 once. The free memory matters too: close what you do not usually have open, and repeat the test if you change the model,
@@ -316,7 +320,7 @@ Magma.exe install [X.Y.Z]     installs that version of Basalt, or the latest one
 Magma.exe use X.Y.Z           changes to a version that is installed
 Magma.exe --settings [tab]    opens the window on Settings (basalt | chat | app | install)
 Magma.exe --chat              opens the chat as soon as Basalt is running
-Magma.exe --results           opens the window with the results of the last test
+Magma.exe --results           shows the matching test or the latest results for this model
 Magma.exe --models            opens the window with the models to download
 Magma.exe --setup             opens the window of the first installation
 Magma.exe --versions          opens the window with the versions of Magma and Basalt

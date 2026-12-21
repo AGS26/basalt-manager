@@ -25,7 +25,27 @@ fn same(o: &LaunchOption, a: &str, b: &str) -> bool {
     full(a) == full(b)
 }
 
+pub(super) struct Preview<'a> {
+    pub rec: &'a AutoRec,
+    /// Only a test of the selected release can be applied.
+    pub values: Option<BTreeMap<String, String>>,
+}
+
 impl BasaltApp {
+    pub(super) fn test_version(&self, rec: &AutoRec) -> String {
+        match &rec.basalt_version {
+            Some(v) => self.t("results_basalt").replace("{}", v),
+            None => self.t("results_unknown_version").into(),
+        }
+    }
+
+    pub(super) fn result_preview(&self, snap: &Snapshot) -> Option<Preview<'_>> {
+        let measured = self.matching_test(snap);
+        let rec = measured.or(self.cfg.auto.as_ref()).filter(|r| !r.results.is_empty())?;
+        let values = measured.map(|_| self.auto_values(snap).0);
+        Some(Preview { rec, values })
+    }
+
     pub(super) fn open_results(&mut self) {
         self.results = Some(OwnWindow::new(WIDTH, 420.0));
     }
@@ -33,21 +53,21 @@ impl BasaltApp {
     /// Own window, beside the main one. Drawn while `self.results` is set.
     pub(super) fn results_window(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         let Some(mut window) = self.results.take() else { return };
-        let Some(rec) = self.cfg.auto.clone().filter(|r| !r.results.is_empty()) else { return };
+        let Some(preview) = self.result_preview(snap) else { return };
         let mut choice = None;
-        if window.show(ctx, "test-results", t(self.lang, "results_title"), |ui| choice = self.results_content(ui, &rec, snap)) {
+        if window.show(ctx, "test-results", t(self.lang, "results_title"), |ui| choice = self.results_content(ui, &preview, snap)) {
             choice = Some(false);
         }
         match choice {
             None => self.results = Some(window),
             Some(apply) => {
-                if apply {
-                    let values = self.auto_values(snap).0;
+                let values = preview.values.filter(|_| apply);
+                let start = std::mem::take(&mut self.then_start);
+                if let Some(values) = values {
                     self.apply_values(&values);
-                }
-                // (the test was asked for when Basalt was going to start)
-                if std::mem::take(&mut self.then_start) && apply {
-                    self.ctrl.send(Cmd::Start);
+                    if start {
+                        self.ctrl.send(Cmd::Start);
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -56,13 +76,14 @@ impl BasaltApp {
 
     /// `--results --snapshot`: the same content in the main window, as egui cannot capture a secondary one.
     pub(super) fn results_in_main(&mut self, ctx: &egui::Context, snap: &Snapshot) {
-        let rec = self.cfg.auto.clone().unwrap_or_default();
+        let Some(preview) = self.result_preview(snap) else { return };
         let frame = egui::Frame::default().fill(bg()).inner_margin(WINDOW_MARGIN);
-        egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.results_content(ui, &rec, snap));
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.results_content(ui, &preview, snap));
     }
 
     /// Returns Some(true) to apply the recommendation and Some(false) to close without changes.
-    fn results_content(&self, ui: &mut egui::Ui, rec: &AutoRec, snap: &Snapshot) -> Option<bool> {
+    fn results_content(&self, ui: &mut egui::Ui, preview: &Preview<'_>, snap: &Snapshot) -> Option<bool> {
+        let rec = preview.rec;
         let lang = self.lang;
         let number = |x: f64, decimals: usize| {
             let s = format!("{x:.decimals$}");
@@ -70,9 +91,9 @@ impl BasaltApp {
         };
         ui.label(RichText::new(t(lang, "results_title")).font(semibold(18.0)).color(fg()));
         let context = self.cfg.option("context").map(|o| self.value_label(o, &o.value)).unwrap_or_default();
-        let model = snap.pack.as_ref().map(|p| p.name.trim_end_matches(".basalt").to_string());
-        let about: Vec<String> =
-            [model, Some(format!("{} {context}", t(lang, "results_context"))), Some(rec.at.clone())].into_iter().flatten().collect();
+        let model = config::file_name(&self.cfg.model);
+        let about = [model.trim_end_matches(".basalt").to_string(), self.test_version(rec),
+            format!("{} {context}", t(lang, "results_context")), rec.at.clone()];
         ui.label(RichText::new(about.join("  ·  ")).size(12.0).color(fg3()));
         ui.add_space(8.0);
 
@@ -148,8 +169,13 @@ impl BasaltApp {
 
         // what applying it would change
         ui.add_space(10.0);
+        let Some(values) = &preview.values else {
+            ui.label(RichText::new(t(lang, "results_read_only")).size(13.0).color(orange()));
+            between(ui);
+            return big_button(ui, t(lang, "results_close"), false, true).clicked().then_some(false);
+        };
         section(ui, t(lang, "results_changes"));
-        let changes = self.changes(&self.auto_values(snap).0);
+        let changes = self.changes(values);
         if changes.is_empty() {
             ui.label(RichText::new(t(lang, "results_no_changes")).size(12.5).color(fg2()));
         }

@@ -3197,12 +3197,17 @@ impl BasaltApp {
         }
     }
 
+    fn matching_test(&self, snap: &Snapshot) -> Option<&config::AutoRec> {
+        self.cfg.test_for_release(&snap.probed_release(&self.cfg)?)
+    }
+
     /// Values Auto would apply and where they come from (test or hardware estimate). The memory options are always
     /// calculated for the machine as it is now, except those the test measured.
     fn auto_values(&self, snap: &Snapshot) -> (std::collections::BTreeMap<String, String>, String) {
         let (mut values, source) = self.auto_base(snap);
         if !values.is_empty() {
-            let memory = crate::recommend::memory_options(&self.cfg, &values, snap.pack.as_ref(), snap.machine.as_ref());
+            let pack = snap.pack.as_ref().filter(|p| p.name == config::file_name(&self.cfg.model));
+            let memory = crate::recommend::memory_options(&self.cfg, &values, pack, snap.machine.as_ref());
             for (key, value) in memory {
                 values.entry(key).or_insert(value);
             }
@@ -3211,12 +3216,7 @@ impl BasaltApp {
     }
 
     fn auto_base(&self, snap: &Snapshot) -> (std::collections::BTreeMap<String, String>, String) {
-        if let Some(rec) = self
-            .cfg
-            .auto
-            .as_ref()
-            .filter(|r| r.source == "test" && !r.values.is_empty())
-        {
+        if let Some(rec) = self.matching_test(snap) {
             // the test does not measure the context: it is clamped to the slider's current limit
             let mut v = rec.values.clone();
             if let (Some(o), Some(ctx)) = (
@@ -3231,7 +3231,7 @@ impl BasaltApp {
             }
             return (
                 v,
-                format!("{} ({})", t(self.lang, "auto_hint_test"), rec.at),
+                format!("{} ({})", self.t("auto_hint_test").replace("{}", &self.test_version(rec)), rec.at),
             );
         }
         match &snap.hw {
@@ -3744,6 +3744,63 @@ mod tests {
             chat_wanted: false,
             was_loading: false,
         }
+    }
+
+    #[test]
+    fn auto_and_results_follow_the_probed_release() {
+        let model = "Qwen4-35B-A3B-NVFP4.basalt";
+        let mut cfg = Config { model: model.into(), ..Default::default() };
+        cfg.set("port", "0".into());
+        let test = |release: &str, kv: &str| config::AutoRec {
+            source: "test".into(),
+            basalt_version: Some(release.into()),
+            values: [("kv".into(), kv.into()), ("context".into(), "99999999".into())].into(),
+            results: vec![config::TestRow { tok_s: Some(50.0), ..Default::default() }],
+            ..Default::default()
+        };
+        cfg.record_test(model, test("0.8.0", "nvfp4"));
+        cfg.record_test(model, test("0.9.0", "int8"));
+        let original = cfg.clone();
+        let mut app = headless(cfg, PathBuf::new());
+        let mut snap = Snapshot { hw: Some(Default::default()), ..Default::default() };
+        let probe = |v: &str| Some(crate::probe::ProbeResult { version: Some(v.into()), ..Default::default() });
+        for (v, kv) in [("0.9.0", "int8"), ("0.8.0", "nvfp4"), ("0.9.0", "int8")] {
+            snap.probe = probe(v);
+            let (values, source) = app.auto_values(&snap);
+            assert_eq!(values["kv"], kv);
+            assert_ne!(values["context"], "99999999");
+            assert!(source.contains(v));
+            let preview = app.result_preview(&snap).unwrap();
+            assert_eq!(preview.rec.basalt_version.as_deref(), Some(v));
+            assert_eq!(preview.values.as_ref(), Some(&values));
+        }
+        assert_eq!(app.cfg, original);
+
+        let fallback = |app: &BasaltApp, snap: &Snapshot| {
+            let (values, source) = app.auto_base(snap);
+            assert_eq!(values, crate::recommend::estimate(&app.cfg, snap.hw.as_ref().unwrap()));
+            assert_eq!(source, app.t("auto_hint_hw"));
+            assert!(app.result_preview(snap).unwrap().values.is_none());
+        };
+        snap.probing = true;
+        fallback(&app, &snap);
+        snap.probing = false;
+        snap.probe_install.0 = "previous".into();
+        fallback(&app, &snap);
+        snap.probe_install = (String::new(), "other".into());
+        fallback(&app, &snap);
+        snap.probe_install = Default::default();
+        for version in [None, probe("unknown"), probe("0.10.0")] {
+            snap.probe = version;
+            fallback(&app, &snap);
+        }
+        snap.probe = probe("0.9.0");
+        app.cfg.auto.as_mut().unwrap().basalt_version = None;
+        fallback(&app, &snap);
+        app.cfg.use_model("other.basalt");
+        snap.probe = probe("0.8.0");
+        assert!(app.matching_test(&snap).is_none());
+        assert!(app.result_preview(&snap).is_none());
     }
 
     /// What the main window does with each snapshot about a change that waits for a stop.
