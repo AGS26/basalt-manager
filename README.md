@@ -162,6 +162,12 @@ progress bar.
 The first time you start a model, Magma offers the test, with the free RAM there is: close what you will not use while Basalt is open. You can run it, start
 without it, or cancel. After that test, the results let you apply them and start in one step.
 
+When you start that model with a different Basalt version, Magma offers the test again if there are settings to
+compare. **Start without it** skips the offer for that model and version. Cancelling leaves the choice open.
+Returning to a version with a saved test or a previous skip does not prompt again. If changing versions restarts
+Basalt, the question waits until your next manual start. For models used before version tracking, Magma takes
+the first detected release as a starting point without assigning it to old results.
+
 **What it compares.** On Qwen4, four combinations: drafter (DFlash 2 or MTP) × KV cache (`int8` or `nvfp4`). Models
 without those options are compared with the KV formats they have. Everything else stays as
 in your settings, except the memory options, which are set to the calculated ones so that a leftover value does not spoil
@@ -299,6 +305,7 @@ executable is the AppImage, so `portable.txt` goes beside it. See
 | `autotest` | What the test combines (`vary`), what it then tries one by one on the winner (`then`) and the tie margin (`tie_percent`) |
 | `auto` | The current recommendation, including `basalt_version` when the test detected a release (written by the app) |
 | `test_history` | Previous test recommendations by model file name, one per other Basalt release, plus the first unversioned result if present (written by the app) |
+| `test_skips` | Basalt versions that need no further offer for each model, including skipped tests, setup and the initial release for existing models |
 | `memory` | What real starts taught the memory estimate, per model (written by the app) |
 | `models_dir` | Folder for the downloaded models (empty = that of the current model) |
 | `models` | Settings of the models used before, which come back with them (written by the app) |

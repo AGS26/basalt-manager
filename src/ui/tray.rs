@@ -16,7 +16,7 @@ pub use self::windows::*;
 
 /// "Quit and stop Basalt" requested from the tray: the window sees it on its next update.
 pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
-/// Start a model for the first time, for which there is a question in the window.
+/// The UI (or Linux tray loop) checks the selected model and release before starting.
 pub static START_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// The same for opening the chat.
 pub static CHAT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -55,23 +55,21 @@ enum Then {
 }
 
 fn obey(ctrl: &Controller, order: Order) -> Then {
-    let cfg = ctrl.config();
     let snap = ctrl.snapshot();
     match order {
         Order::StartStop => match snap.phase {
             // nothing here may stop a server that Magma could not verify and did not start
             _ if snap.foreign() => {}
             Phase::Running | Phase::Starting | Phase::Idle => ctrl.send(Cmd::Stop),
-            Phase::Stopped | Phase::Error if cfg.is_new(&cfg.model) => START_REQUESTED.store(true, Ordering::SeqCst),
-            Phase::Stopped | Phase::Error => ctrl.send(Cmd::Start),
+            Phase::Stopped | Phase::Error => START_REQUESTED.store(true, Ordering::SeqCst),
             Phase::Stopping | Phase::Testing => {}
         },
         Order::Chat => CHAT_REQUESTED.store(true, Ordering::SeqCst),
         Order::Web => {
-            platform::open(&format!("{}/", cfg.base_url()));
+            platform::open(&format!("{}/", ctrl.config().base_url()));
         }
         Order::Copy => {
-            platform::copy_text(&format!("{}/v1", cfg.shared_url()));
+            platform::copy_text(&format!("{}/v1", ctrl.config().shared_url()));
         }
         Order::Quit => {
             let then = quit(stops_on_quit(&snap), UNSAVED.load(Ordering::SeqCst));
@@ -151,6 +149,8 @@ mod tests {
         assert!(!look.tip.contains('\n') && look.start_stop.1 && !look.chat.1, "{look:?}");
         assert_eq!(look.start_stop.0, t(cur_lang(), "start"));
         assert_eq!(look.quit, t(cur_lang(), "tray_quit"));
+        assert_eq!(obey(&ctrl, Order::StartStop), Then::Nothing);
+        assert!(START_REQUESTED.swap(false, Ordering::SeqCst), "resolve the offer before sending Start");
         assert_eq!(obey(&ctrl, Order::Chat), Then::Nothing);
         assert!(CHAT_REQUESTED.swap(false, Ordering::SeqCst), "the window opens it");
         // what has to be asked or stopped first needs the window

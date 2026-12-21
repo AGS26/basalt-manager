@@ -98,11 +98,28 @@ pub struct Snapshot {
 const SECOND_CLICK: Duration = Duration::from_secs(2);
 
 impl Snapshot {
+    pub fn probe_pending(&self, cfg: &Config) -> bool {
+        self.probing || self.probe.is_none() || self.probe_install.0 != cfg.basalt_dir || self.probe_install.1 != cfg.executable
+    }
+
     pub fn probed_release(&self, cfg: &Config) -> Option<String> {
-        if self.probing || self.probe_install.0 != cfg.basalt_dir || self.probe_install.1 != cfg.executable {
+        if self.probe_pending(cfg) {
             return None;
         }
         self.probe.as_ref()?.release()
+    }
+
+    /// Shared by the main window, model changes and tray-only starts.
+    pub fn offers_test(&self, cfg: &Config, path: &str) -> bool {
+        if !cfg.is_new(path) && !self.probed_release(cfg).is_some_and(|v| cfg.offer_retest(path, &v)) {
+            return false;
+        }
+        if path.trim() == cfg.model.trim() {
+            return crate::autotest::combos(cfg).len() > 1;
+        }
+        let mut other = cfg.clone();
+        other.use_model(path);
+        crate::autotest::combos(&other).len() > 1
     }
 
     /// The start was asked for a moment ago: a click now is not for stopping it.

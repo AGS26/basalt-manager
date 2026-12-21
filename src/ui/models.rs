@@ -578,8 +578,8 @@ impl BasaltApp {
         if snap.phase.active() && !up {
             return; // starting, stopping or testing
         }
-        if up && self.asks_first(path) {
-            return self.ask_first(first::First::Another(path.into()));
+        if up && snap.offers_test(&self.cfg, path) {
+            return self.ask_first(first::First::Another(path.into()), snap);
         }
         if up {
             return self.stop_then(Change::Model(path.into(), pack.cloned()), snap);

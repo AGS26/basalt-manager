@@ -52,6 +52,9 @@ pub struct Config {
     /// Earlier measurements by model file name. The latest stays in auto for older readers.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub test_history: std::collections::BTreeMap<String, Vec<AutoRec>>,
+    /// Releases already offered or silently adopted for a previously used model. Never a measurement.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub test_skips: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// What real starts taught the memory estimate, per model file name (written by the app).
     pub memory: std::collections::BTreeMap<String, crate::memory::Learned>,
     /// Models that were started without the test that is offered the first time, per file name.
@@ -537,6 +540,7 @@ impl Default for Config {
             autotest: AutotestCfg::default(),
             auto: None,
             test_history: Default::default(),
+            test_skips: Default::default(),
             memory: Default::default(),
             started: Default::default(),
             models_dir: String::new(),
@@ -878,11 +882,51 @@ impl Config {
         current
     }
 
+    pub fn model_test(&self, name: &str) -> Option<&AutoRec> {
+        let auto = if name == file_name(&self.model) { self.auto.as_ref() } else { self.models.get(name)?.auto.as_ref() };
+        auto.filter(|r| r.source == "test")
+    }
+
+    fn measured_releases<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
+        self.model_test(name).into_iter().chain(self.test_history.get(name).into_iter().flatten())
+            .filter_map(|r| r.basalt_version.as_deref())
+    }
+
+    /// Adopt the first detected release for all old models, including those not currently selected.
+    pub fn baseline_tests(&mut self, release: &str) -> bool {
+        let current = file_name(&self.model);
+        let names = self.started.iter().chain(self.memory.keys()).chain(self.models.keys()).chain([&current]);
+        let mut changed = false;
+        for name in names {
+            if !self.is_new(name) && !self.test_skips.contains_key(name) && self.measured_releases(name).next().is_none() {
+                self.test_skips.insert(name.clone(), [release.to_owned()].into());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// A known model needs a repeat offer only when there is a previous release to compare with.
+    pub fn offer_retest(&self, path: &str, release: &str) -> bool {
+        let name = file_name(path);
+        let skipped = self.test_skips.get(&name);
+        if skipped.is_some_and(|s| s.contains(release)) {
+            return false;
+        }
+        let mut known = skipped.is_some_and(|s| !s.is_empty());
+        for measured in self.measured_releases(&name) {
+            if measured == release {
+                return false;
+            }
+            known = true;
+        }
+        known
+    }
+
     /// Nothing is known of that model in this computer: it has not started, its first start was not decided, and it has no test.
     pub fn is_new(&self, path: &str) -> bool {
         let name = file_name(path);
-        let auto = if name == file_name(&self.model) { self.auto.as_ref() } else { self.models.get(&name).and_then(|m| m.auto.as_ref()) };
-        !name.is_empty() && !self.started.contains(&name) && !self.memory.contains_key(&name) && auto.is_none_or(|a| a.source != "test")
+        !name.is_empty() && !self.started.contains(&name) && !self.memory.contains_key(&name) && self.model_test(&name).is_none()
     }
 
     /// API key clients must send, if one is configured (`--api-key-file`: first line of the file, or `--api-key`).
@@ -1570,6 +1614,31 @@ mod tests {
         assert_eq!(arg_value(&args, "--gpu-mode"), None);
         assert_ne!(arg_value(&args, "--kv"), Some("k8v4"));
         assert!(skipped.contains(&"gpu_mode".to_string()), "{skipped:?}");
+    }
+
+    #[test]
+    fn legacy_models_get_one_silent_baseline_without_relabeling_tests() {
+        let mut c = cfg();
+        c.started.insert("skipped.basalt".into());
+        c.memory.insert("learned.basalt".into(), Default::default());
+        c.auto = Some(AutoRec { source: "test".into(), ..Default::default() });
+        c.use_model("unused.basalt");
+        c.use_model("active.basalt");
+        c.record_test("active.basalt", AutoRec {
+            source: "test".into(), basalt_version: Some("0.8.0".into()), ..Default::default()
+        });
+        assert!(c.baseline_tests("0.9.0"));
+        let mut c: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(!c.baseline_tests("0.10.0"));
+        assert_eq!(c.test_skips.len(), 3);
+        for name in ["skipped.basalt", "learned.basalt", "m.basalt"] {
+            assert!(!c.offer_retest(name, "0.9.0"));
+            assert!(c.offer_retest(name, "0.10.0"));
+        }
+        assert_eq!(c.model_test("m.basalt").unwrap().basalt_version, None);
+        assert!(c.is_new("unused.basalt"));
+        assert!(c.offer_retest("active.basalt", "0.9.0"));
+        assert!(!c.offer_retest("active.basalt", "0.8.0"));
     }
 
     #[test]

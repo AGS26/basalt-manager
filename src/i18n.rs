@@ -1085,6 +1085,19 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "models_switch" => s!("Cambiar", "Change"),
         "models_switch_ask" => s!("Basalt se reiniciará con él. Si está respondiendo, la respuesta se cortará.", "Basalt will restart with it. If it is answering, the reply will be cut short."),
         "first_title" => s!("Primera vez con {}", "First time with {}"),
+        "retest_title" => s!("Test con Basalt {}", "Test with Basalt {}"),
+        "retest_last" => s!(
+            "El último test de {model} se hizo con Basalt {version}.",
+            "The last test of {model} used Basalt {version}."
+        ),
+        "retest_model" => s!(
+            "No hay un test guardado de {model} para esta versión.",
+            "There’s no saved test for {model} with this version."
+        ),
+        "retest_text" => s!(
+            "Otros ajustes podrían ir mejor ahora. Te recomendamos hacer el test. Tarda unos 5 minutos y puedes cancelarlo. Si eliges «Iniciar sin test», no volveremos a preguntarte por este modelo con esta versión.",
+            "Other settings may be faster now. We recommend running the test. It takes about 5 minutes and you can cancel it. If you choose “Start without it”, we won’t ask again for this model with this version."
+        ),
         "first_text" => s!(
             "Antes de iniciarlo puedes hacer un test: prueba varias combinaciones de ajustes en este equipo y recomienda la más rápida. Tarda unos 5 minutos y se puede cancelar.",
             "Before starting it you can run a test: it tries several combinations of settings on this computer and recommends the fastest one. It takes about 5 minutes, and you can cancel it."

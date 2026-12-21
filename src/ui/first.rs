@@ -1,5 +1,4 @@
-//! The first time that Basalt is going to start with a model: a test before, starting without it, or neither. Every way of starting
-//! it comes through here (`start`, `change_model`, `use_from_chat`), and nothing is stopped nor changed until there is an answer.
+//! Offer a test for a new model or another Basalt release, before stopping or changing anything.
 //! Part of app.rs (it uses its state).
 
 use super::*;
@@ -18,28 +17,19 @@ pub(super) enum First {
 impl BasaltApp {
     /// Starts Basalt with the model there is, or asks first.
     pub(super) fn start(&mut self, snap: &Snapshot) {
-        let path = self.cfg.model.clone();
+        if snap.phase.active() || snap.foreign() || self.quitting {
+            return;
+        }
         // (with something missing it will not start: what it is has to be said)
-        if snap.problems.is_empty() && self.asks_first(&path) {
-            self.ask_first(First::Chosen);
+        if snap.problems.is_empty() && snap.offers_test(&self.cfg, &self.cfg.model) {
+            self.ask_first(First::Chosen, snap);
         } else {
             self.ctrl.send(Cmd::Start);
         }
     }
 
-    /// Basalt has never started with that model here, and a test would have something to compare.
-    pub(super) fn asks_first(&self, path: &str) -> bool {
-        self.cfg.is_new(path) && {
-            let mut cfg = self.cfg.clone();
-            if path.trim() != cfg.model.trim() {
-                cfg.use_model(path);
-            }
-            crate::autotest::combos(&cfg).len() > 1
-        }
-    }
-
-    pub(super) fn ask_first(&mut self, first: First) {
-        self.first = Some(first);
+    pub(super) fn ask_first(&mut self, first: First, snap: &Snapshot) {
+        self.first = Some((first, snap.probed_release(&self.cfg)));
         // it may have been asked for in the tray, in the chat or in the window of the models
         if let Some(h) = self.hwnd {
             platform::show_window(h);
@@ -48,10 +38,10 @@ impl BasaltApp {
     }
 
     pub(super) fn first_window(&mut self, ctx: &egui::Context, snap: &Snapshot) {
-        let Some(first) = self.first.clone() else { return };
+        let Some((first, release)) = self.first.clone() else { return };
         let up = matches!(snap.phase, Phase::Running | Phase::Idle);
         // something else started, or stopped, it meanwhile
-        if snap.phase.active() && (!up || matches!(first, First::Chosen)) {
+        if release != snap.probed_release(&self.cfg) || snap.phase.active() && (!up || matches!(first, First::Chosen)) {
             self.first = None;
             return;
         }
@@ -59,7 +49,19 @@ impl BasaltApp {
             First::Chosen => &self.cfg.model,
             First::Another(path) | First::Chat(path, _) => path,
         };
-        let name = config::file_name(path).trim_end_matches(".basalt").to_string();
+        let file = config::file_name(path);
+        let name = file.trim_end_matches(".basalt");
+        let repeat = release.as_deref().filter(|v| self.cfg.offer_retest(path, v));
+        let (title, body) = match repeat {
+            Some(v) => {
+                let intro = match self.cfg.model_test(&file).and_then(|r| r.basalt_version.as_deref()) {
+                    Some(old) => self.t("retest_last").replace("{version}", old),
+                    None => self.t("retest_model").to_string(),
+                };
+                (self.t("retest_title").replace("{}", v), format!("{} {}", intro.replace("{model}", name), self.t("retest_text")))
+            }
+            None => (self.t("first_title").replace("{}", name), self.t("first_text").to_string()),
+        };
         let lang = self.lang;
         let gb = |x: f64| models::decimal(lang, x);
         let mut answer = None;
@@ -67,9 +69,9 @@ impl BasaltApp {
             ui.set_width((ctx.screen_rect().width() - 2.0 * (BETWEEN + 20.0)).min(380.0));
             ui.spacing_mut().item_spacing.y = 0.0;
             let text = |ui: &mut egui::Ui, text: &str, color: Color32| ui.add(egui::Label::new(RichText::new(text).size(13.0).color(color)).wrap());
-            ui.add(egui::Label::new(RichText::new(self.t("first_title").replace("{}", &name)).font(semibold(16.0)).color(fg())).wrap());
+            ui.add(egui::Label::new(RichText::new(title).font(semibold(16.0)).color(fg())).wrap());
             ui.add_space(8.0);
-            text(ui, self.t("first_text"), fg2());
+            text(ui, &body, fg2());
             ui.add_space(10.0);
             text(ui, self.t("first_close_apps"), fg());
             if let Some((total, free)) = crate::controller::ram_gib() {
@@ -129,7 +131,11 @@ impl BasaltApp {
         if test {
             self.ctrl.send(Cmd::Test); // (cancelled or without results, it is asked again)
         } else {
-            self.cfg.started.insert(config::file_name(&self.cfg.model).to_string());
+            let name = config::file_name(&self.cfg.model);
+            if let Some(release) = snap.probed_release(&self.cfg) {
+                self.cfg.test_skips.entry(name.clone()).or_default().insert(release);
+            }
+            self.cfg.started.insert(name);
             self.save();
             self.ctrl.send(Cmd::Start);
         }

@@ -245,8 +245,9 @@ pub struct BasaltApp {
     downloading: Option<PathBuf>,
     /// Model chosen while Basalt runs, waiting for a yes to start again with it.
     switching: Option<String>,
-    /// What waits for the question of the first start with a model.
-    first: Option<first::First>,
+    /// Pending test offer and the release it refers to.
+    first: Option<(first::First, Option<String>)>,
+    baseline_pending: bool,
     /// What waits for Basalt to stop.
     after_stop: Option<AfterStop>,
     /// The test was chosen there: Basalt starts when its results are seen.
@@ -450,6 +451,7 @@ impl BasaltApp {
             downloading: None,
             switching: None,
             first: None,
+            baseline_pending: true,
             after_stop: None,
             then_start: cfg!(debug_assertions) && show_results && std::env::var_os("MAGMA_FIRST_DEMO").is_some(),
             best_context: None,
@@ -1622,6 +1624,14 @@ impl eframe::App for BasaltApp {
         super::pace(ctx);
         self.follow_theme(ctx, frame);
         let snap = self.ctrl.snapshot();
+        if self.baseline_pending {
+            if let Some(release) = snap.probed_release(&self.cfg) {
+                self.baseline_pending = false;
+                if self.cfg.baseline_tests(&release) {
+                    self.save();
+                }
+            }
+        }
         // (what it has just asked for is seen at once: no "stopped" between the stop and the start of a change)
         let snap = if self.settle_change(&snap) { self.ctrl.snapshot() } else { snap };
         debug_log_pointer(ctx);
@@ -1662,7 +1672,7 @@ impl eframe::App for BasaltApp {
         if super::tray::QUIT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.quitting = !self.unsaved_file(ctx, &snap);
         }
-        if super::tray::START_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) && !snap.phase.active() {
+        if !snap.probe_pending(&self.cfg) && super::tray::START_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.start(&snap);
         }
         self.chat_wanted |= super::tray::CHAT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -1799,7 +1809,11 @@ impl BasaltApp {
             ctx.request_repaint_of(chat_window::id());
         }
         let effort = std::mem::take(&mut view.effort_changed).then(|| view.effort.clone());
-        let wants = view.wants.take();
+        let wants = if !view.closed && snap.probe_pending(&self.cfg) && matches!(view.wants, Some(chat_window::Want::Use(..) | chat_window::Want::Start)) {
+            None // keep the request until the selected installation has been checked
+        } else {
+            view.wants.take()
+        };
         if std::mem::take(&mut view.rest) || view.closed {
             self.free_memory_at = Some(Instant::now() + Duration::from_secs(2));
         }
@@ -1876,8 +1890,8 @@ impl BasaltApp {
         if snap.phase.active() && !up {
             return; // starting, stopping or testing
         }
-        if self.asks_first(path) {
-            return self.ask_first(first::First::Chat(path.into(), context));
+        if snap.offers_test(&self.cfg, path) {
+            return self.ask_first(first::First::Chat(path.into(), context), snap);
         }
         if up {
             return self.stop_then(Change::Chat(path.into(), context), snap);
@@ -2448,7 +2462,7 @@ impl BasaltApp {
             combo.response.on_hover_text(tip);
         });
         if let Some(path) = chosen {
-            if snap.phase.active() && !self.asks_first(&path) {
+            if snap.phase.active() && !snap.offers_test(&self.cfg, &path) {
                 self.switching = Some(path); // asks first
             } else {
                 let pack = crate::memory::read_pack(std::path::Path::new(&path));
@@ -2543,7 +2557,7 @@ impl BasaltApp {
             return;
         }
         let (text, primary, enabled) = match snap.phase {
-            Phase::Stopped | Phase::Error => (self.t("start"), true, !snap.probing),
+            Phase::Stopped | Phase::Error => (self.t("start"), true, !snap.probe_pending(&self.cfg)),
             Phase::Starting | Phase::Running | Phase::Idle => (self.t("stop"), false, true),
             Phase::Stopping | Phase::Testing => (self.t("stopping_btn"), false, false),
         };
@@ -3253,7 +3267,10 @@ impl BasaltApp {
         #[cfg(debug_assertions)]
         if self.snapshot.is_some() {
             // MAGMA_FIRST_DEMO=chosen, or the path of another model
-            self.first = std::env::var("MAGMA_FIRST_DEMO").ok().map(|d| if d == "chosen" { first::First::Chosen } else { first::First::Another(d) });
+            self.first = std::env::var("MAGMA_FIRST_DEMO").ok().map(|d| {
+                let first = if d == "chosen" { first::First::Chosen } else { first::First::Another(d) };
+                (first, snap.probed_release(&self.cfg))
+            });
         }
         self.first_window(ctx, snap);
         // another model was chosen with Basalt running
@@ -3711,6 +3728,7 @@ mod tests {
             downloading: None,
             switching: None,
             first: None,
+            baseline_pending: true,
             after_stop: None,
             then_start: false,
             best_context: None,
@@ -3919,14 +3937,68 @@ mod tests {
     }
 
     #[test]
+    fn test_offers_follow_the_model_and_only_completed_decisions() {
+        let model = "Qwen4-35B-A3B-NVFP4.basalt";
+        let mut cfg = Config { model: model.into(), ..Default::default() };
+        let mut snap = Snapshot::default();
+        assert!(snap.offers_test(&cfg, model), "new model");
+        cfg.started.insert(model.into());
+        cfg.baseline_tests("0.8.0");
+        assert!(!snap.offers_test(&cfg, model), "unknown version");
+        let release = |v: &str| Some(crate::probe::ProbeResult { version: Some(v.into()), ..Default::default() });
+        snap.probe = release("0.9.0");
+        assert!(snap.offers_test(&cfg, model));
+        snap.probing = true;
+        assert!(!snap.offers_test(&cfg, model));
+        snap.probing = false;
+        cfg.record_test(model, config::AutoRec { source: "test".into(), basalt_version: Some("0.9.0".into()), ..Default::default() });
+        assert!(!snap.offers_test(&cfg, model));
+        cfg.record_test(model, config::AutoRec { source: "test".into(), basalt_version: Some("0.10.0".into()), ..Default::default() });
+        assert!(!snap.offers_test(&cfg, model), "older measurement retained");
+        cfg.use_model("other.basalt");
+        assert!(!snap.offers_test(&cfg, model), "the destination model has a test");
+        snap.probe = release("0.11.0");
+        assert!(snap.offers_test(&cfg, model));
+        cfg.autotest.vary.truncate(1);
+        cfg.autotest.vary[0].values.truncate(1);
+        assert!(!snap.offers_test(&cfg, model), "nothing to compare");
+    }
+
+    #[test]
+    fn starting_without_a_test_remembers_only_the_offered_release() {
+        let mut rig = Rig::new("skip-release");
+        let mut snap = rig.app.ctrl.snapshot();
+        snap.phase = Phase::Stopped;
+        snap.server = Default::default();
+        snap.problems.clear();
+        snap.probe.as_mut().unwrap().version = Some("v0.9.0".into());
+        rig.app.cfg.baseline_tests("0.8.0");
+        let old = rig.app.cfg.model.clone();
+        rig.app.start(&snap);
+        assert!(matches!(rig.app.first.take(), Some((first::First::Chosen, Some(v))) if v == "0.9.0"));
+        // Dismissing the question leaves the next explicit start eligible.
+        rig.app.use_from_chat(&old, 65536, &snap);
+        assert!(matches!(rig.app.first.take(), Some((first::First::Chat(_, 65536), _))));
+        assert_eq!(context(&rig.app.cfg), "32768");
+        rig.app.first_change(first::First::Chosen, false, &snap);
+        let disk = rig.disk();
+        assert!(!snap.offers_test(&disk, &old));
+        assert!(!disk.offer_retest(&old, "0.8.0"));
+        assert!(disk.offer_retest(&old, "0.10.0"));
+        assert!(snap.offers_test(&disk, "new.basalt"));
+    }
+
+    #[test]
     fn a_refused_stop_keeps_the_model_after_the_first_start_question() {
         let mut rig = Rig::new("first");
-        let snap = rig.app.ctrl.snapshot();
+        let mut snap = rig.app.ctrl.snapshot();
+        snap.probe.as_mut().unwrap().version = Some("0.9.0".into());
         let new = rig.root.join("new.basalt").display().to_string();
         rig.app.go_first(first::First::Another(new), false, &snap);
         let snap = rig.after_refusal();
         rig.unchanged(&snap, model, "old.basalt");
         assert!(!rig.disk().started.contains("new.basalt"), "not marked as started");
+        assert!(rig.disk().test_skips.is_empty());
     }
 
     #[test]

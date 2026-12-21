@@ -5,7 +5,7 @@
 use super::app::chat_window;
 use super::tray;
 use crate::config::Config;
-use crate::controller::{Controller, Phase};
+use crate::controller::{Cmd, Controller, Phase};
 use crate::i18n::Lang;
 use crate::{attach, platform};
 use eframe::egui::{self, Event, Key};
@@ -43,10 +43,24 @@ pub fn wait_in_tray(cfg: Config, lang: Lang) -> Option<Controller> {
     tray::set_lang(lang);
     tray::create(ctrl.clone());
     let mut loading = false;
+    let mut baseline_pending = true;
     while rx.recv().is_ok() {
         while rx.try_recv().is_ok() {}
         tray::refresh(&ctrl);
         let snap = ctrl.snapshot();
+        // A whole session can pass without creating BasaltApp. Migrate only the settings we loaded.
+        if baseline_pending && snap.probe.as_ref().is_some_and(|p| p.version.is_some()) && !snap.probing {
+            let mut cfg = ctrl.config();
+            if let Some(release) = snap.probed_release(&cfg) {
+                baseline_pending = false;
+                let path = crate::config::config_path();
+                if crate::config::load(&path).as_ref() == Ok(&cfg) && cfg.baseline_tests(&release)
+                    && crate::config::save(&path, &cfg).is_ok()
+                {
+                    ctrl.send(Cmd::SetConfig(cfg));
+                }
+            }
+        }
         if std::mem::replace(&mut loading, snap.phase == Phase::Starting) && snap.can_chat() && ctrl.config().ui.chat_at_start {
             tray::CHAT_REQUESTED.store(true, Ordering::SeqCst);
         }
@@ -59,7 +73,18 @@ pub fn wait_in_tray(cfg: Config, lang: Lang) -> Option<Controller> {
             platform::show_window(0);
             break;
         }
-        if [&tray::QUIT_REQUESTED, &tray::START_REQUESTED, &tray::CHAT_REQUESTED].iter().any(|r| r.load(Ordering::SeqCst)) {
+        if tray::START_REQUESTED.load(Ordering::SeqCst) {
+            let cfg = ctrl.config();
+            if !snap.probe_pending(&cfg) {
+                if !snap.phase.active() && !snap.foreign() && snap.problems.is_empty() && snap.offers_test(&cfg, &cfg.model) {
+                    break;
+                }
+                if tray::START_REQUESTED.swap(false, Ordering::SeqCst) && !snap.phase.active() && !snap.foreign() {
+                    ctrl.send(Cmd::Start);
+                }
+            }
+        }
+        if [&tray::QUIT_REQUESTED, &tray::CHAT_REQUESTED].iter().any(|r| r.load(Ordering::SeqCst)) {
             break;
         }
     }

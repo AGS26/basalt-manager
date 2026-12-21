@@ -2374,13 +2374,8 @@ impl ChatView {
         };
         let stopped = matches!(self.server.phase, Phase::Stopped | Phase::Error);
         if notice_card(ui, &text, None, |ui| stopped && small_button(ui, self.t("start"), true).clicked()) {
-            let cfg = self.ctrl.config();
-            if cfg.is_new(&cfg.model) {
-                self.wants = Some(Want::Start);
-                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-            } else {
-                self.ctrl.send(Cmd::Start);
-            }
+            self.wants = Some(Want::Start);
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 

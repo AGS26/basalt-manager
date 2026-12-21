@@ -1136,6 +1136,10 @@ impl BasaltApp {
         match snap.phase {
             Phase::Running | Phase::Idle => {
                 run.next(Step::Done);
+                // Setup offers its own test on the last page.
+                if let Some(release) = snap.probed_release(&self.cfg) {
+                    self.cfg.test_skips.entry(run.file.clone()).or_default().insert(release);
+                }
                 self.cfg.setup = config::SetupCfg { folder: std::mem::take(&mut self.cfg.setup.folder), ..Default::default() };
                 self.save();
                 Ok(())
