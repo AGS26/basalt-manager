@@ -1106,6 +1106,81 @@ fn question_mark(ui: &egui::Ui, rect: egui::Rect, active: bool) {
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "?", semibold(11.5), col);
 }
 
+/// Outline of a polygon with its corners rounded by `radius`: each corner a curve between its two edges.
+fn rounded(corners: &[egui::Pos2], radius: f32) -> Vec<egui::Pos2> {
+    let n = corners.len();
+    let mut out = Vec::with_capacity(n * 7);
+    for i in 0..n {
+        let (prev, at, next) = (corners[(i + n - 1) % n], corners[i], corners[(i + 1) % n]);
+        let a = at + (prev - at).normalized() * radius.min((prev - at).length() / 2.0);
+        let b = at + (next - at).normalized() * radius.min((next - at).length() / 2.0);
+        for k in 0..=6 {
+            let s = k as f32 / 6.0;
+            let p = a.to_vec2() * (1.0 - s) * (1.0 - s) + at.to_vec2() * 2.0 * s * (1.0 - s) + b.to_vec2() * s * s;
+            out.push(p.to_pos2());
+        }
+    }
+    out
+}
+
+/// Orange warning triangle, in the place and size of the "?": as wide as its circle, with the same line and rounded tips.
+/// The "!" is drawn, not written (a font would place it differently on each system), halfway between the inside of the
+/// tip and the inside of the base.
+fn warning_mark(ui: &egui::Ui, rect: egui::Rect) {
+    let (c, col) = (rect.center(), orange());
+    let corners = [c + Vec2::new(0.0, -8.9), c + Vec2::new(9.1, 7.2), c + Vec2::new(-9.1, 7.2)];
+    ui.painter().add(egui::Shape::closed_line(rounded(&corners, 2.6), Stroke::new(1.2f32, col)));
+    let (bar, gap, dot) = (5.6, 1.0, 0.8);
+    let top = (-7.2 + 6.6) / 2.0 - (bar + gap + 2.0 * dot) / 2.0;
+    ui.painter().rect_filled(egui::Rect::from_min_max(c + Vec2::new(-0.75, top), c + Vec2::new(0.75, top + bar)), 0.75, col);
+    ui.painter().circle_filled(c + Vec2::new(0.0, top + bar + gap + dot), dot, col);
+}
+
+/// Closes a popup as soon as the pointer leaves its button and it (with a margin to cross the gap between them).
+fn close_when_left(ui: &egui::Ui, button: egui::Rect, popup: egui::Rect) {
+    let bridge = egui::Rect::from_min_max(
+        egui::pos2(button.left() - 6.0, button.top().min(popup.top())),
+        egui::pos2(button.right() + 6.0, button.bottom().max(popup.bottom())),
+    );
+    let inside = ui.input(|i| i.pointer.hover_pos()).map_or(false, |p| {
+        button.expand(6.0).contains(p) || popup.expand(10.0).contains(p) || bridge.contains(p)
+    });
+    if !inside {
+        ui.memory_mut(|m| m.close_popup());
+    }
+}
+
+/// Warning triangle in the place of the "?" of an option that cannot be used, opening why. Its popup opens to the left,
+/// from the right edge of the triangle, so that it stays inside the card's column.
+fn warning_button(ui: &mut egui::Ui, key: &str, title: &str, text: &str, width: f32) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    let id = ui.make_persistent_id(("warning", key));
+    warning_mark(ui, rect);
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+    }
+    if !ui.memory(|m| m.is_popup_open(id)) {
+        return;
+    }
+    let popup = egui::Area::new(id)
+        .kind(egui::UiKind::Popup)
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.right_bottom())
+        .pivot(egui::Align2::RIGHT_TOP)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| help_body(ui, title, text));
+                })
+                .response
+                .rect
+        })
+        .inner;
+    close_when_left(ui, rect, popup);
+}
+
 /// "?" button that opens an explanation of the setting. Lines starting with "• " are shown as bullets, with the part
 /// before ":" highlighted (the value) and the rest as the explanation.
 fn help_button<S: AsRef<str>>(ui: &mut egui::Ui, key: &str, title: &str, text: impl FnOnce() -> S, width: f32) {
@@ -1132,18 +1207,8 @@ fn help_button<S: AsRef<str>>(ui: &mut egui::Ui, key: &str, title: &str, text: i
             ui.min_rect()
         },
     );
-    // closes as soon as the pointer leaves the "?" and the popup (with a margin to cross the gap between them)
     if let Some(popup) = popup_rect {
-        let bridge = egui::Rect::from_min_max(
-            egui::pos2(rect.left() - 6.0, rect.top().min(popup.top())),
-            egui::pos2(rect.right() + 6.0, rect.bottom().max(popup.bottom())),
-        );
-        let inside = ui.input(|i| i.pointer.hover_pos()).map_or(false, |p| {
-            rect.expand(6.0).contains(p) || popup.expand(10.0).contains(p) || bridge.contains(p)
-        });
-        if !inside {
-            ui.memory_mut(|m| m.close_popup());
-        }
+        close_when_left(ui, rect, popup);
     }
 }
 
@@ -1229,7 +1294,11 @@ fn tinted_slider(ui: &mut egui::Ui, id_key: &str, value: &mut String, scale: &Sc
     let by_default = rest.is_some() && value.trim().is_empty();
     let shown = value.trim().parse().ok().or(rest.map(|r| r as f64)).unwrap_or(0.0);
     let knob = egui::pos2(track.left() + track.width() * scale.position(shown), track.center().y);
-    let p = ui.painter();
+    // disabled, greyed out the way egui greys the lists and boxes beside it
+    let mut p = ui.painter().clone();
+    if !enabled {
+        p.set_fade_to_color(Some(ui.visuals().fade_out_to_color()));
+    }
     p.rect_filled(track, 2.0, alpha(raised(), 220));
     let fill_col = if active {
         tint
@@ -1473,8 +1542,12 @@ const WIDE: f32 = 700.0;
 const LABEL_GAP: f32 = 12.0;
 
 /// Label, control and side column of one option (see `option_rows`). Returns whether it changed.
-/// `choices`: the ones of the option that can be used with the current model.
-fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption, choices: &[config::Choice], label_w: f32, locked: bool, limits: &config::Limits, family: Option<&crate::family::Family>) -> bool {
+/// `choices`: the ones of the option that can be used with the current model. `unusable`: why the selected Basalt cannot
+/// take it; then its name is orange, its control greyed out and a warning triangle opens the reason in the place of the
+/// "?", without a line of its own (the card keeps its size).
+#[allow(clippy::too_many_arguments)]
+fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption, choices: &[config::Choice], label_w: f32, locked: bool, limits: &config::Limits, family: Option<&crate::family::Family>, unusable: Option<&str>) -> bool {
+    let locked = locked || unusable.is_some();
     const SIDE: f32 = 32.0;
     const BOX: f32 = 84.0;
     // (as tall as the tallest of them, a list: so the rows of two columns stay in line)
@@ -1488,7 +1561,7 @@ fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption
                 egui::Align2::LEFT_CENTER,
                 option_label(lang, o),
                 egui::FontId::proportional(13.0),
-                fg2(),
+                if unusable.is_some() { orange() } else { fg2() },
             );
             let w = (ui.available_width() - SIDE).max(80.0);
             let stops = o.slider_stops();
@@ -1588,11 +1661,14 @@ fn option_row(ui: &mut egui::Ui, lang: Lang, o: &mut crate::config::LaunchOption
             // card's inner margin, which lies to its right)
             let (side, _) = ui.allocate_exact_size(Vec2::new(SIDE, ROW_H), Sense::hover());
             let side_center = side.center() + Vec2::new(CARD_MARGIN / 2.0, 0.0);
+            let place = egui::Rect::from_center_size(side_center, Vec2::splat(20.0));
+            if let Some(why) = unusable {
+                // (also where there is no "?", as beside the context)
+                let mut c = ui.new_child(egui::UiBuilder::new().max_rect(place));
+                warning_button(&mut c, &o.key, &option_label(lang, o), why, 290.0);
             // help can be opened even while the settings are locked
-            if !o.hide_help && (!o.help.trim().is_empty() || crate::i18n::standard_label(&o.key).is_some()) {
-                let mut c = ui.new_child(
-                    egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(side_center, Vec2::splat(20.0))),
-                );
+            } else if !o.hide_help && (!o.help.trim().is_empty() || crate::i18n::standard_label(&o.key).is_some()) {
+                let mut c = ui.new_child(egui::UiBuilder::new().max_rect(place));
                 help_button(&mut c, &o.key, &option_label(lang, o), || {
                     crate::i18n::launch_help(lang, o, choices, family, limits)
                 }, 290.0);
@@ -3090,33 +3166,41 @@ impl BasaltApp {
             context: self.cfg.option("context").and_then(|o| o.value.trim().parse().ok()),
         };
         let mut changed = false;
+        let why = self.unusable_why(snap);
         for i in rows {
             let o = &self.cfg.options[*i];
-            let note = if self.cfg.option_supported(o, flags) == Some(false) {
-                Some((t(lang, "unsupported").to_string(), orange()))
-            } else {
-                (!o.note.is_empty()).then(|| (o.note.clone(), fg3()))
-            };
+            let unusable = (self.cfg.option_supported(o, flags) == Some(false)).then_some(why.as_str());
+            let note = (unusable.is_none() && !o.note.is_empty()).then(|| o.note.clone());
             let family = self.cfg.family();
             let choices = self.cfg.choices_for(o);
             // nothing to choose with this model
             let locked = locked || family.is_some_and(|f| f.ignores(&o.key));
-            if option_row(ui, lang, &mut self.cfg.options[*i], &choices, label_w, locked, &limits, family) {
+            if option_row(ui, lang, &mut self.cfg.options[*i], &choices, label_w, locked, &limits, family, unusable) {
                 changed = true;
                 if self.cfg.options[*i].key == "context" {
                     self.cfg.remember_context();
                 }
             }
             // notices under the control, aligned with it
-            if let Some((text, col)) = note {
+            if let Some(text) = note {
                 ui.horizontal(|ui| {
                     ui.add_space(label_w + LABEL_GAP);
-                    ui.add(egui::Label::new(RichText::new(text).size(11.5).color(col)).wrap());
+                    ui.add(egui::Label::new(RichText::new(text).size(11.5).color(fg3())).wrap());
                 });
             }
             ui.add_space(4.0 + gap);
         }
         changed
+    }
+
+    /// Why an option the selected Basalt does not list cannot be used, and where to choose a version that takes it.
+    fn unusable_why(&self, snap: &Snapshot) -> String {
+        let basalt = match snap.probe.as_ref().and_then(|p| p.release()) {
+            Some(v) => format!("Basalt {v}"),
+            None => self.t("this_basalt").to_string(),
+        };
+        let place = format!("{} → {} → {}", self.t("settings_open"), self.t("tab_install"), self.t("ver_title"));
+        self.t("unusable_why").replace("{basalt}", &basalt).replace("{place}", &place)
     }
 
     /// Auto: the measured recommendation if there is one; otherwise the hardware estimate. `button` draws it, enabled or not.
@@ -3399,6 +3483,8 @@ mod tests {
         time: f64,
         /// Times the row said "changed" (each one saves the settings).
         saves: u32,
+        /// Why the selected Basalt cannot take it, if it cannot.
+        unusable: Option<String>,
     }
 
     const WIDTH: f32 = 500.0;
@@ -3407,7 +3493,7 @@ mod tests {
         fn new(key: &str, value: &str) -> Self {
             let mut option = Config::default().option(key).unwrap().clone();
             option.value = value.into();
-            let mut r = Row { ctx: egui::Context::default(), option, time: 0.0, saves: 0 };
+            let mut r = Row { ctx: egui::Context::default(), option, time: 0.0, saves: 0, unusable: None };
             load_fonts(&r.ctx, 0);
             r.frame(vec![]);
             r
@@ -3422,11 +3508,11 @@ mod tests {
                 ..Default::default()
             };
             let limits = Limits { vram_mib: Some(8151), ram_mib: Some(32_400), context: Some(131_072) };
-            let (option, saves) = (&mut self.option, &mut self.saves);
+            let (option, saves, unusable) = (&mut self.option, &mut self.saves, self.unusable.clone());
             let _ = self.ctx.run(input, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                     let choices = option.choices.clone();
-                    *saves += option_row(ui, Lang::En, option, &choices, 60.0, false, &limits, None) as u32;
+                    *saves += option_row(ui, Lang::En, option, &choices, 60.0, false, &limits, None, unusable.as_deref()) as u32;
                 });
             });
         }
@@ -3456,6 +3542,91 @@ mod tests {
             self.frame(vec![key(Key::Enter)]);
             self.frame(vec![]);
         }
+    }
+
+    #[test]
+    fn an_option_basalt_does_not_take_cannot_be_changed() {
+        let mut r = Row::new("vram_reserve", "1024");
+        r.unusable = Some("no".into());
+        r.frame(vec![]);
+        for t in [0.1, 0.9] {
+            r.click(Row::bar(t));
+        }
+        r.type_amount("4096");
+        assert_eq!((r.option.value.as_str(), r.saves), ("1024", 0));
+    }
+
+    /// The triangle opens why on a click, to its left: the popup ends at the triangle's right edge, so that it stays over
+    /// the card and not past the window's edge.
+    #[test]
+    fn the_warning_opens_to_the_left() {
+        let ctx = egui::Context::default();
+        load_fonts(&ctx, 0);
+        let place = egui::Rect::from_min_size(egui::pos2(560.0, 20.0), Vec2::splat(20.0));
+        let frame = |events: Vec<Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(place));
+                    warning_button(&mut c, "context", "Contexto", t(Lang::Es, "unusable_why"), 290.0);
+                });
+            });
+        };
+        frame(vec![]);
+        let (pos, button) = (place.center(), PointerButton::Primary);
+        frame(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button, pressed: true, modifiers: Modifiers::NONE }]);
+        frame(vec![Event::PointerButton { pos, button, pressed: false, modifiers: Modifiers::NONE }]);
+        frame(vec![]);
+        assert!(ctx.memory(|m| m.any_popup_open()));
+        let popup = ctx.memory(|m| {
+            m.layer_ids().filter(|l| l.order == egui::Order::Foreground).find_map(|l| m.area_rect(l.id))
+        });
+        let popup = popup.expect("the popup is drawn");
+        assert!((popup.right() - place.right()).abs() <= 1.0 && popup.left() < place.left() - 250.0, "{popup:?}");
+        assert!(popup.top() >= place.bottom() - 1.0, "under the triangle: {popup:?}");
+        // and it goes when the pointer leaves both
+        frame(vec![Event::PointerMoved(egui::pos2(10.0, 390.0))]);
+        assert!(!ctx.memory(|m| m.any_popup_open()));
+    }
+
+    /// An option the selected Basalt does not take is said in its own row (name, greyed control and a triangle in the place
+    /// of the "?"), never on a line of its own: the launch settings card keeps its size however many there are (U08).
+    #[test]
+    fn options_basalt_does_not_take_keep_the_size_of_the_card() {
+        let mut cfg = Config::default();
+        cfg.ui.language = "es".into();
+        let every: std::collections::HashSet<String> = cfg
+            .options
+            .iter()
+            .flat_map(|o| std::iter::once(o.flag.clone()).chain(o.choices.iter().flat_map(|c| c.args.clone().unwrap_or_default())))
+            .filter(|a| a.starts_with("--"))
+            .collect();
+        let mut app = headless(cfg, PathBuf::new());
+        let ctx = egui::Context::default();
+        load_fonts(&ctx, 0);
+        let height = |app: &mut BasaltApp, missing: &[&str]| {
+            let flags = every.iter().filter(|f| !missing.contains(&f.as_str())).cloned().collect();
+            let probe = crate::probe::ProbeResult { version: Some("0.8.0".into()), flags: Some(flags), ..Default::default() };
+            let snap = Snapshot { probe: Some(probe), ..Default::default() };
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(620.0, 600.0))), ..Default::default() };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.settings_card(ui, &snap, 0.0));
+                });
+            }
+            app.settings_h
+        };
+        let all = height(&mut app, &[]);
+        assert!(all > 100.0);
+        for missing in [&["--max-context"][..], &["--max-context", "--kv", "--vram-reserve-mib", "--host", "--port"]] {
+            assert_eq!(height(&mut app, missing), all, "{missing:?}");
+        }
+        let snap = Snapshot { probe: Some(crate::probe::ProbeResult { version: Some("0.8.0".into()), ..Default::default() }), ..Default::default() };
+        let why = app.unusable_why(&snap);
+        for part in ["Basalt 0.8.0", t(Lang::Es, "tab_install"), t(Lang::Es, "ver_title")] {
+            assert!(why.contains(part), "{why}");
+        }
+        assert!(app.unusable_why(&Snapshot::default()).starts_with(t(Lang::Es, "this_basalt")));
     }
 
     #[test]

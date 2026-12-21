@@ -742,7 +742,12 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         // sections
         "settings" => s!("Ajustes de arranque", "Launch settings"),
         "next_start" => s!("Se aplican al próximo inicio", "Applied on next start"),
-        "unsupported" => s!("no soportado por esta versión de Basalt", "not supported by this Basalt version"),
+        // (a launch option the selected Basalt does not list; {basalt}: "Basalt 0.8.0" or this_basalt, {place}: where versions are chosen)
+        "unusable_why" => s!(
+            "{basalt} no admite esta opción: no se usa al arrancar y no se puede cambiar.\n\nPara usarla, elige una versión que la admita en {place}. Lo que tenías guardado se conserva.",
+            "{basalt} does not take this option: it is left out of the start and cannot be changed.\n\nTo use it, choose a version that takes it in {place}. What you had saved is kept."
+        ),
+        "this_basalt" => s!("Esta versión de Basalt", "This version of Basalt"),
         "address" => s!("Dirección", "Address"),
         "api" => s!("API", "API"),
         // menu
