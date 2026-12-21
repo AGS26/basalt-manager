@@ -987,7 +987,7 @@ impl Work<'_> {
             Target::Release(r) => {
                 let place = self.cfg.basalt_home().join(&r.folder);
                 if place.exists() {
-                    return Err(Stop::Failed(Failure::Other(format!("{} already exists", place.display()))));
+                    return Err(Stop::Failed(Failure::Other(crate::i18n::VERSION_FOLDER_EXISTS.into())));
                 }
                 let zip = self.fetch(&format!("{}{ARCHIVE}", r.folder), &r.url, r.size, &r.sha256, &|s| (Stage::Basalt(s), r.size))?;
                 (self.report)(Stage::Unpack, 0);
@@ -2246,7 +2246,9 @@ pub mod tests {
         assert_eq!(install(&cfg, &Target::Release(r.clone()), &AtomicBool::new(true), &|_| {}), Err(None));
         // a folder with that name that is not a version
         std::fs::create_dir_all(h.join(&r.folder)).unwrap();
-        assert!(matches!(install(&cfg, &Target::Release(r.clone()), &go, &|_| {}), Err(Some(Failure::Other(_)))));
+        let error = install(&cfg, &Target::Release(r.clone()), &go, &|_| {});
+        assert_eq!(error, Err(Some(Failure::Other("the folder for this version already exists".into()))));
+        assert!(asked.try_recv().is_err());
         std::fs::remove_dir(h.join(&r.folder)).unwrap();
         assert_eq!(here(), [format!("basalt-v0.7.2{FOLDER_END}"), "env".into()]);
         assert_eq!(std::fs::read(prior).unwrap(), b"keep");

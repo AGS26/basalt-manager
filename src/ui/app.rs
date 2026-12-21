@@ -3414,6 +3414,24 @@ mod tests {
     use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 
     #[test]
+    fn existing_version_folder_has_a_short_localized_error() {
+        let failure = crate::versions::Failure::Other(crate::i18n::VERSION_FOLDER_EXISTS.into());
+        let ctx = egui::Context::default();
+        load_fonts(&ctx, 0);
+        for (lang, expected) in [
+            (Lang::Es, "No se pudo instalar: ya existe la carpeta de esta versión"),
+            (Lang::En, "Could not install: the folder for this version already exists"),
+        ] {
+            let text = versions_window::failure_label(lang, &failure);
+            assert_eq!(text, expected);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let line = ctx.fonts(|f| f.layout_no_wrap(text.clone(), egui::FontId::proportional(11.5), Color32::WHITE));
+                assert!(line.size().x < 400.0, "{lang:?}: {:?}", line.size());
+            });
+        }
+    }
+
+    #[test]
     fn save_copy_help_fits_in_a_popup() {
         let ctx = egui::Context::default();
         load_fonts(&ctx, 0);

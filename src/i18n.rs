@@ -350,6 +350,8 @@ pub fn standard_field_label(path: &str) -> Option<(&'static str, &'static str)> 
     })
 }
 
+pub const VERSION_FOLDER_EXISTS: &str = "the folder for this version already exists";
+
 /// Why something failed, when it is told in English by the app itself or by what it uses: the usual reasons, in words anybody
 /// would use. Anything else stays as it is (those of Windows already come in its language).
 pub fn reason(lang: Lang, text: &str) -> String {
@@ -357,6 +359,7 @@ pub fn reason(lang: Lang, text: &str) -> String {
         return t(lang, "file_locked_linked").into();
     }
     const REASONS: &[(&str, &str, &str)] = &[
+        (VERSION_FOLDER_EXISTS, "ya existe la carpeta de esta versión", VERSION_FOLDER_EXISTS),
         ("unverified runtime folder", "Magma no puede verificar que la carpeta del entorno sea suya", "Magma cannot verify that it owns the runtime folder"),
         ("invalid download file", "el archivo de descarga no es válido", "invalid download file"),
         ("download destination busy", "otra operación está usando este destino", "another operation is using this destination"),
