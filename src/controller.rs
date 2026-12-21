@@ -72,8 +72,8 @@ pub struct Snapshot {
     pub hw: Option<crate::recommend::Hw>,
     /// Test progress (0..1, text).
     pub test: Option<(f32, String)>,
-    /// Result of the last test and a counter (the UI saves it to the JSON when it changes).
-    pub test_result: Option<crate::config::AutoRec>,
+    /// Model and last successful measurement (the UI saves them when the counter changes).
+    pub test_result: Option<(String, crate::config::AutoRec)>,
     pub test_done: u32,
     /// Sizes inside the configured model file.
     pub pack: Option<Pack>,
@@ -821,7 +821,7 @@ impl Worker {
             match result {
                 // the UI opens the window with the results: no message needed
                 Ok(rec) => {
-                    s.test_result = Some(rec);
+                    s.test_result = Some((cfg.model.clone(), rec));
                     s.test_done += 1;
                 }
                 // cancelling is the user's choice: a neutral notice, not an error

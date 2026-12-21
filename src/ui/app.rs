@@ -1628,10 +1628,14 @@ impl eframe::App for BasaltApp {
         // new test result: it becomes Auto's recommendation (saved to the JSON)
         if snap.test_done != self.last_test_done {
             self.last_test_done = snap.test_done;
-            if let Some(rec) = snap.test_result.clone() {
-                self.cfg.auto = Some(rec);
+            if let Some((model, rec)) = snap.test_result.clone() {
+                let current = self.cfg.record_test(&model, rec);
                 self.save();
-                self.open_results();
+                if current {
+                    self.open_results();
+                } else {
+                    self.then_start = false;
+                }
             }
         }
 

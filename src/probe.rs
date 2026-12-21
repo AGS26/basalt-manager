@@ -16,6 +16,16 @@ pub struct ProbeResult {
     pub flags: Option<HashSet<String>>,
 }
 
+impl ProbeResult {
+    /// Only a complete release reported by the selected executable can identify a measurement.
+    pub fn release(&self) -> Option<String> {
+        let reported = self.version.as_deref()?.trim();
+        let number = reported.strip_prefix('v').unwrap_or(reported);
+        let release = crate::versions::label(parse_version(number)?);
+        (number == release).then_some(release)
+    }
+}
+
 /// Prepares a Command for the Basalt executable with no window and the folders of its libraries (for the child only).
 pub fn basalt_command(cfg: &Config, exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
@@ -223,6 +233,20 @@ mod tests {
         assert!(!f.contains("--"));
         assert!(!f.iter().any(|x| x.ends_with('-')));
         assert!(!f.contains("--flag-inventado"));
+    }
+
+    #[test]
+    fn measurement_requires_a_complete_basalt_release() {
+        let mut probe = ProbeResult::default();
+        assert_eq!(probe.release(), None);
+        for value in ["v0.10.0", "0.10.0"] {
+            probe.version = Some(value.into());
+            assert_eq!(probe.release().as_deref(), Some("0.10.0"));
+        }
+        for value in ["", "0.10", "error 2", "basalt-v0.10.0-windows-x64", "v0.10.0-rc1"] {
+            probe.version = Some(value.into());
+            assert_eq!(probe.release(), None);
+        }
     }
 
     #[test]

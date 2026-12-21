@@ -293,7 +293,8 @@ executable is the AppImage, so `portable.txt` goes beside it. See
 | `extra_args` | Fixed arguments appended to every launch |
 | `status_fields` | Data shown from `/v1/status`: `label`, dotted `path`, optional `total_path`, `format` |
 | `autotest` | What the test combines (`vary`), what it then tries one by one on the winner (`then`) and the tie margin (`tie_percent`) |
-| `auto` | The current recommendation (written by the app) |
+| `auto` | The current recommendation, including `basalt_version` when the test detected a release (written by the app) |
+| `test_history` | Previous test recommendations by model file name, one per other Basalt release, plus the first unversioned result if present (written by the app) |
 | `memory` | What real starts taught the memory estimate, per model (written by the app) |
 | `models_dir` | Folder for the downloaded models (empty = that of the current model) |
 | `models` | Settings of the models used before, which come back with them (written by the app) |

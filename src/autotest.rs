@@ -199,6 +199,7 @@ pub fn run(
     let mut values = base_rec.clone();
     values.extend(winner);
     Ok(AutoRec {
+        basalt_version: probe.release(),
         source: "test".into(),
         at: platform::local_timestamp().1,
         values,

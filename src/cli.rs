@@ -243,7 +243,7 @@ pub fn run(args: &[String]) -> i32 {
                     }
                     out(&format!("recommended: {:?}", rec.values));
                     let mut c = cfg.clone();
-                    c.auto = Some(rec);
+                    c.record_test(&cfg.model, rec);
                     if let Err(e) = config::save(&path, &c) {
                         out(&format!("could not save: {e}"));
                     }

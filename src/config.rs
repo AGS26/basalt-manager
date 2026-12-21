@@ -49,6 +49,9 @@ pub struct Config {
     pub autotest: AutotestCfg,
     /// Recommendation applied by the Auto button: the test's if one was run; otherwise estimated from the hardware at startup.
     pub auto: Option<AutoRec>,
+    /// Earlier measurements by model file name. The latest stays in auto for older readers.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub test_history: std::collections::BTreeMap<String, Vec<AutoRec>>,
     /// What real starts taught the memory estimate, per model file name (written by the app).
     pub memory: std::collections::BTreeMap<String, crate::memory::Learned>,
     /// Models that were started without the test that is offered the first time, per file name.
@@ -130,6 +133,9 @@ impl Default for AutotestCfg {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct AutoRec {
+    /// Unknown for older measurements or when the executable did not report a release.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basalt_version: Option<String>,
     /// "hardware" (estimated) or "test" (measured)
     pub source: String,
     /// Local date when it was computed.
@@ -530,6 +536,7 @@ impl Default for Config {
             ui: UiPrefs::default(),
             autotest: AutotestCfg::default(),
             auto: None,
+            test_history: Default::default(),
             memory: Default::default(),
             started: Default::default(),
             models_dir: String::new(),
@@ -831,6 +838,36 @@ impl Config {
     /// An empty `--api-key=` or a trailing `--api-key` writes none (Basalt refuses that start on its own).
     pub fn direct_key_in_extra(&self) -> bool {
         arg_values(&self.extra_args, "--api-key").any(|k| !k.is_empty())
+    }
+
+    /// Save a successful measurement for the model that ran it. Only show results for the current model.
+    pub fn record_test(&mut self, model: &str, rec: AutoRec) -> bool {
+        let name = file_name(model);
+        let current = name == file_name(&self.model);
+        let slot = if current {
+            &mut self.auto
+        } else {
+            &mut self.models.entry(name.clone()).or_default().auto
+        };
+        let history = self.test_history.entry(name.clone()).or_default();
+        if rec.basalt_version.is_some() {
+            history.retain(|old| old.basalt_version != rec.basalt_version);
+        }
+        if let Some(old) = slot.take().filter(|old| old.source == "test") {
+            // An unknown release cannot supersede a legacy measurement. Keep the first such record.
+            let keep = match &old.basalt_version {
+                Some(_) => old.basalt_version != rec.basalt_version,
+                None => !history.iter().any(|r| r.basalt_version.is_none()),
+            };
+            if keep {
+                history.push(old);
+            }
+        }
+        if history.is_empty() {
+            self.test_history.remove(&name);
+        }
+        *slot = Some(rec);
+        current
     }
 
     /// Nothing is known of that model in this computer: it has not started, its first start was not decided, and it has no test.
@@ -1525,6 +1562,64 @@ mod tests {
         assert_eq!(arg_value(&args, "--gpu-mode"), None);
         assert_ne!(arg_value(&args, "--kv"), Some("k8v4"));
         assert!(skipped.contains(&"gpu_mode".to_string()), "{skipped:?}");
+    }
+
+    #[test]
+    fn test_history_survives_retesting_and_model_changes() {
+        let mut c = cfg();
+        let measured = |version: &str, speed| AutoRec {
+            basalt_version: Some(version.into()),
+            source: "test".into(),
+            values: [("kv".into(), "int8".into())].into(),
+            results: vec![TestRow { tok_s: Some(speed), ..Default::default() }],
+            ..Default::default()
+        };
+        let a = measured("0.9.0", 10.0);
+        let b = measured("0.10.0", 20.0);
+        c.set("kv", "nvfp4".into());
+        let before = c.build_args(None);
+        assert!(c.record_test("models/m.basalt", a.clone()));
+        assert!(c.record_test("m.basalt", b.clone()));
+        assert_eq!(c.build_args(None), before);
+        assert_eq!(c.test_history["m.basalt"], [a]);
+        c.use_model("other.basalt");
+        let other = measured("0.9.0", 30.0);
+        assert!(c.record_test("other.basalt", other.clone()));
+        // The first model's result arrives after the user has selected another one.
+        let again = measured("0.9.0", 40.0);
+        assert!(!c.record_test("m.basalt", again.clone()));
+        assert_eq!(c.auto, Some(other.clone()));
+        let mut c: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        c.use_model("m.basalt");
+        assert_eq!(c.auto, Some(again));
+        assert_eq!(c.test_history["m.basalt"], [b.clone()]);
+        let latest = measured("0.9.0", 50.0);
+        c.record_test("m.basalt", latest.clone());
+        assert_eq!(c.auto, Some(latest));
+        assert_eq!(c.test_history["m.basalt"], [b]);
+        assert_eq!(c.test_history.len(), 1);
+        assert_eq!(c.models["other.basalt"].auto, Some(other));
+    }
+
+    #[test]
+    fn test_history_keeps_legacy_results_unversioned() {
+        let mut c: Config = serde_json::from_str(r#"{
+            "model":"m.basalt", "tested_version":"0.10.0",
+            "auto":{"source":"test","at":"legacy","results":[{"tok_s":42.0}]}
+        }"#).unwrap();
+        let legacy = c.auto.clone().unwrap();
+        assert_eq!(legacy.basalt_version, None);
+        assert_eq!(legacy.results[0].tok_s, Some(42.0));
+        assert!(c.test_history.is_empty());
+        let known = AutoRec { basalt_version: Some("0.10.0".into()), ..legacy.clone() };
+        let unknown = AutoRec { source: "test".into(), at: "later".into(), ..Default::default() };
+        c.record_test("m.basalt", unknown.clone());
+        c.record_test("m.basalt", known.clone());
+        c.record_test("m.basalt", unknown.clone());
+        let c: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(c.auto, Some(unknown));
+        assert_eq!(c.test_history["m.basalt"], [legacy, known]);
+        assert!(c.started.is_empty());
     }
 
     #[test]
