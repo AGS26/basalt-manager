@@ -109,9 +109,30 @@ impl Snapshot {
         }
     }
 
+    /// A server answers that Magma could not verify as the configured Basalt. Its own words (model, loading) mean nothing.
+    pub fn unverified(&self) -> bool {
+        self.server.identity == server::Identity::Unverified && matches!(self.phase, Phase::Starting | Phase::Running | Phase::Idle)
+    }
+
+    /// ... and Magma did not start it either: nothing here may stop it, and it does not keep the installation busy.
+    pub fn foreign(&self) -> bool {
+        self.unverified() && !self.server.managed_child
+    }
+
+    /// The chat can be offered: a model loaded in the configured Basalt.
+    pub fn can_chat(&self) -> bool {
+        self.phase == Phase::Running && !self.unverified()
+    }
+
     /// What it is doing, in a word: "Loading 45 %".
     pub fn word(&self, lang: Lang) -> String {
         let percent = |key: &str, p: f64| format!("{} {p:.0} %", t(lang, key));
+        if self.unverified() {
+            return t(lang, "unverified").into();
+        }
+        if self.server.model_unknown && self.phase == Phase::Running {
+            return t(lang, "state_unknown").into();
+        }
         match self.phase {
             Phase::Starting | Phase::Stopping if self.restarting => match self.health.percent.filter(|_| self.phase == Phase::Starting) {
                 Some(p) => percent("restarting", p),
@@ -176,11 +197,9 @@ impl Controller {
     pub fn snapshot(&self) -> Snapshot {
         let mut s = self.shared.lock().map(|s| s.clone()).unwrap_or_default();
         s.phase = s.seen();
+        #[cfg(debug_assertions)]
+        demo_server(&mut s, &self.config());
         s
-    }
-
-    pub fn phase(&self) -> Phase {
-        self.shared.lock().map(|s| s.seen()).unwrap_or_default()
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -218,6 +237,47 @@ impl Controller {
     pub fn config(&self) -> Config {
         self.cfg.lock().map(|c| c.clone()).unwrap_or_default()
     }
+}
+
+/// Debug builds, for `--snapshot`: `MAGMA_SERVER_DEMO=unverified|unverified-child|unknown|key-missing|key-rejected|refused|data|many`
+/// shows that state of the server instead of the real one (`refused`: a stop refused by a server that is not verified; `data`:
+/// running, with the data of the server; `many`: a failed start, a refused key and the data, four tabs in the memory card).
+#[cfg(debug_assertions)]
+fn demo_server(s: &mut Snapshot, cfg: &Config) {
+    use server::{Identity, KeyWarning};
+    let Ok(what) = std::env::var("MAGMA_SERVER_DEMO") else { return };
+    let lang = Lang::from_pref(&cfg.ui.language);
+    if what == "refused" {
+        s.message = Some((true, stop_message(t(lang, "port_foreign").into(), true, lang)));
+        s.refused = true;
+        s.stops = 1;
+    }
+    if what == "data" || what == "many" {
+        s.status = Some(serde_json::json!({
+            "model": "Gemma-4-26B-A4B-it-NVFP4-F8", "context": {"max_positions": 131072}, "uptime_s": 5400,
+            "last_timings": {"predicted_per_second": 38.2, "prompt_per_second": 910.5}, "activity": {"requests": 12},
+            "machine": {"gpu": {"used_mib": 7100, "total_mib": 8151, "temp_c": 61, "power_w": 74}}
+        }));
+    }
+    if what == "many" {
+        s.message = Some((true, t(lang, "stop_failed").into()));
+        s.stops = 1;
+    }
+    let (phase, identity) = match what.as_str() {
+        "unverified" | "refused" => (Phase::Running, Identity::Unverified),
+        "unverified-child" => (Phase::Starting, Identity::Unverified),
+        "unknown" | "key-missing" | "key-rejected" | "data" | "many" => (Phase::Running, Identity::Verified),
+        _ => return,
+    };
+    s.phase = phase;
+    s.server.identity = identity;
+    s.server.managed_child = what == "unverified-child";
+    s.server.model_unknown = what == "unknown";
+    s.server.key_warning = match what.as_str() {
+        "key-missing" => KeyWarning::Missing,
+        "key-rejected" | "many" => KeyWarning::Rejected,
+        _ => KeyWarning::None,
+    };
 }
 
 /// Settings the test keeps as they are, for the memory calculation.
@@ -432,7 +492,7 @@ impl Worker {
     fn live_memory(&mut self) {
         let cfg = self.cfg();
         let wanted = self.phase() == Phase::Running && self.monitor.ready() && !crate::platform::in_tray();
-        let status = if wanted && (cfg.ui.show_memory || cfg.ui.show_status) {
+        let status = if wanted {
             api::status(&cfg).filter(|_| self.monitor.current(&cfg))
         } else {
             None

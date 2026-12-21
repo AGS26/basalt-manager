@@ -320,14 +320,10 @@ pub(crate) fn apply_theme(ctx: &egui::Context, translucent: bool) {
     });
 }
 
-/// Sizes of the main window: without the launch settings, and with them.
-const SIMPLE: [f32; 2] = [400.0, 640.0];
+/// Sizes of the main window: without the launch settings, and with them. The simple one always shows the memory (its card is
+/// also where the notices go).
+pub(crate) const SIMPLE: [f32; 2] = [400.0, 640.0];
 pub(crate) const DETAILED: [f32; 2] = [1000.0, 600.0];
-
-/// Without the memory there is less to show.
-pub(crate) fn simple_size(memory: bool) -> [f32; 2] {
-    if memory { SIMPLE } else { [SIMPLE[0], 438.0] }
-}
 
 /// Least time between two drawings of a window when the screen does not set the pace: a little less than that of one of 144 Hz.
 const PACE: Duration = Duration::from_micros(6500);
@@ -374,7 +370,7 @@ pub fn run(snapshot: Option<std::path::PathBuf>) {
             // (the settings always need the wide one)
             let settings = std::env::args().any(|a| a == "--settings");
             let cfg = crate::config::load(&crate::config::config_path()).ok().filter(|c| c.ui.simple && !settings);
-            cfg.map_or(DETAILED, |c| simple_size(c.ui.show_memory))
+            cfg.map_or(DETAILED, |_| SIMPLE)
         });
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(crate::platform::WINDOW_TITLE)

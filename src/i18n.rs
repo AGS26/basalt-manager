@@ -402,6 +402,17 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "restarting" => s!("Reiniciando", "Restarting"),
         "running" => s!("En marcha", "Running"),
         "idle" => s!("Servidor en línea, sin modelo cargado", "Server online, no model loaded"),
+        // a server answers that is not, or not yet known to be, the configured Basalt (controller/server.rs)
+        "unverified" => s!("Sin verificar", "Unverified"),
+        "unverified_why" => s!("Hay un servidor en {address}, pero Magma no pudo verificar que sea el Basalt configurado.", "A server is answering at {address}, but Magma couldn't verify that it's the configured Basalt."),
+        "unverified_hint" => s!("Revisa la carpeta (Ajustes → Instalación y versiones) y el puerto.", "Check the folder (Settings → Installation and versions) and the port."),
+        "stop_unverified" => s!("Magma no pudo verificar qué proceso detener.", "Magma couldn't verify which process to stop."),
+        "state_unknown" => s!("Estado desconocido", "Unknown state"),
+        "state_unknown_why" => s!("Basalt responde, pero no se sabe si hay un modelo cargado.", "Basalt is answering, but Magma can't tell whether a model is loaded."),
+        "key_missing" => s!("Se necesita una clave de API.", "An API key is required."),
+        "understood" => s!("Entendido", "Got it"),
+        "open_settings" => s!("Abrir ajustes", "Open settings"),
+        "key_hint" => s!("Revisa «Clave API» en Ajustes → Basalt.", "Check \"API key\" in Settings → Basalt."),
         // steps of the load and of the stop, for the button (launcher.rs): 40 characters at most
         "load_settings" => s!("Leyendo los ajustes", "Reading the settings"),
         "load_avx2" => s!("Usando AVX-2 en la CPU", "Using AVX-2 on the CPU"),
@@ -945,7 +956,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         ),
         // memory
         "memory" => s!("Memoria", "Memory"),
-        "menu_show_memory" => s!("Mostrar el uso de memoria", "Show memory use"),
+        "server_data" => s!("Datos del servidor", "Server data"),
         "mem_loading" => s!("calculando…", "calculating…"),
         "mem_no_model" => s!(
             "Elige un modelo para ver cuánto ocupará.",

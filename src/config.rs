@@ -351,8 +351,6 @@ pub struct UiPrefs {
     pub settings_open: bool,
     /// Panel with the /v1/status data (model, speeds, VRAM…). Hidden by default: the web console already shows them.
     pub show_status: bool,
-    /// Card with the estimated (or, while Basalt runs, measured) use of VRAM and RAM.
-    pub show_memory: bool,
     /// What the X does while Basalt runs: "tray" (minimize to the tray), "stop" (quit and stop Basalt) or
     /// "leave" (quit without stopping Basalt, to free the app's memory).
     pub close_action: String,
@@ -391,7 +389,6 @@ impl Default for UiPrefs {
             tray_notice_shown: false,
             settings_open: true,
             show_status: false,
-            show_memory: true,
             close_action: "tray".into(),
             check_updates: true,
             passed_over: String::new(),

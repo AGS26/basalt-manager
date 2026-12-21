@@ -30,7 +30,63 @@ use eframe::egui::{self, Align, Color32, CursorIcon, Layout, RichText, Sense, St
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq)]
+/// A message of the main window, shown in the place of the memory card: what a stop, a start or a save came to, what the
+/// state of the server means, what is missing to start.
+#[derive(Clone, PartialEq, Debug)]
+struct Notice {
+    text: String,
+    /// Below it, smaller: where to look, or what else to know.
+    detail: Option<String>,
+    /// The tab of the settings where it is seen to ("Abrir ajustes").
+    tab: Option<SettingsTab>,
+    tone: Tone,
+    source: Source,
+    /// The server, or the stop or start, it is about: the same text another time is another notice.
+    generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tone {
+    Error,
+    Warning,
+    Info,
+}
+
+/// Where a notice comes from, which also says how it goes away.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Source {
+    /// What a stop, a start or a test came to.
+    Message,
+    /// The settings could not be saved: "Entendido" forgets that error.
+    Save,
+    Server,
+    /// The simple window shares Basalt on the network without a key (the detailed one says it beside the launch settings).
+    Exposed,
+    /// What is missing to start: it has no "Entendido" and goes when it is solved.
+    Problems,
+}
+
+/// What the memory card shows: a message, the memory, or the data of the running server. One tab each, with a dot at
+/// the bottom of the card.
+#[derive(Clone, PartialEq, Debug)]
+enum CardTab {
+    Notice(Notice),
+    Memory,
+    Data,
+}
+
+/// The tabs of the memory card fade into each other in this time, in seconds.
+const NOTICE_FADE: f32 = 0.2;
+/// The row of dots inside the bottom edge of the memory card: what the content leaves above the card's margin for it,
+/// the size of a dot, the distance between two, and how many are seen at once (beyond, they slide).
+const DOTS_ROOM: f32 = 8.0;
+const DOT: f32 = 6.0;
+const DOT_STEP: f32 = 13.0;
+const DOTS_SEEN: usize = 3;
+/// Between what a notice means and where to look about it.
+const NOTICE_HINT_GAP: f32 = 4.0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum SettingsTab {
     /// Only in the simple mode: what the main window of the detailed one has.
     Launch,
@@ -168,6 +224,15 @@ pub struct BasaltApp {
     button_h: f32,
     /// Height the memory card needs, without the space shared out between its rows.
     memory_h: f32,
+    /// The tabs of the memory card: the one chosen, the one drawn (still drawn while it fades out), all of them now, the
+    /// messages already seen (a new one comes to the front), those understood (they do not come back until they change), and
+    /// the height a message needs.
+    card_tab: CardTab,
+    card_shown: CardTab,
+    card_tabs: Vec<CardTab>,
+    notices_seen: Vec<Notice>,
+    understood: Vec<Notice>,
+    notice_h: f32,
     /// Settings view with two columns: where the column drawn first puts its titles, and its end, for the other one to
     /// line up with it. Empty with a single column.
     marks: Vec<f32>,
@@ -371,6 +436,13 @@ impl BasaltApp {
             label_w: 0.0,
             button_h: BUTTON_H.1,
             memory_h: 0.0,
+            // (debug builds, for `--snapshot`: `MAGMA_CARD_TAB=data` opens the server data tab of the memory card)
+            card_tab: if cfg!(debug_assertions) && std::env::var("MAGMA_CARD_TAB").as_deref() == Ok("data") { CardTab::Data } else { CardTab::Memory },
+            card_shown: if cfg!(debug_assertions) && std::env::var("MAGMA_CARD_TAB").as_deref() == Ok("data") { CardTab::Data } else { CardTab::Memory },
+            card_tabs: vec![],
+            notices_seen: vec![],
+            understood: vec![],
+            notice_h: 0.0,
             marks: vec![],
             tab_h: 0.0,
             last_learned: 0,
@@ -519,11 +591,6 @@ fn button_height(rest: f32, room: f32) -> f32 {
     (room - rest).clamp(BUTTON_H.0, BUTTON_H.1).floor()
 }
 
-/// A message that is not an error and fits beside the status, so that the rest of the window does not move down.
-fn short_notice(snap: &Snapshot) -> Option<&str> {
-    snap.message.as_ref().filter(|(err, text)| !err && text.chars().count() <= 60 && !text.contains('\n')).map(|m| m.1.as_str())
-}
-
 /// Label of an option: the built-in one in the current language for known options whose JSON label is one of the
 /// standard labels (in any language); a custom label from the JSON is kept as is.
 fn option_label(lang: Lang, o: &crate::config::LaunchOption) -> String {
@@ -631,13 +698,14 @@ fn phase_color(p: Phase) -> Color32 {
     }
 }
 
-/// Status dot with a glow; it pulses while loading or stopping.
-fn status_dot(ui: &mut egui::Ui, phase: Phase, time: f64) {
+/// Status dot with a glow; it pulses while loading or stopping. Grey and still for a server that could not be verified:
+/// what it says about loading is not Magma's.
+fn status_dot(ui: &mut egui::Ui, phase: Phase, unverified: bool, time: f64) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
     let c = rect.center();
-    let col = phase_color(phase);
+    let col = if unverified { fg2() } else { phase_color(phase) };
     let p = ui.painter();
-    let pulse = matches!(phase, Phase::Starting | Phase::Stopping);
+    let pulse = !unverified && matches!(phase, Phase::Starting | Phase::Stopping);
     let k = if pulse {
         0.55 + 0.45 * (time * 4.0).sin() as f32
     } else {
@@ -994,6 +1062,40 @@ fn small_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response 
     } else {
         r
     }
+}
+
+/// A button of a notice: the one that closes it in orange, so that it stands out.
+fn notice_button(text: &str, primary: bool) -> egui::Button<'static> {
+    let (color, fill, stroke) = if primary {
+        (on_flame(), flame(), Stroke::NONE)
+    } else {
+        (fg(), if is_light() { panel() } else { alpha(panel(), 120) }, Stroke::new(1.0f32, rule()))
+    };
+    egui::Button::new(RichText::new(text).size(12.5).color(color)).fill(fill).stroke(stroke).corner_radius(6.0)
+}
+
+/// From the bottom border of the memory card to the middle of its row of dots: halfway between the border and what is
+/// above them.
+fn dots_center() -> f32 {
+    (CARD_FRAME / 2.0 + DOTS_ROOM) / 2.0
+}
+
+/// Spaces that must not break a line: inside parentheses and «quotes», and around an arrow ("Ajustes → Basalt"). A path
+/// to a setting is read as one thing; a line more is better than half of it on each line.
+fn keep_together(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut depth = 0usize;
+    let mut out = String::with_capacity(text.len());
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '(' | '«' => depth += 1,
+            ')' | '»' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let arrow = chars.get(i + 1) == Some(&'→') || (i > 0 && chars[i - 1] == '→');
+        out.push(if c == ' ' && (depth > 0 || arrow) { '\u{a0}' } else { c });
+    }
+    out
 }
 
 fn question_mark(ui: &egui::Ui, rect: egui::Rect, active: bool) {
@@ -1623,13 +1725,15 @@ impl BasaltApp {
 
     fn chat_server(&self, snap: &Snapshot) -> chat_window::Server {
         let name = config::file_name(&self.cfg.model).trim_end_matches(".basalt").to_string();
+        // what a server that could not be verified says about its model is not taken
+        let said = Some(&snap.health).filter(|_| !snap.unverified());
         chat_window::Server {
             phase: snap.phase,
             restarting: snap.restarting,
-            percent: snap.health.percent.map(f64::round),
-            model: snap.health.model.clone().unwrap_or_else(|| name.clone()),
+            percent: said.and_then(|h| h.percent).map(f64::round),
+            model: said.and_then(|h| h.model.clone()).unwrap_or_else(|| name.clone()),
             name,
-            context: snap.health.max_context,
+            context: said.and_then(|h| h.max_context),
             lang: self.lang,
             percent_used: self.cfg.ui.chat_percent,
             size: self.cfg.ui.chat_size.clamp(10.0, 30.0),
@@ -1677,9 +1781,9 @@ impl BasaltApp {
 
     fn chat_window(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         let loading = snap.phase == Phase::Starting;
-        let loaded = std::mem::replace(&mut self.was_loading, loading) && snap.phase == Phase::Running;
+        let loaded = std::mem::replace(&mut self.was_loading, loading) && snap.can_chat();
         self.chat_wanted |= loaded && self.cfg.ui.chat_at_start;
-        if self.chat_wanted && snap.phase == Phase::Running {
+        if self.chat_wanted && snap.can_chat() {
             self.chat_wanted = false;
             self.open_chat(ctx, snap);
         }
@@ -1856,7 +1960,7 @@ impl BasaltApp {
         if maximized && !narrow {
             return; // there is room for everything
         }
-        let usual = if narrow { super::simple_size(self.cfg.ui.show_memory) } else { super::DETAILED };
+        let usual = if narrow { super::SIMPLE } else { super::DETAILED };
         let size = self.sizes[!narrow as usize].unwrap_or(usual.into());
         if maximized {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
@@ -1921,7 +2025,7 @@ impl BasaltApp {
                 let second = if simple { row.translate(Vec2::new(0.0, -ROW_H - BETWEEN)) } else { row };
                 let content = above(second);
                 let room = content.height();
-                let mut end = content.bottom();
+                let end = content.bottom();
                 let mut inner = ui.new_child(egui::UiBuilder::new().id_salt("main").max_rect(content).layout(Layout::top_down(Align::Min)));
                 egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(room).show(&mut inner, |ui| {
                     let column = |ui: &mut egui::Ui, from: f32, w: f32| {
@@ -1935,9 +2039,6 @@ impl BasaltApp {
                         let mut c = column(ui, left, left_w);
                         self.server_column(&mut c, &snap, time, height, room);
                         let mut all = c.min_rect();
-                        if simple && !self.cfg.ui.show_memory {
-                            end = all.bottom().min(end); // nothing goes down to the buttons: they come up
-                        }
                         if wide {
                             let from = left + left_w + BETWEEN;
                             let mut c = column(ui, from, area.right() - from);
@@ -1977,24 +2078,23 @@ impl BasaltApp {
         between(ui);
         let button = if height > 0.0 { self.button_h } else { BUTTON_H.0 };
         self.main_button(ui, snap, button);
-        self.messages(ui, snap);
-        let data = snap.phase == Phase::Running && self.cfg.ui.show_status;
+        self.update_tabs(snap);
+        // what was shown fades out, then the chosen one fades in
+        let same = self.card_shown == self.card_tab;
+        let fade = ui.ctx().animate_bool_with_time(egui::Id::new("card-fade"), same, NOTICE_FADE / 2.0);
+        if !same && fade == 0.0 {
+            self.card_shown = self.card_tab.clone();
+        }
         if height > 0.0 {
-            // a message or a note of the memory card takes its room from the button
-            let memory = if self.cfg.ui.show_memory { BETWEEN + self.memory_h } else { 0.0 };
-            let fits = button_height(ui.min_rect().height() - button + memory, room);
+            // a note of the memory card takes its room from the button
+            let fits = button_height(ui.min_rect().height() - button + BETWEEN + self.memory_h, room);
             if (fits - self.button_h).abs() > 0.5 {
                 self.button_h = fits;
                 ui.ctx().request_repaint();
             }
         }
-        if self.cfg.ui.show_memory {
-            self.memory_card(ui, snap, if data { 0.0 } else { height });
-        }
-        if data {
-            between(ui);
-            self.data_card(ui, snap);
-        }
+        let shown = self.card_shown.clone();
+        self.memory_card(ui, snap, height, &shown, fade);
     }
 
     fn handle_snapshot(&mut self, ctx: &egui::Context) {
@@ -2264,9 +2364,9 @@ impl BasaltApp {
         card(self.translucent).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                status_dot(ui, snap.phase, time);
+                status_dot(ui, snap.phase, snap.unverified(), time);
                 // everything is read; preparing the GPU takes some seconds more
-                let almost = snap.phase == Phase::Starting && snap.health.percent.is_some_and(|p| p >= 99.0);
+                let almost = snap.phase == Phase::Starting && !snap.unverified() && snap.health.percent.is_some_and(|p| p >= 99.0);
                 let word = if almost { self.t("almost").into() } else { snap.word(self.lang) };
                 ui.label(RichText::new(word).font(semibold(16.0)).color(
                     if snap.phase == Phase::Error {
@@ -2282,13 +2382,10 @@ impl BasaltApp {
                     (_, Phase::Error) if snap.message.is_none() => snap.log_line.as_ref(),
                     _ => None,
                 };
-                let doing = doing.map(|l| launcher::plain_log(l));
-                let notice = short_notice(snap).map(String::from);
-                let mono = notice.is_none();
-                if let Some(line) = notice.or(doing) {
+                // (the messages are tabs of the memory card)
+                if let Some(line) = doing.map(|l| launcher::plain_log(l)) {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let text = RichText::new(&line).size(if mono { 11.0 } else { 12.0 }).color(if mono { fg3() } else { fg2() });
-                        let text = if mono { text.monospace() } else { text };
+                        let text = RichText::new(&line).size(11.0).color(fg3()).monospace();
                         ui.add(egui::Label::new(text).truncate()).on_hover_text(line);
                     });
                 }
@@ -2361,6 +2458,17 @@ impl BasaltApp {
     fn main_button(&mut self, ui: &mut egui::Ui, snap: &Snapshot, height: f32) {
         // loading: the same bar as the test, filled with what Basalt reports
         let id = egui::Id::new("loading-bar");
+        if snap.unverified() {
+            // No bar and no chat: what that server says is not Magma's. Magma's own child can still be stopped.
+            ui.ctx().animate_value_with_time(id, 0.0, 0.0);
+            let own = snap.server.managed_child;
+            let r = tall_button(ui, self.t("stop"), false, own && !self.quitting, height);
+            let r = if own { r } else { r.on_hover_text(self.t("stop_unverified")) };
+            if r.clicked() {
+                self.ctrl.send(Cmd::Stop);
+            }
+            return;
+        }
         if snap.phase == Phase::Starting && !self.quitting {
             let f = snap.health.percent.unwrap_or(0.0) as f32 / 100.0;
             let shown = ui.ctx().animate_value_with_time(id, f, 0.5);
@@ -2447,76 +2555,121 @@ impl BasaltApp {
         }
     }
 
-    fn messages(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        if let Some((err, text)) = snap.message.as_ref().filter(|_| short_notice(snap).is_none()) {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(text)
-                    .size(12.5)
-                    .color(if *err { error_color() } else { fg2() }),
-            );
+    /// Every message is a tab of the memory card, never a line under the button: the window keeps its shape. A new message
+    /// comes to the front; the memory, and the data of the running server, are the other tabs.
+    fn update_tabs(&mut self, snap: &Snapshot) {
+        let all = self.notices(snap);
+        self.understood.retain(|n| all.contains(n));
+        let notices: Vec<Notice> = all.into_iter().filter(|n| !self.understood.contains(n)).collect();
+        if let Some(new) = notices.iter().find(|n| !self.notices_seen.contains(n)) {
+            self.card_tab = CardTab::Notice(new.clone());
         }
-        // that there is no model is already said above, where it is chosen
-        let problems: Vec<&String> = snap.problems.iter().filter(|p| *p != self.t("pf_no_model")).collect();
-        // (nor what the button is for, while nothing is installed)
-        if !snap.phase.active() && !problems.is_empty() && !snap.probing && !self.needs_setup(snap) {
-            ui.add_space(6.0);
-            // One line each, the whole text on hover: with paths, several of them pushed the memory card out of the window.
-            for p in problems {
-                ui.add(egui::Label::new(RichText::new(format!("• {p}")).size(12.5).color(orange())).truncate()).on_hover_text(p.as_str());
-            }
+        self.notices_seen = notices.clone();
+        let mut tabs: Vec<CardTab> = notices.into_iter().map(CardTab::Notice).collect();
+        tabs.push(CardTab::Memory);
+        if snap.phase == Phase::Running && self.cfg.ui.show_status && snap.status.is_some() {
+            tabs.push(CardTab::Data);
+        }
+        if !tabs.contains(&self.card_tab) {
+            self.card_tab = CardTab::Memory;
+        }
+        self.card_tabs = tabs;
+    }
+
+    /// What the state of the server means, and where to look about it (`controller/server.rs`).
+    fn server_notice(&self, snap: &Snapshot) -> Option<Notice> {
+        use crate::controller::server::KeyWarning;
+        let notice = |text: String, hint: Option<(&str, SettingsTab)>| {
+            Some(Notice {
+                text,
+                detail: hint.map(|(key, _)| self.t(key).to_string()),
+                tab: hint.map(|(_, tab)| tab),
+                tone: if hint.is_some() { Tone::Warning } else { Tone::Info },
+                source: Source::Server,
+                generation: snap.server.generation,
+            })
+        };
+        if snap.unverified() {
+            let address = self.cfg.base_url().trim_start_matches("http://").to_string();
+            return notice(self.t("unverified_why").replace("{address}", &address), Some(("unverified_hint", SettingsTab::Install)));
+        }
+        if snap.phase != Phase::Running && snap.phase != Phase::Idle {
+            return None;
+        }
+        if snap.server.model_unknown && snap.phase == Phase::Running {
+            return notice(self.t("state_unknown_why").into(), None);
+        }
+        match snap.server.key_warning {
+            KeyWarning::None => None,
+            KeyWarning::Missing => notice(self.t("key_missing").into(), Some(("key_hint", SettingsTab::Basalt))),
+            KeyWarning::Rejected => notice(self.t("chat_key").into(), Some(("key_hint", SettingsTab::Basalt))),
+        }
+    }
+
+    /// Every message of the window now, in the order of their tabs: what was just done (also a short note), a failed save,
+    /// the server, the network without a key, what is missing to start.
+    fn notices(&self, snap: &Snapshot) -> Vec<Notice> {
+        let notice = |text: String, tone, source, generation| Notice { text, detail: None, tab: None, tone, source, generation };
+        let mut all = vec![];
+        if let Some((err, text)) = &snap.message {
+            // (the same words after another stop, start or test are another message)
+            let occurrence = (snap.stops as u64) << 42 ^ (snap.starts as u64) << 21 ^ snap.test_done as u64;
+            all.push(notice(text.clone(), if *err { Tone::Error } else { Tone::Info }, Source::Message, occurrence));
         }
         if let Some(e) = &self.save_error {
-            ui.label(RichText::new(e).size(12.0).color(error_color()));
+            all.push(notice(e.clone(), Tone::Error, Source::Save, 0));
         }
-        // (the detailed mode says it beside the launch settings)
+        all.extend(self.server_notice(snap));
         if self.cfg.ui.simple && self.cfg.exposed_without_key() {
-            ui.add_space(6.0);
-            let text = RichText::new(self.t("exposed")).size(12.0).color(orange());
-            let r = ui.add(egui::Label::new(text).wrap().selectable(false).sense(Sense::click()));
-            if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(self.t("exposed_hint")).clicked() {
-                (self.view_settings, self.tab) = (true, SettingsTab::Basalt);
-            }
+            all.push(Notice { detail: Some(self.t("exposed_hint").into()), tab: Some(SettingsTab::Basalt), ..notice(self.t("exposed").into(), Tone::Warning, Source::Exposed, 0) });
         }
+        // that there is no model is already said above, where it is chosen; nor what the button is for, while nothing is installed
+        let problems: Vec<&str> = snap.problems.iter().map(String::as_str).filter(|p| *p != self.t("pf_no_model")).collect();
+        if !snap.phase.active() && !problems.is_empty() && !snap.probing && !self.needs_setup(snap) {
+            all.push(Notice { tab: Some(SettingsTab::Install), ..notice(problems.join("\n"), Tone::Warning, Source::Problems, 0) });
+        }
+        all
     }
 
     /// A version of Basalt that has loaded a model here is a tested one: the header no longer warns about it.
     fn mark_tested(&mut self, snap: &Snapshot) {
         let version = snap.probe.as_ref().and_then(|p| p.version.as_deref()).and_then(crate::probe::parse_version);
-        let Some(v) = version.filter(|_| snap.phase == Phase::Running && !snap.probing) else { return };
+        // (only the configured Basalt counts: another server running proves nothing about this version)
+        let verified = snap.server.identity == crate::controller::server::Identity::Verified;
+        let Some(v) = version.filter(|_| snap.phase == Phase::Running && verified && !snap.probing) else { return };
         if crate::probe::parse_version(&self.cfg.tested_version) != Some(v) {
             self.cfg.tested_version = versions::label(v);
             self.save();
         }
     }
 
-    fn data_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        let Some(status) = &snap.status else { return };
+    /// The data of the running server (`/v1/status`), a tab of the memory card: its title, as the memory has, and the rows,
+    /// which scroll inside the card when they do not fit (the card keeps its size).
+    fn data_body(&mut self, ui: &mut egui::Ui, snap: &Snapshot, missing: f32) {
+        let Some(status) = snap.status.clone() else { return };
         let comma = self.lang == Lang::Es;
         let lang = self.lang;
-        card(self.translucent).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::Grid::new("data")
-                .num_columns(2)
-                .spacing([18.0, 6.0])
-                .show(ui, |ui| {
-                    for f in &self.cfg.status_fields {
-                        ui.label(RichText::new(field_label(lang, f)).size(12.5).color(fg2()));
-                        ui.label(
-                            RichText::new(api::format_field(status, f, comma))
-                                .monospace()
-                                .color(fg()),
-                        );
-                        ui.end_row();
-                    }
-                });
+        let top = ui.min_rect().top();
+        ui.label(RichText::new(t(lang, "server_data")).font(semibold(14.0)).color(fg()));
+        let room = (missing - CARD_FRAME - DOTS_ROOM - (ui.cursor().top() - top)).max(0.0);
+        egui::ScrollArea::vertical().id_salt("server-data").auto_shrink([false, false]).max_height(room).show(ui, |ui| {
+            egui::Grid::new("data").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
+                for f in &self.cfg.status_fields {
+                    ui.label(RichText::new(field_label(lang, f)).size(12.5).color(fg2()));
+                    ui.label(RichText::new(api::format_field(&status, f, comma)).monospace().color(fg()));
+                    ui.end_row();
+                }
+            });
         });
+        down_to(ui, missing - CARD_FRAME);
     }
 
     /// VRAM and RAM by parts, and the experts left on the SSD: estimated for the current settings or, while Basalt runs,
     /// what it reported. Until there is something to show, the same bars with a highlight running along them.
     /// `column_h`: height the column must reach with this card (0 = only what it needs).
-    fn memory_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot, column_h: f32) {
+    /// `shown`: its tab (a message or the server data take the place of the memory, inside the same card). `fade`: opacity of
+    /// what is inside. Its tabs are dots inside its bottom edge.
+    fn memory_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot, column_h: f32, shown: &CardTab, fade: f32) {
         let parts_of: [(&str, Color32); 4] = [("mem_others", others()), ("mem_fixed", mem_fixed()), ("mem_experts", flame()), ("mem_kv", good())];
         let lang = self.lang;
         let flags = snap.probe.as_ref().and_then(|p| p.flags.as_ref());
@@ -2528,8 +2681,20 @@ impl BasaltApp {
         };
         between(ui);
         let missing = ui.min_rect().top() + column_h - ui.cursor().top();
-        card(self.translucent).show(ui, |ui| {
+        let outline = card(self.translucent).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.set_opacity(fade);
+            match shown {
+                CardTab::Notice(n) => {
+                    self.notice_body(ui, n, missing);
+                    return;
+                }
+                CardTab::Data => {
+                    self.data_body(ui, snap, missing);
+                    return;
+                }
+                CardTab::Memory => {}
+            }
             let source = match &usage {
                 None if !snap.memory_ready => "mem_loading",
                 None => "",
@@ -2648,7 +2813,8 @@ impl BasaltApp {
                     ui.label(RichText::new(help).size(12.5).color(fg2()));
                 });
             }
-            let natural = ui.min_rect().height() + CARD_FRAME - gap * gaps;
+            // (and the row of dots under it)
+            let natural = ui.min_rect().height() + CARD_FRAME - gap * gaps + DOTS_ROOM;
             if (natural - self.memory_h).abs() > 0.5 {
                 self.memory_h = natural;
                 ui.ctx().request_repaint();
@@ -2656,6 +2822,157 @@ impl BasaltApp {
             // down to its place, whatever is left over
             down_to(ui, missing - CARD_FRAME);
         });
+        self.card_dots(ui, outline.response.rect);
+    }
+
+    /// The tabs of the memory card: a dot each, centred inside its bottom edge, the chosen one bright, and a triangle on each
+    /// side when there are more. At most three dots are seen: going further, the first fades, the rest slide and a new one
+    /// appears in the place of the last. A click on a dot or a triangle chooses that tab.
+    fn card_dots(&mut self, ui: &mut egui::Ui, card: egui::Rect) {
+        let tabs = self.card_tabs.clone();
+        let n = tabs.len();
+        if n == 0 {
+            return;
+        }
+        let chosen = tabs.iter().position(|t| *t == self.card_tab).unwrap_or(0);
+        let seen = n.min(DOTS_SEEN);
+        let first_target = chosen.saturating_sub(1).min(n - seen) as f32;
+        let first = ui.ctx().animate_value_with_time(egui::Id::new("card-dots"), first_target, NOTICE_FADE);
+        let y = card.bottom() - dots_center();
+        let left = card.center().x - (seen as f32 - 1.0) / 2.0 * DOT_STEP;
+        for (i, tab) in tabs.iter().enumerate() {
+            let at = i as f32 - first;
+            let shown = (at + 1.0).min(seen as f32 - at).clamp(0.0, 1.0);
+            if shown <= 0.0 {
+                continue;
+            }
+            let c = egui::pos2(left + at * DOT_STEP, y);
+            let strength = if i == chosen { 1.0 } else { 0.35 };
+            ui.painter().circle_filled(c, DOT / 2.0, alpha(fg(), (255.0 * strength * shown) as u8));
+            let hit = egui::Rect::from_center_size(c, Vec2::splat(DOT_STEP));
+            if shown > 0.5 && ui.interact(hit, ui.id().with(("card-dot", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                self.card_tab = tab.clone();
+            }
+        }
+        if n < 2 {
+            return;
+        }
+        for (side, to) in [(-1.0f32, chosen.checked_sub(1)), (1.0, Some(chosen + 1).filter(|i| *i < n))] {
+            let x = if side < 0.0 { left - DOT_STEP } else { left + (seen as f32 - 1.0) * DOT_STEP + DOT_STEP };
+            let c = egui::pos2(x, y);
+            let col = alpha(fg(), if to.is_some() { 255 } else { 70 });
+            let (w, h) = (DOT, DOT + 2.0);
+            let tip = c + Vec2::new(side * w / 2.0, 0.0);
+            let back = c - Vec2::new(side * w / 2.0, 0.0);
+            let points = vec![tip, back + Vec2::new(0.0, -h / 2.0), back + Vec2::new(0.0, h / 2.0)];
+            ui.painter().add(egui::Shape::convex_polygon(points, col, Stroke::NONE));
+            let hit = egui::Rect::from_center_size(c, Vec2::splat(DOT_STEP));
+            let r = ui.interact(hit, ui.id().with(("card-arrow", side as i32)), if to.is_some() { Sense::click() } else { Sense::hover() });
+            if let Some(i) = to {
+                if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    self.card_tab = tabs[i].clone();
+                }
+            }
+        }
+    }
+
+    /// The notice inside the memory card: what it says and where to look, centred, and its buttons below. The space from
+    /// the edge of the card to the text, from the text to the buttons and from the buttons to the other edge is the same.
+    /// The card keeps the memory card's size; a text that does not fit there scrolls inside it, the buttons stay.
+    fn notice_body(&mut self, ui: &mut egui::Ui, n: &Notice, missing: f32) {
+        let width = ui.available_width();
+        let paragraph = |ui: &egui::Ui, text: &str, size: f32, color: Color32| {
+            let format = egui::TextFormat { font_id: egui::FontId::proportional(size), color, ..Default::default() };
+            let mut job = egui::text::LayoutJob::single_section(keep_together(text), format);
+            job.wrap.max_width = width;
+            job.halign = Align::Center;
+            ui.fonts(|f| f.layout_job(job))
+        };
+        let color = match n.tone {
+            Tone::Error => error_color(),
+            Tone::Warning => orange(),
+            Tone::Info => fg2(),
+        };
+        let main = paragraph(ui, &n.text, 13.0, color);
+        let detail = n.detail.as_ref().map(|d| paragraph(ui, d, 12.5, fg2()));
+        // The spaces are measured to the ink: a row of text has room above and below its letters, and counting from the
+        // row made the space above and between look larger than the one below the buttons.
+        let ink = |g: &egui::Galley| g.rows.iter().map(|r| r.visuals.mesh_bounds).filter(|b| b.is_positive()).fold(None, |a: Option<(f32, f32)>, b| {
+            Some(a.map_or((b.top(), b.bottom()), |(t, d)| (t.min(b.top()), d.max(b.bottom()))))
+        });
+        let detail_at = main.size().y + NOTICE_HINT_GAP;
+        let (ink_top, mut ink_bottom) = ink(&main).unwrap_or((0.0, main.size().y));
+        if let Some((_, b)) = detail.as_ref().and_then(|d| ink(d)) {
+            ink_bottom = detail_at + b;
+        }
+        let text_h = ink_bottom - ink_top;
+        // the buttons, as wide as their words: "Entendido" stands out; a problem that stops the start has none, only where to see to it
+        let font = egui::FontId::proportional(12.5);
+        let pad = ui.spacing().button_padding;
+        let gap = ui.spacing().item_spacing.x;
+        let mut buttons = vec![];
+        if n.tab.is_some() {
+            buttons.push((self.t("open_settings"), false));
+        }
+        if n.source != Source::Problems {
+            buttons.push((self.t("understood"), true));
+        }
+        let widths: Vec<f32> = buttons.iter().map(|(text, _)| ui.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), fg()).size().x) + 2.0 * pad.x).collect();
+        let row_w = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
+        let row_h = if buttons.is_empty() { 0.0 } else { ui.fonts(|f| f.row_height(&font)) + 2.0 * pad.y };
+        let parts = if buttons.is_empty() { 2.0 } else { 3.0 };
+        // The top edge counts from the card's border (its margin is already part of that space), the bottom one from the top
+        // of its row of dots.
+        let edge = CARD_FRAME / 2.0;
+        let dots = dots_center() + DOT / 2.0;
+        self.notice_h = parts * edge + text_h + row_h + dots;
+        // the memory card's size: down to the end of the column, or what the memory needed; only the first time, its own
+        let card = if missing > 0.0 { missing } else if self.memory_h > 0.0 { self.memory_h } else { self.notice_h };
+        let space = ((card - dots - text_h - row_h) / parts).max(edge);
+        let top = ui.min_rect().top();
+        let left = ui.min_rect().left();
+        let center = left + width / 2.0;
+        let text_top = top + space - edge;
+        // what the text may take: all of it, or what the buttons and the spaces leave, scrolling inside the card
+        let room = card - dots - space * 2.0 - if buttons.is_empty() { 0.0 } else { space + row_h };
+        let draw = |ui: &egui::Ui, at: f32| {
+            ui.painter().galley(egui::pos2(center, at - ink_top), main.clone(), fg());
+            if let Some(d) = &detail {
+                ui.painter().galley(egui::pos2(center, at - ink_top + detail_at), d.clone(), fg());
+            }
+        };
+        if text_h <= room + 0.5 {
+            draw(ui, text_top);
+        } else {
+            let area = egui::Rect::from_min_size(egui::pos2(left, text_top), Vec2::new(width, room));
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Min)));
+            egui::ScrollArea::vertical().id_salt("notice-text").auto_shrink([false, false]).max_height(room).show(&mut inner, |ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, text_h), Sense::hover());
+                draw(ui, rect.top());
+            });
+        }
+        let mut x = center - row_w / 2.0;
+        let row_top = text_top + text_h.min(room) + space;
+        for ((text, primary), w) in buttons.into_iter().zip(widths) {
+            let rect = egui::Rect::from_min_size(egui::pos2(x, row_top), Vec2::new(w, row_h));
+            if ui.put(rect, notice_button(text, primary)).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                match (primary, n.source) {
+                    (false, _) => (self.view_settings, self.tab) = (true, n.tab.unwrap_or(self.tab)),
+                    (true, source) => {
+                        // to the next tab: the next message, or the memory
+                        let at = self.card_tabs.iter().position(|t| *t == CardTab::Notice(n.clone()));
+                        self.card_tab = at.and_then(|i| self.card_tabs.get(i + 1)).cloned().unwrap_or(CardTab::Memory);
+                        if source == Source::Save {
+                            self.save_error = None;
+                        } else {
+                            self.understood.push(n.clone());
+                        }
+                    }
+                }
+            }
+            x += w + gap;
+        }
+        down_to(ui, card - CARD_FRAME);
     }
 
     /// Options this computer can use (those for several GPUs only with more than one), as indexes.
@@ -3275,7 +3592,6 @@ mod tests {
             cfg.basalt_dir = root.join("basalt-v0.8.0").display().to_string();
             cfg.executable = root.join("basalt-v0.8.0").join("missing-engine").display().to_string();
             cfg.ui.language = "es".into();
-            cfg.ui.show_memory = false;
             cfg.ui.show_status = false;
             cfg.set("port", server.port.to_string());
             cfg.models_dir = root.display().to_string();
@@ -3377,6 +3693,12 @@ mod tests {
             label_w: 0.0,
             button_h: BUTTON_H.1,
             memory_h: 0.0,
+            card_tab: CardTab::Memory,
+            card_shown: CardTab::Memory,
+            card_tabs: vec![],
+            notices_seen: vec![],
+            understood: vec![],
+            notice_h: 0.0,
             marks: vec![],
             tab_h: 0.0,
             last_learned: 0,
@@ -3568,5 +3890,122 @@ mod tests {
         // (the engine is missing: the start fails, but it was asked for with the new model)
         assert_eq!(snap.phase, Phase::Error);
         assert!(!snap.refused && waiting(&rig.app).is_none());
+    }
+
+    /// Every message of the window goes in the memory card's place, one at a time: first what was just done, then a failed
+    /// save, then what is missing to start (which has no "Entendido" and goes only when it is solved).
+    #[test]
+    fn the_messages_take_turns_in_the_memory_card() {
+        let root = std::env::temp_dir().join(format!("magma-notices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config::default();
+        cfg.basalt_dir = root.join("missing-basalt").display().to_string();
+        cfg.ui.language = "es".into();
+        let mut app = headless(cfg, root.join("magma.json"));
+        let problem = t(Lang::Es, "pf_dir_missing").to_string();
+        let mut snap = Snapshot { message: Some((true, "Basalt terminó: falta memoria".into())), problems: vec![problem.clone(), t(Lang::Es, "pf_no_model").into()], ..Default::default() };
+        app.save_error = Some("disco lleno".into());
+        let all = app.notices(&snap);
+        let order: Vec<(Source, Tone)> = all.iter().map(|n| (n.source, n.tone)).collect();
+        assert_eq!(order, [(Source::Message, Tone::Error), (Source::Save, Tone::Error), (Source::Problems, Tone::Warning)]);
+        assert_eq!(all[2].text, problem, "the missing model is said where the model is chosen");
+        assert_eq!(all[2].tab, Some(SettingsTab::Install));
+        // understood: the message stays away for this stop, and comes back with the same words after another one
+        app.understood.push(all[0].clone());
+        assert!(!app.notices(&snap).iter().any(|n| !app.understood.contains(n) && n.source == Source::Message));
+        snap.stops += 1;
+        assert!(app.notices(&snap).iter().any(|n| !app.understood.contains(n) && n.source == Source::Message));
+        // a short note is a tab too, in the colour of information
+        snap.message = Some((false, "Basalt detenido".into()));
+        assert!(app.notices(&snap).iter().any(|n| n.source == Source::Message && n.tone == Tone::Info));
+        // with Basalt running, what is missing to start is not said
+        snap.phase = Phase::Running;
+        assert!(!app.notices(&snap).iter().any(|n| n.source == Source::Problems));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The memory card's tabs: the messages first, then the memory, then the server data while it runs. A new message comes
+    /// to the front; one understood goes, and so does its tab.
+    #[test]
+    fn the_memory_card_has_a_tab_for_each_message() {
+        let root = std::env::temp_dir().join(format!("magma-tabs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config::default();
+        cfg.ui.language = "es".into();
+        cfg.ui.show_status = true;
+        let mut app = headless(cfg, root.join("magma.json"));
+        let mut snap = Snapshot::default();
+        app.update_tabs(&snap);
+        assert_eq!((app.card_tabs.clone(), app.card_tab.clone()), (vec![CardTab::Memory], CardTab::Memory), "one tab, one dot");
+        snap.message = Some((true, "Basalt terminó".into()));
+        app.save_error = Some("disco lleno".into());
+        app.update_tabs(&snap);
+        let kinds: Vec<_> = app.card_tabs.iter().map(|t| match t { CardTab::Notice(n) => Some(n.source), _ => None }).collect();
+        assert_eq!(kinds, [Some(Source::Message), Some(Source::Save), None]);
+        assert!(matches!(&app.card_tab, CardTab::Notice(n) if n.source == Source::Message), "a new message comes to the front");
+        // chosen by hand, the memory stays chosen while nothing new comes
+        app.card_tab = CardTab::Memory;
+        app.update_tabs(&snap);
+        assert_eq!(app.card_tab, CardTab::Memory);
+        // understood: that tab goes; the server data is a tab only while it runs and has something to show
+        let CardTab::Notice(first) = app.card_tabs[0].clone() else { panic!() };
+        app.understood.push(first);
+        snap.phase = Phase::Running;
+        snap.status = Some(serde_json::json!({}));
+        app.update_tabs(&snap);
+        let kinds: Vec<_> = app.card_tabs.iter().map(|t| match t { CardTab::Notice(n) => Some(n.source), _ => None }).collect();
+        assert_eq!(kinds, [Some(Source::Save), None, None]);
+        assert_eq!(app.card_tabs.last(), Some(&CardTab::Data));
+        // a chosen tab that goes leaves the memory chosen
+        app.card_tab = CardTab::Data;
+        snap.phase = Phase::Stopped;
+        app.update_tabs(&snap);
+        assert_eq!(app.card_tab, CardTab::Memory);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A path to a setting stays on one line in a notice; the rest of the text can break anywhere it usually does.
+    #[test]
+    fn notices_keep_the_paths_together() {
+        let nb = '\u{a0}';
+        for lang in [Lang::Es, Lang::En] {
+            let kept = keep_together(t(lang, "unverified_hint"));
+            let inside = &kept[kept.find('(').unwrap()..=kept.find(')').unwrap()];
+            assert!(!inside.contains(' ') && inside.contains(nb), "{inside}");
+            assert!(kept.starts_with(&t(lang, "unverified_hint")[..5]) && kept.contains(' '), "outside, spaces stay: {kept}");
+            let key = keep_together(t(lang, "key_hint"));
+            assert!(key.contains(&format!("{nb}→{nb}")), "{key}");
+        }
+        assert_eq!(keep_together("Revisa «Clave API» ya"), format!("Revisa «Clave{nb}API» ya"));
+        assert_eq!(keep_together("a (b c) d"), format!("a (b{nb}c) d"));
+    }
+
+    /// Decision 4: the foreign server of the rig is said to be unverified, with where to look, and nothing it says about its
+    /// model is taken. The chat is not opened for it, also when asked for (tray, chat at start).
+    #[test]
+    fn a_foreign_server_is_unverified() {
+        let mut rig = Rig::new("unverified");
+        let snap = rig.wait(|s| s.foreign());
+        assert_eq!((snap.word(Lang::Es), snap.word(Lang::En)), ("Sin verificar".into(), "Unverified".into()));
+        assert!(!snap.can_chat() && !snap.server.managed_child);
+        let notice = rig.app.server_notice(&snap).unwrap();
+        assert!(notice.text.contains(&format!(" 127.0.0.1:{},", rig.server.port)), "{notice:?}");
+        assert_eq!((notice.tab, notice.detail.as_deref(), notice.tone), (Some(SettingsTab::Install), Some(t(Lang::Es, "unverified_hint")), Tone::Warning));
+        assert!(rig.app.notices(&snap).contains(&notice));
+        let said = rig.app.chat_server(&snap);
+        assert_eq!((said.context, said.percent, said.model.as_str()), (None, None, "old"), "the configured file, not the answer");
+        rig.app.chat_wanted = true;
+        let _ = rig.app.ctx.clone().run(egui::RawInput::default(), |ctx| rig.app.chat_window(ctx, &snap));
+        assert!(rig.app.chat.is_none(), "not opened");
+        // Once it is the configured Basalt, it is as before.
+        let mut verified = snap.clone();
+        verified.server.identity = crate::controller::server::Identity::Verified;
+        assert!(verified.can_chat() && rig.app.server_notice(&verified).is_none());
+        verified.server.key_warning = crate::controller::server::KeyWarning::Missing;
+        let key = rig.app.server_notice(&verified).unwrap();
+        assert_eq!((key.text.as_str(), key.tab), (t(Lang::Es, "key_missing"), Some(SettingsTab::Basalt)));
+        assert_eq!(rig.app.chat_server(&verified).context, Some(32768));
     }
 }

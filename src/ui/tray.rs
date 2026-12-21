@@ -1,6 +1,6 @@
 //! Icon in the tray: what its menu says and what each thing does. How it is shown is of each system (`windows.rs`, `linux.rs`).
 
-use crate::controller::{Cmd, Controller, Phase};
+use crate::controller::{Cmd, Controller, Phase, Snapshot};
 use crate::i18n::{t, Lang};
 use crate::platform;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,8 +56,11 @@ enum Then {
 
 fn obey(ctrl: &Controller, order: Order) -> Then {
     let cfg = ctrl.config();
+    let snap = ctrl.snapshot();
     match order {
-        Order::StartStop => match ctrl.phase() {
+        Order::StartStop => match snap.phase {
+            // nothing here may stop a server that Magma could not verify and did not start
+            _ if snap.foreign() => {}
             Phase::Running | Phase::Starting | Phase::Idle => ctrl.send(Cmd::Stop),
             Phase::Stopped | Phase::Error if cfg.is_new(&cfg.model) => START_REQUESTED.store(true, Ordering::SeqCst),
             Phase::Stopped | Phase::Error => ctrl.send(Cmd::Start),
@@ -71,7 +74,7 @@ fn obey(ctrl: &Controller, order: Order) -> Then {
             platform::copy_text(&format!("{}/v1", cfg.shared_url()));
         }
         Order::Quit => {
-            let then = quit(ctrl.phase().active(), UNSAVED.load(Ordering::SeqCst));
+            let then = quit(stops_on_quit(&snap), UNSAVED.load(Ordering::SeqCst));
             if then == Then::Show {
                 QUIT_REQUESTED.store(true, Ordering::SeqCst);
             }
@@ -79,6 +82,11 @@ fn obey(ctrl: &Controller, order: Order) -> Then {
         }
     }
     Then::Nothing
+}
+
+/// Quitting stops Basalt too. A server that Magma could not verify and did not start is left alone.
+fn stops_on_quit(snap: &Snapshot) -> bool {
+    snap.phase.active() && !snap.foreign()
 }
 
 /// With something to stop or to save, the window shows up, sees to it and closes itself.
@@ -104,11 +112,13 @@ struct Look {
 
 impl Look {
     fn of(ctrl: &Controller) -> Look {
-        let lang = cur_lang();
-        let snap = ctrl.snapshot();
+        Look::from(&ctrl.snapshot(), &ctrl.config().shared_url(), cur_lang())
+    }
+
+    fn from(snap: &Snapshot, url: &str, lang: Lang) -> Look {
         let mut tip = format!("Basalt — {}", snap.word(lang));
         if snap.phase.active() {
-            tip += &format!("\n{}", ctrl.config().shared_url().trim_start_matches("http://"));
+            tip += &format!("\n{}", url.trim_start_matches("http://"));
         }
         Look {
             tip,
@@ -116,12 +126,12 @@ impl Look {
                 Phase::Stopped | Phase::Error => (t(lang, "start"), true),
                 Phase::Stopping => (t(lang, "stopping_btn"), false),
                 Phase::Testing => (t(lang, "test_running"), false),
-                _ => (t(lang, "stop"), true),
+                _ => (t(lang, "stop"), !snap.foreign()),
             },
-            chat: (t(lang, "chat"), snap.phase == Phase::Running),
+            chat: (t(lang, "chat"), snap.can_chat()),
             web: t(lang, "open_web"),
             copy: t(lang, "tray_copy_api"),
-            quit: t(lang, if snap.phase.active() { "tray_quit_stop" } else { "tray_quit" }),
+            quit: t(lang, if stops_on_quit(snap) { "tray_quit_stop" } else { "tray_quit" }),
         }
     }
 }
@@ -145,5 +155,41 @@ mod tests {
         assert!(CHAT_REQUESTED.swap(false, Ordering::SeqCst), "the window opens it");
         // what has to be asked or stopped first needs the window
         assert_eq!([(false, false), (true, false), (false, true)].map(|(active, unsaved)| quit(active, unsaved)), [Then::Quit, Then::Show, Then::Show]);
+    }
+
+    /// A server that answers but is not verified as the configured Basalt: quit only, no stop and no chat, unless Magma
+    /// started it itself (its own child can still be stopped).
+    #[test]
+    fn the_menu_with_an_unverified_server() {
+        use crate::controller::server::{Identity, Server};
+        let snap = |phase, identity, managed_child| Snapshot {
+            phase,
+            server: Server { identity, managed_child, ..Default::default() },
+            ..Default::default()
+        };
+        for lang in [Lang::Es, Lang::En] {
+            for phase in [Phase::Starting, Phase::Running, Phase::Idle] {
+                let foreign = snap(phase, Identity::Unverified, false);
+                let look = Look::from(&foreign, "http://127.0.0.1:8090", lang);
+                assert!(look.tip.starts_with(&format!("Basalt — {}\n", t(lang, "unverified"))), "{look:?}");
+                assert_eq!((look.start_stop, look.chat.1, look.quit), ((t(lang, "stop"), false), false, t(lang, "tray_quit")));
+                assert!(!stops_on_quit(&foreign));
+                let child = snap(phase, Identity::Unverified, true);
+                let look = Look::from(&child, "http://127.0.0.1:8090", lang);
+                assert_eq!((look.start_stop.1, look.chat.1, look.quit), (true, false, t(lang, "tray_quit_stop")), "{phase:?}");
+                assert!(stops_on_quit(&child));
+            }
+            // verified, and while it is still being found out (Magma's own start): as before
+            for identity in [Identity::Verified, Identity::Pending] {
+                let look = Look::from(&snap(Phase::Running, identity, identity == Identity::Pending), "http://127.0.0.1:8090", lang);
+                assert_eq!((look.start_stop, look.chat.1, look.quit), ((t(lang, "stop"), true), true, t(lang, "tray_quit_stop")));
+                assert!(look.tip.starts_with(&format!("Basalt — {}\n", t(lang, "running"))));
+            }
+            // Basalt answers without saying whether a model is loaded
+            let mut unknown = snap(Phase::Running, Identity::Verified, false);
+            unknown.server.model_unknown = true;
+            let look = Look::from(&unknown, "http://127.0.0.1:8090", lang);
+            assert!(look.tip.starts_with(&format!("Basalt — {}\n", t(lang, "state_unknown"))) && look.chat.1);
+        }
     }
 }

@@ -25,7 +25,6 @@ fn fixture(
     cfg.executable = crate::platform::exe_path(std::process::id()).unwrap().display().to_string();
     cfg.basalt_dir.clear();
     cfg.ui.show_status = false;
-    cfg.ui.show_memory = false;
     let mut worker = Worker::new(Default::default(), Arc::new(Mutex::new(cfg)), Lang::En, Arc::new(|| {}), Default::default());
     let done = Arc::new(AtomicBool::new(false));
     let end = done.clone();
@@ -106,7 +105,6 @@ fn s1_controller_separates_reachability_identity_and_access() {
                     {
                         let mut cfg = w.cfg.lock().unwrap();
                         cfg.ui.show_status = true;
-                        cfg.ui.show_memory = true;
                         if !same { cfg.executable = "missing-test-engine".into(); }
                         if keyed { cfg.extra_args.push("--api-key=dummy".into()); }
                     }
@@ -223,6 +221,8 @@ fn managed_child_keeps_its_phase_but_loses_access_while_pending() {
             "/health" if loaded => (200, r#"{"loaded":true}"#),
             "/health" => (200, r#"{"loaded":false}"#),
             "/v1/models" => (200, "{}"),
+            // (the memory card is always shown: a verified running server is also asked its status)
+            "/v1/status" => (200, "{}"),
             _ => panic!("unexpected request"),
         }, |w| {
             // Finish the first read before simulating a missed poll. A late reply
@@ -268,6 +268,8 @@ fn rotating_key_file_contents_rechecks_models_at_the_same_path() {
         ("/health", None) => (200, r#"{"loaded":true,"model":"same"}"#),
         ("/v1/models", Some("Bearer dummy-A")) => (401, ""),
         ("/v1/models", Some("Bearer dummy-B")) => (200, "{}"),
+        // (the memory card is always shown: a verified running server is also asked its status)
+        ("/v1/status", _) => (200, "{}"),
         _ => panic!("unexpected route or credentials"),
     }, |w| {
         std::fs::write(&key.0, "dummy-A\n").unwrap();
@@ -317,6 +319,8 @@ fn models_retry_once_and_ignore_obsolete_replies() {
     let mut attempt = 0;
     let requests = fixture(move |req| {
         if req.path == "/health" { return (200, r#"{"loaded":true}"#); }
+        // (the memory card is always shown: a verified running server is also asked its status)
+        if req.path == "/v1/status" { return (200, "{}"); }
         attempt += 1;
         match attempt {
             1 | 2 => (503, ""),

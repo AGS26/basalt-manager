@@ -407,11 +407,6 @@ impl BasaltApp {
                     }
                 });
                 ui.add_space(4.0);
-                let memory = app.cfg.ui.show_memory;
-                check(ui, &mut app.cfg.ui.show_memory, "menu_show_memory");
-                if memory != app.cfg.ui.show_memory {
-                    app.sizes[0] = None; // the simple window has another height
-                }
                 check(ui, &mut app.cfg.ui.show_status, "menu_show_status");
                 ui.add_space(GAP);
                 app.marks.push(ui.cursor().top());
@@ -784,12 +779,13 @@ impl BasaltApp {
         let (dir, model, logs) = (e.basalt_dir.trim().to_string(), e.model.trim().to_string(), e.log_dir.trim().to_string());
         let dirty = dir != self.cfg.basalt_dir || model != self.cfg.model || logs != self.cfg.log_dir;
         let mut save = false;
+        let locked = install_locked(snap);
         let row = Vec2::new(ui.available_width(), H);
         ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
             ui.allocate_ui(Vec2::new(140.0, H), |ui| {
-                save = tall_button(ui, t(lang, "save"), true, dirty && !snap.phase.active(), H).clicked();
+                save = tall_button(ui, t(lang, "save"), true, dirty && !locked, H).clicked();
             });
-            if snap.phase.active() {
+            if locked {
                 ui.label(RichText::new(t(lang, "install_locked")).size(11.5).color(fg3()));
             }
         });
@@ -810,6 +806,13 @@ impl BasaltApp {
             }
         }
     }
+}
+
+/// Basalt keeps the installation busy. A server that Magma could not verify and did not start does not: the way out may be
+/// precisely another folder. Nothing of Magma's may be under way then either (a start asked for; a stop or a test are
+/// phases of their own).
+fn install_locked(snap: &Snapshot) -> bool {
+    snap.phase.active() && !(snap.foreign() && !snap.asked)
 }
 
 /// A name with, at the other end, a button of its own. Returns whether it was clicked.
@@ -886,6 +889,31 @@ fn limit_row(ui: &mut egui::Ui, lang: Lang, o: &mut config::LaunchOption, stops:
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, PointerButton};
+
+    /// Another installation folder can be saved while only a server that Magma could not verify answers, and only then.
+    #[test]
+    fn the_installation_is_free_beside_a_foreign_server() {
+        use crate::controller::server::{Identity, Server};
+        let snap = |phase, identity, managed_child, asked| Snapshot {
+            phase,
+            server: Server { identity, managed_child, ..Default::default() },
+            asked,
+            ..Default::default()
+        };
+        for phase in [Phase::Starting, Phase::Running, Phase::Idle] {
+            assert!(!install_locked(&snap(phase, Identity::Unverified, false, false)), "{phase:?}");
+            assert!(install_locked(&snap(phase, Identity::Unverified, false, true)), "a start asked for: {phase:?}");
+            assert!(install_locked(&snap(phase, Identity::Unverified, true, false)), "Magma's own child: {phase:?}");
+            assert!(install_locked(&snap(phase, Identity::Verified, false, false)), "the configured Basalt: {phase:?}");
+            assert!(install_locked(&snap(phase, Identity::Pending, true, false)), "still finding out: {phase:?}");
+        }
+        for phase in [Phase::Stopping, Phase::Testing] {
+            assert!(install_locked(&snap(phase, Identity::Unverified, false, false)), "{phase:?}");
+        }
+        for phase in [Phase::Stopped, Phase::Error] {
+            assert!(!install_locked(&snap(phase, Identity::Offline, false, false)), "{phase:?}");
+        }
+    }
 
     #[test]
     fn the_limit_with_the_mouse_and_the_keyboard() {

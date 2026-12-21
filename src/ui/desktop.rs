@@ -46,11 +46,11 @@ pub fn wait_in_tray(cfg: Config, lang: Lang) -> Option<Controller> {
     while rx.recv().is_ok() {
         while rx.try_recv().is_ok() {}
         tray::refresh(&ctrl);
-        let phase = ctrl.phase();
-        if std::mem::replace(&mut loading, phase == Phase::Starting) && phase == Phase::Running && ctrl.config().ui.chat_at_start {
+        let snap = ctrl.snapshot();
+        if std::mem::replace(&mut loading, snap.phase == Phase::Starting) && snap.can_chat() && ctrl.config().ui.chat_at_start {
             tray::CHAT_REQUESTED.store(true, Ordering::SeqCst);
         }
-        if tray::QUIT_REQUESTED.load(Ordering::SeqCst) && !phase.active() {
+        if tray::QUIT_REQUESTED.load(Ordering::SeqCst) && !snap.phase.active() {
             tray::remove();
             return None;
         }
