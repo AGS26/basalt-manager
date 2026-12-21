@@ -153,6 +153,7 @@ impl Snapshot {
 }
 
 pub enum Cmd {
+    ChatSucceeded(u64),
     Start,
     Stop,
     /// A stop before another model, context or version, which the window makes only if the stop goes well. Until then it
@@ -435,6 +436,7 @@ impl Worker {
                 _ => Duration::from_secs(4),
             };
             match rx.recv_timeout(interval) {
+                Ok(Cmd::ChatSucceeded(generation)) => self.monitor.chat_succeeded(generation),
                 Ok(Cmd::Start) => self.start(),
                 Ok(Cmd::Stop) => self.stop(false),
                 Ok(Cmd::Change) => self.stop(true),

@@ -33,6 +33,12 @@ pub struct Server {
     pub managed_child: bool,
 }
 
+impl Server {
+    pub fn allows_chat(self, phase: Phase) -> bool {
+        self.identity == Identity::Verified && !self.model_unknown && matches!(phase, Phase::Running | Phase::Idle)
+    }
+}
+
 // Private to the worker. Never publish credentials or include them in diagnostics.
 #[derive(PartialEq)]
 struct Query {
@@ -58,6 +64,14 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
+    pub(super) fn chat_succeeded(&mut self, generation: u64) {
+        if self.server.generation == generation {
+            self.server.key_warning = KeyWarning::None;
+            // A late models 401 cannot overrule the chat's own answer.
+            self.pending = None;
+        }
+    }
+
     pub(super) fn ready(&self) -> bool {
         self.query.is_some()
     }

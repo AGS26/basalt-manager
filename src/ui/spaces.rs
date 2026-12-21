@@ -137,12 +137,14 @@ const ALMOST: f64 = 0.9;
 
 /// Reads the files, and counts what each one takes: as the model in use counts it or, if it cannot be asked, as it did where
 /// it was exported, or by its length.
-pub(super) fn read_imports(paths: &[PathBuf], cfg: &Config, model: &str) -> Vec<Imported> {
+pub(super) fn read_imports(paths: &[PathBuf], ctrl: &Controller, server: &Server) -> Vec<Imported> {
     let read = |path: &PathBuf| {
         let file = path.file_name().unwrap_or_default().to_string_lossy().to_string();
         let Some((messages, before)) = export::read(path) else { return Imported { file, messages: None, used: 0 } };
         let texts: Vec<(bool, &str)> = messages.iter().map(|m| (m.mine, m.text.as_str())).collect();
-        let used = api::count_tokens(cfg, model, &texts).unwrap_or(if before > 0 { before } else { guess(&texts) });
+        // The listener can change while the file dialog is open or between files.
+        let used = if server.can_count(&ctrl.snapshot()) { api::count_tokens(&ctrl.config(), &server.model, &texts) } else { None }
+            .unwrap_or_else(|| if before > 0 { before } else { guess(&texts) });
         Imported { file, messages: Some(messages), used }
     };
     paths.iter().map(read).collect()

@@ -307,7 +307,7 @@ executable is the AppImage, so `portable.txt` goes beside it. See
 Magma.exe                     opens the window
 Magma.exe start               starts Basalt and waits until the model is loaded
 Magma.exe stop                unloads the model and stops Basalt
-Magma.exe status              shows whether Basalt is up
+Magma.exe status              checks whether the configured Basalt is responding
 Magma.exe args                dry run: what is detected and the command line that would be used
 Magma.exe test                runs the performance test and saves its recommendation for the automatic settings
 Magma.exe versions            lists the versions of Basalt: installed (* in use) and published
@@ -320,6 +320,16 @@ Magma.exe --models            opens the window with the models to download
 Magma.exe --setup             opens the window of the first installation
 Magma.exe --versions          opens the window with the versions of Magma and Basalt
 ```
+
+**Compatibility change for scripts.** `status` now exits with **4** when a server answers but Magma
+cannot verify that it belongs to the configured installation. It omits the reported model and context
+in that case. Exit **3** means no response. Exit **0** means a verified server answered, even if the
+model is still loading or its state is unknown.
+
+An open chat keeps your draft while the server is unverified or its model state is unknown.
+Sending, retrying and asking for a summary wait for verification and a known state. Imports use
+the saved token count or a local estimate in the meantime. An API key warning from the model list
+still lets you send a message. A successful reply clears the warning for that server and key.
 
 Diagnostics: set the environment variable `MAGMA_DEBUG` to log every mouse click the window receives to
 `%TEMP%\magma-debug.log`.

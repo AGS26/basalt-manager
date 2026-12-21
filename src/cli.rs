@@ -18,6 +18,29 @@ pub fn is_cli(arg: Option<&str>) -> bool {
     )
 }
 
+fn status(h: &api::Health, verified: bool) -> (i32, &'static str) {
+    match (h.reachable, verified, h.loaded, h.loading) {
+        (false, ..) => (3, "stopped"),
+        (_, false, ..) => (4, "unverified"),
+        (_, _, Some(true), _) => (0, "running"),
+        (_, _, _, Some(true)) => (0, "starting"),
+        _ if h.starting => (0, "starting"),
+        (_, _, Some(false), _) => (0, "idle"),
+        _ => (0, "state_unknown"),
+    }
+}
+
+#[test]
+fn status_requires_a_verified_responder() {
+    let mut h = api::Health::default();
+    assert_eq!(status(&h, false), (3, "stopped"));
+    h.reachable = true;
+    assert_eq!(status(&h, true), (0, "state_unknown"));
+    h.loaded = Some(true);
+    assert_eq!(status(&h, false), (4, "unverified"));
+    assert_eq!(status(&h, true), (0, "running"));
+}
+
 fn out(s: &str) {
     let mut o = std::io::stdout();
     let _ = writeln!(o, "{s}");
@@ -42,16 +65,12 @@ pub fn run(args: &[String]) -> i32 {
     let lang = Lang::from_pref(&cfg.ui.language);
     match args.first().map(String::as_str) {
         Some("status") => {
+            let pin = launcher::pin_listener(&cfg);
             let h = api::health(&cfg);
-            let word = match (h.reachable, h.loaded, h.loading) {
-                (false, _, _) => t(lang, "stopped"),
-                (true, Some(true), _) => t(lang, "running"),
-                (true, _, Some(true)) => t(lang, "starting"),
-                (true, Some(false), _) => t(lang, "idle"),
-                _ => t(lang, "running"),
-            };
+            let (code, state) = status(&h, pin.is_some_and(|p| p.current()));
+            let word = t(lang, state);
             out(&format!("Basalt: {word}"));
-            if h.reachable {
+            if code == 0 {
                 out(&format!(
                     "  {}   API: {}/v1",
                     cfg.base_url(),
@@ -64,11 +83,7 @@ pub fn run(args: &[String]) -> i32 {
                     ));
                 }
             }
-            if h.reachable {
-                0
-            } else {
-                3
-            }
+            code
         }
         Some("start") => {
             let p = probe::run(&cfg);
@@ -331,7 +346,7 @@ pub fn run(args: &[String]) -> i32 {
             out("  Magma.exe                     opens the window");
             out("  Magma.exe start               starts Basalt and waits until the model is loaded");
             out("  Magma.exe stop                unloads the model and stops Basalt");
-            out("  Magma.exe status              shows whether Basalt is up");
+            out(&format!("  Magma.exe status              {}", t(lang, "cli_status")));
             out("  Magma.exe args                dry run: what is detected and the command line that would be used");
             out("  Magma.exe test                runs the performance test and saves Auto's recommendation");
             out("  Magma.exe versions            lists the versions of Basalt: installed (* in use) and published");

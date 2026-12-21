@@ -6,6 +6,23 @@ use std::net::TcpListener;
 use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
 use std::time::Duration;
 
+#[test]
+fn successful_chat_overrides_only_its_own_models_warning() {
+    let mut monitor = Monitor::default();
+    monitor.server.generation = 2;
+    for warning in [KeyWarning::Missing, KeyWarning::Rejected] {
+        monitor.server.key_warning = warning;
+        let (tx, rx) = mpsc::channel();
+        monitor.pending = Some(rx);
+        monitor.chat_succeeded(1);
+        assert_eq!(monitor.server.key_warning, warning);
+        assert!(monitor.pending.is_some());
+        monitor.chat_succeeded(2);
+        assert_eq!(monitor.server.key_warning, KeyWarning::None);
+        assert!(tx.send(Err(api::MetadataError::Http(401))).is_err());
+    }
+}
+
 #[derive(Debug)]
 struct Request {
     path: String,

@@ -1726,8 +1726,9 @@ impl BasaltApp {
     fn chat_server(&self, snap: &Snapshot) -> chat_window::Server {
         let name = config::file_name(&self.cfg.model).trim_end_matches(".basalt").to_string();
         // what a server that could not be verified says about its model is not taken
-        let said = Some(&snap.health).filter(|_| !snap.unverified());
+        let said = Some(&snap.health).filter(|_| snap.server.identity == crate::controller::server::Identity::Verified);
         chat_window::Server {
+            access: snap.server,
             phase: snap.phase,
             restarting: snap.restarting,
             percent: said.and_then(|h| h.percent).map(f64::round),
@@ -3995,6 +3996,7 @@ mod tests {
         assert_eq!((notice.tab, notice.detail.as_deref(), notice.tone), (Some(SettingsTab::Install), Some(t(Lang::Es, "unverified_hint")), Tone::Warning));
         assert!(rig.app.notices(&snap).contains(&notice));
         let said = rig.app.chat_server(&snap);
+        assert!(!said.ready());
         assert_eq!((said.context, said.percent, said.model.as_str()), (None, None, "old"), "the configured file, not the answer");
         rig.app.chat_wanted = true;
         let _ = rig.app.ctx.clone().run(egui::RawInput::default(), |ctx| rig.app.chat_window(ctx, &snap));

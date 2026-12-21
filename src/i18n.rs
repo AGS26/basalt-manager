@@ -404,6 +404,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
         "idle" => s!("Servidor en línea, sin modelo cargado", "Server online, no model loaded"),
         // a server answers that is not, or not yet known to be, the configured Basalt (controller/server.rs)
         "unverified" => s!("Sin verificar", "Unverified"),
+        "cli_status" => s!("0 si se verificó Basalt, 3 si no responde, 4 si responde sin verificar", "0 for verified Basalt, 3 if unreachable, 4 for an unverified responder"),
         "unverified_why" => s!("Hay un servidor en {address}, pero Magma no pudo verificar que sea el Basalt configurado.", "A server is answering at {address}, but Magma couldn't verify that it's the configured Basalt."),
         "unverified_hint" => s!("Revisa la carpeta (Ajustes → Instalación y versiones) y el puerto.", "Check the folder (Settings → Installation and versions) and the port."),
         "stop_unverified" => s!("Magma no pudo verificar qué proceso detener.", "Magma couldn't verify which process to stop."),

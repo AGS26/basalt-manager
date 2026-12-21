@@ -16,6 +16,7 @@ use super::*;
 use crate::api::{self, Abilities};
 use crate::attach::{self, Attached, Refusal};
 use crate::chat::{self, Ask, Problem, Request, Said};
+use crate::controller::server::{Identity, Server as Access};
 use crate::export;
 use crate::folder::{self, Folder, Step, Undo};
 use crate::history::{self, Entry, Saved};
@@ -110,6 +111,7 @@ pub(in crate::ui) fn id() -> egui::ViewportId {
 /// What the window needs to know about the rest of the app.
 #[derive(Clone, PartialEq)]
 pub(super) struct Server {
+    pub access: Access,
     pub phase: Phase,
     /// It is stopping or starting because of another model or context.
     pub restarting: bool,
@@ -126,8 +128,12 @@ pub(super) struct Server {
 }
 
 impl Server {
-    fn ready(&self) -> bool {
-        matches!(self.phase, Phase::Running | Phase::Idle)
+    pub(super) fn ready(&self) -> bool {
+        self.access.allows_chat(self.phase)
+    }
+
+    fn can_count(&self, now: &Snapshot) -> bool {
+        self.ready() && now.server.generation == self.access.generation && now.server.allows_chat(now.phase)
     }
 }
 
@@ -638,6 +644,8 @@ pub(super) struct ChatView {
     #[cfg(windows)]
     pasting: bool,
     running: Option<Request>,
+    /// Generation at dispatch, shared by mutually exclusive replies and summaries.
+    request_generation: u64,
     aside: Option<Aside>,
     /// Tokens of the context in use.
     used: u64,
@@ -650,7 +658,7 @@ pub(super) struct ChatView {
     pub effort_changed: bool,
     abilities: Abilities,
     /// Model they were asked for, and where they arrive.
-    asked_about: Option<String>,
+    asked_about: Option<(u64, String)>,
     /// Until they arrive, nothing is refused.
     known: bool,
     told: std::sync::Arc<std::sync::Mutex<Option<Abilities>>>,
@@ -801,6 +809,7 @@ impl ChatView {
             #[cfg(windows)]
             pasting: false,
             running: None,
+            request_generation: 0,
             aside: None,
             used: 0,
             used_before: 0,
@@ -913,6 +922,7 @@ impl ChatView {
 
     /// Asks for the reply to the conversation as it is.
     fn ask(&mut self, ctx: &egui::Context) {
+        self.request_generation = self.server.access.generation;
         (self.problem, self.refused, self.tip, self.full) = (None, None, None, false);
         let effort = level(&self.effort, &self.abilities.efforts).filter(|l| *l != "on");
         self.running = Some(self.request(ctx, self.said(), effort, self.folder.clone()));
@@ -947,6 +957,10 @@ impl ChatView {
 
     /// Asks the model for the first message of another chat that goes on with this one.
     fn sum_up(&mut self, ctx: &egui::Context, mut said: Vec<Said>) {
+        if !self.server.ready() {
+            return;
+        }
+        self.request_generation = self.server.access.generation;
         // (what it read in the folder can be read again, and takes most of the room)
         said.iter_mut().for_each(|s| s.trace.clear());
         let mut asked = said.clone();
@@ -966,6 +980,9 @@ impl ChatView {
         let cut = reply.full;
         drop(reply);
         let Some(mut summary) = self.summary.take() else { return };
+        if end.is_ok() {
+            self.ctrl.send(Cmd::ChatSucceeded(self.request_generation));
+        }
         match end {
             // what was said first matters less: without it there is room
             Err(Problem::TooLong) | Ok(()) if summary.said.len() > 2 && (cut || text.is_empty()) => {
@@ -975,7 +992,9 @@ impl ChatView {
                     summary.said.remove(0);
                 }
                 let said = std::mem::take(&mut summary.said);
-                self.sum_up(ctx, said);
+                if self.server.access.generation == self.request_generation {
+                    self.sum_up(ctx, said);
+                }
             }
             Ok(()) if !text.is_empty() => {
                 fonts_for(ctx, &text);
@@ -1383,10 +1402,10 @@ impl ChatView {
             return;
         }
         let (imports, choosing, ctx, id, lang) = (self.imports.clone(), self.choosing.clone(), ctx.clone(), ctx.viewport_id(), self.server.lang);
-        let (cfg, model) = (self.ctrl.config(), self.server.model.clone());
+        let (ctrl, server) = (self.ctrl.clone(), self.server.clone());
         let choose = move || {
             let window = rfd::FileDialog::new().set_title(t(lang, "chat_import_hint")).add_filter(t(lang, "chat_import_files"), &["html", "htm", "md"]);
-            let files = spaces::read_imports(&window.pick_files().unwrap_or_default(), &cfg, &model);
+            let files = spaces::read_imports(&window.pick_files().unwrap_or_default(), &ctrl, &server);
             imports.lock().unwrap_or_else(|e| e.into_inner()).extend(files);
             choosing.store(false, Ordering::SeqCst);
             ctx.request_repaint_of(id);
@@ -1451,18 +1470,22 @@ impl ChatView {
 
     /// Finds out what the loaded model can do.
     fn ask_about_the_model(&mut self, ctx: &egui::Context) {
-        if let Some(told) = self.told.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            self.abilities = told;
-            self.known = true;
-        }
-        if !self.server.ready() {
-            self.asked_about = None; // it may come back with another model
+        let target = self.server.ready().then(|| (self.server.access.generation, self.server.model.clone()));
+        if self.asked_about == target {
+            if let Some(told) = self.told.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                self.abilities = told;
+                self.known = true;
+            }
             return;
         }
-        if self.asked_about.as_ref() == Some(&self.server.model) {
+        // Give each generation its own mailbox, even when the model name is unchanged.
+        self.told = Default::default();
+        self.abilities = Abilities::default();
+        self.known = false;
+        self.asked_about = target;
+        if self.asked_about.is_none() {
             return;
         }
-        self.asked_about = Some(self.server.model.clone());
         let (cfg, model, told) = (self.ctrl.config(), self.server.model.clone(), self.told.clone());
         let (ctx, id) = (ctx.clone(), ctx.viewport_id());
         let ask = move || {
@@ -1519,6 +1542,9 @@ impl ChatView {
         let full = reply.full;
         drop(reply);
         self.full = full || end == Err(Problem::TooLong);
+        if end.is_ok() {
+            self.ctrl.send(Cmd::ChatSucceeded(self.request_generation));
+        }
         match end {
             Err(p) => self.problem = Some(explain(&p, &self.server, &self.ctrl.config().base_url())),
             Ok(()) if full => self.problem = Some(explain(&Problem::TooLong, &self.server, "")),
@@ -2317,6 +2343,20 @@ impl ChatView {
             self.context_notice(ui);
             return;
         }
+        let unverified = self.server.access.identity == Identity::Unverified;
+        if matches!(self.server.phase, Phase::Running | Phase::Idle) || (self.server.phase == Phase::Starting && unverified) {
+            let (label, detail) = if unverified {
+                ("unverified", self.t("unverified_why").replace("{address}", &self.ctrl.config().base_url()))
+            } else {
+                ("state_unknown", self.t("state_unknown_why").to_string())
+            };
+            let text = format!("Basalt — {}", self.t(label));
+            let card = ui.scope(|ui| notice_card(ui, &text, None, |_| false));
+            if unverified || self.server.access.model_unknown {
+                card.response.on_hover_text(detail);
+            }
+            return;
+        }
         let text = match (self.server.phase, self.server.percent) {
             (Phase::Starting, Some(p)) if self.server.restarting => format!("{} {p:.0} %", self.t("chat_restarting")),
             (Phase::Starting | Phase::Stopping, _) if self.server.restarting => format!("{}…", self.t("chat_restarting")),
@@ -2632,6 +2672,9 @@ impl ChatView {
             "Sunlight carries every color. When it hits the molecules of the air, blue is deflected much more than red, because its wave is shorter. So wherever you look, blue light reaches you.\n\nAt sunset the sun is very low and its light goes through much more air. The blue is lost on the way, and orange and red are what is left.\n\nThat is called Rayleigh scattering."
         };
         let mut demo = std::env::var("MAGMA_CHAT_DEMO").unwrap_or_default();
+        if !demo.is_empty() && std::env::var_os("MAGMA_SERVER_DEMO").is_none() {
+            self.server.access.identity = Identity::Verified;
+        }
         if demo.starts_with("incognito") {
             self.behind = Some(Conversation::default());
             INCOGNITO.set(true);
@@ -2813,7 +2856,8 @@ mod tests {
         }
 
         fn with_config(phase: Phase, cfg: Config, model: &str) -> Self {
-            let server = Server { phase, restarting: false, percent: None, model: model.into(), name: "Model".into(), context: Some(131_072), lang: Lang::En, percent_used: false, size: 14.0 };
+            let access = Access { identity: Identity::Verified, ..Default::default() };
+            let server = Server { phase, access, restarting: false, percent: None, model: model.into(), name: "Model".into(), context: Some(131_072), lang: Lang::En, percent_used: false, size: 14.0 };
             let ctrl = Controller::new(cfg, Lang::En, std::sync::Arc::new(|| {}));
             static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let dir = std::env::temp_dir().join(format!("magma-test-chats-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::SeqCst))).join("chats");
@@ -2973,6 +3017,69 @@ mod tests {
 
     fn texts(w: &Window) -> Vec<&str> {
         w.view.messages.iter().map(|m| m.text.as_str()).collect()
+    }
+
+    #[test]
+    fn uncertain_chat_keeps_the_draft_and_the_previous_reply() {
+        fn click_send(w: &mut Window, enabled: bool) {
+            // The composer follows the new notice height on the next frame.
+            w.frame(vec![], Modifiers::NONE);
+            let frame = w.render(vec![], Modifiers::NONE);
+            let button = frame.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.size() == Vec2::splat(32.0) && r.corner_radius.sw == 8 => Some(r),
+                _ => None,
+            }).unwrap();
+            assert_eq!(button.fill, if enabled { accent_fill() } else { raised() });
+            click(w, button.rect.center());
+        }
+
+        let mut w = Window::new(Phase::Running);
+        talk(&mut w, "q", "a");
+        let ctx = w.ctx.clone();
+        w.write("draft");
+        let mut now = Snapshot { phase: Phase::Running, server: w.view.server.access, ..Default::default() };
+        assert!(w.view.server.can_count(&now));
+        now.server.generation += 1;
+        assert!(!w.view.server.can_count(&now));
+        now.server.generation -= 1;
+        for (identity, unknown) in [(Identity::Unverified, false), (Identity::Pending, false), (Identity::Verified, true)] {
+            let access = Access { identity, model_unknown: unknown, ..Default::default() };
+            let mut opening = w.view.server.clone();
+            opening.access = now.server;
+            assert!(!opening.can_count(&Snapshot { server: access, ..now.clone() }));
+            w.view.server.access = access;
+            assert!(!w.view.server.can_count(&now));
+            click_send(&mut w, false);
+            assert!(!w.view.busy());
+            w.send();
+            assert!(!w.view.busy());
+            w.view.send(&ctx);
+            w.view.again(&ctx);
+            w.view.sum_up(&ctx, w.view.said());
+            assert!(!w.view.busy() && w.view.asked_about.is_none());
+            assert_eq!(w.view.input, "draft");
+            assert_eq!(texts(&w), ["q", "a"]);
+        }
+        w.view.server.access = now.server;
+        w.view.server.access.key_warning = crate::controller::server::KeyWarning::Rejected;
+        click_send(&mut w, true);
+        assert!(w.view.running.is_some());
+    }
+
+    #[test]
+    fn abilities_from_a_previous_generation_are_discarded() {
+        let mut w = Window::new(Phase::Running);
+        let old = w.view.told.clone();
+        w.view.known = true;
+        w.view.abilities.tools = true;
+        w.view.server.access.generation += 1;
+        w.view.ask_about_the_model(&w.ctx);
+        *old.lock().unwrap() = Some(Abilities { tools: true, ..Default::default() });
+        w.view.ask_about_the_model(&w.ctx);
+        assert!(!w.view.known && !w.view.abilities.tools);
+        *w.view.told.lock().unwrap() = Some(Abilities { images: true, ..Default::default() });
+        w.view.ask_about_the_model(&w.ctx);
+        assert!(w.view.known && w.view.abilities.images);
     }
 
     #[test]
@@ -3593,7 +3700,7 @@ mod tests {
         w.view.new_chat();
         let ctx = w.ctx.clone();
         w.view.enter_incognito();
-        let files = spaces::read_imports(&[file.clone(), w.view.dir.join("none.md")], &w.view.ctrl.config(), "m");
+        let files = spaces::read_imports(&[file.clone(), w.view.dir.join("none.md")], &w.view.ctrl, &w.view.server);
         w.view.import(&ctx, files);
         assert_eq!(texts(&w), ["First", "One"]);
         assert!(w.view.behind.is_none() && w.view.used == 900 && w.view.tip.is_some() && w.view.refused.is_some());
